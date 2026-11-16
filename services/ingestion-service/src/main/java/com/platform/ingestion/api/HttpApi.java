@@ -1,0 +1,275 @@
+package com.platform.ingestion.api;
+
+import com.fasterxml.jackson.core.JsonProcessingException;
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.platform.ingestion.config.IngestionConfig;
+import com.platform.ingestion.lifecycle.IngestionLifecycle;
+import com.platform.ingestion.lifecycle.IngestionState;
+import com.platform.ingestion.model.EventPayload;
+import com.platform.ingestion.queue.EventQueue;
+import com.platform.ingestion.queue.QueueSnapshot;
+import com.platform.ingestion.service.AdmissionResult;
+import com.platform.ingestion.service.EventAdmissionService;
+import com.platform.ingestion.service.EventValidator;
+import com.platform.ingestion.service.MalformedRequestException;
+import com.platform.ingestion.service.ValidationException;
+import com.sun.net.httpserver.HttpExchange;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
+import java.io.IOException;
+import java.util.List;
+import java.util.Objects;
+
+/**
+ * HTTP boundary.
+ *
+ * <p>Status contract:</p>
+ * <ul>
+ *   <li>202: validated event was offered to the bounded queue; it is not
+ *       persisted or processed yet.</li>
+ *   <li>400: malformed JSON, invalid Content-Length, or invalid timestamp
+ *       syntax.</li>
+ *   <li>413: body exceeded the byte ceiling, including chunked bodies.</li>
+ *   <li>415: unsupported Content-Type or non-identity Content-Encoding.</li>
+ *   <li>422: field/schema validation failed.</li>
+ *   <li>503: queue full (Retry-After: 1) or shutting down (Retry-After: 5).</li>
+ * </ul>
+ */
+public final class HttpApi {
+
+    private static final Logger LOG = LoggerFactory.getLogger(HttpApi.class);
+
+    private static final int STATUS_OK = 200;
+    private static final int STATUS_ACCEPTED = 202;
+    private static final int STATUS_BAD_REQUEST = 400;
+    private static final int STATUS_NOT_FOUND = 404;
+    private static final int STATUS_METHOD_NOT_ALLOWED = 405;
+    private static final int STATUS_PAYLOAD_TOO_LARGE = 413;
+    private static final int STATUS_UNSUPPORTED_MEDIA_TYPE = 415;
+    private static final int STATUS_UNPROCESSABLE_ENTITY = 422;
+    private static final int STATUS_INTERNAL_SERVER_ERROR = 500;
+    private static final int STATUS_SERVICE_UNAVAILABLE = 503;
+
+    private final ObjectMapper mapper;
+    private final IngestionLifecycle lifecycle;
+    private final EventQueue queue;
+    private final EventValidator validator;
+    private final EventAdmissionService admission;
+    private final IngestionConfig config;
+
+    public HttpApi(
+            ObjectMapper mapper,
+            IngestionLifecycle lifecycle,
+            EventQueue queue,
+            EventValidator validator,
+            EventAdmissionService admission,
+            IngestionConfig config) {
+        this.mapper = Objects.requireNonNull(mapper);
+        this.lifecycle = Objects.requireNonNull(lifecycle);
+        this.queue = Objects.requireNonNull(queue);
+        this.validator = Objects.requireNonNull(validator);
+        this.admission = Objects.requireNonNull(admission);
+        this.config = Objects.requireNonNull(config);
+    }
+
+    public void handle(HttpExchange exchange) throws IOException {
+        if (config.debugHeaders()) {
+            exchange.getResponseHeaders().set(
+                    "X-Request-Thread-Virtual",
+                    Boolean.toString(Thread.currentThread().isVirtual()));
+        }
+
+        String path = exchange.getRequestURI().getPath();
+        try {
+            if ("/healthz".equals(path)) {
+                handleHealth(exchange);
+                return;
+            }
+            if ("/events".equals(path)) {
+                handleEvents(exchange);
+                return;
+            }
+            sendProblem(exchange, STATUS_NOT_FOUND,
+                    "urn:problem:ingestion:not-found",
+                    "Not Found",
+                    "No resource exists at " + path,
+                    null);
+        } catch (PayloadTooLargeException ex) {
+            sendProblem(exchange, STATUS_PAYLOAD_TOO_LARGE,
+                    "urn:problem:ingestion:payload-too-large",
+                    "Payload Too Large",
+                    ex.getMessage(),
+                    null);
+        } catch (UnsupportedMediaTypeException ex) {
+            sendProblem(exchange, STATUS_UNSUPPORTED_MEDIA_TYPE,
+                    "urn:problem:ingestion:unsupported-media-type",
+                    "Unsupported Media Type",
+                    ex.getMessage(),
+                    null);
+        } catch (MalformedRequestException ex) {
+            sendProblem(exchange, STATUS_BAD_REQUEST,
+                    "urn:problem:ingestion:malformed-request",
+                    "Bad Request",
+                    ex.getMessage(),
+                    null);
+        } catch (ValidationException ex) {
+            List<FieldErrorResponse> errors = ex.errors().stream()
+                    .map(error -> new FieldErrorResponse(error.field(), error.message()))
+                    .toList();
+            sendProblem(exchange, STATUS_UNPROCESSABLE_ENTITY,
+                    "urn:problem:ingestion:validation-failed",
+                    "Unprocessable Entity",
+                    "One or more request fields are invalid.",
+                    errors);
+        } catch (IOException ex) {
+            // Usually a client disconnect or a failed response write. There is
+            // no useful HTTP status to send if the exchange is already broken.
+            LOG.debug("HTTP exchange I/O failure method={} path={}: {}",
+                    exchange.getRequestMethod(), path, ex.getMessage());
+        } catch (Exception ex) {
+            LOG.error("unexpected request failure method={} path={}",
+                    exchange.getRequestMethod(), path, ex);
+            if (exchange.getResponseCode() == -1) {
+                try {
+                    sendProblem(exchange, STATUS_INTERNAL_SERVER_ERROR,
+                            "urn:problem:ingestion:internal-error",
+                            "Internal Server Error",
+                            "An unexpected error occurred.",
+                            null);
+                } catch (IOException writeFailure) {
+                    LOG.debug("could not write 500 response for {} {}", exchange.getRequestMethod(), path,
+                            writeFailure);
+                }
+            }
+        } finally {
+            exchange.close();
+        }
+    }
+
+    private void handleHealth(HttpExchange exchange) throws IOException {
+        if (!"GET".equals(exchange.getRequestMethod())) {
+            methodNotAllowed(exchange, "GET");
+            return;
+        }
+        QueueSnapshot snapshot = queue.snapshot();
+        IngestionState state = lifecycle.state();
+        int status = state == IngestionState.RUNNING ? STATUS_OK : STATUS_SERVICE_UNAVAILABLE;
+        HealthResponse health = new HealthResponse(
+                state.name(),
+                snapshot.size(),
+                snapshot.capacity(),
+                snapshot.offeredCount(),
+                snapshot.acceptedCount(),
+                snapshot.rejectedCount(),
+                snapshot.processedCount(),
+                snapshot.failedCount(),
+                snapshot.shutdownRejectedCount());
+        HttpResponses.sendJson(exchange, mapper, status, health, HttpResponses.JSON_CONTENT_TYPE);
+    }
+
+    private void handleEvents(HttpExchange exchange) throws IOException {
+        if (!"POST".equals(exchange.getRequestMethod())) {
+            methodNotAllowed(exchange, "POST");
+            return;
+        }
+        requireJsonContentType(exchange);
+        rejectUnsupportedContentEncoding(exchange);
+
+        byte[] body = BoundedBodyReader.read(exchange, config.maxBodyBytes());
+        if (body.length == 0) {
+            throw new MalformedRequestException("Request body must contain a JSON object");
+        }
+        JsonNode root;
+        try {
+            root = mapper.readTree(body);
+        } catch (JsonProcessingException ex) {
+            throw new MalformedRequestException("Request body is not valid JSON", ex);
+        }
+        if (root == null || root.isMissingNode()) {
+            throw new MalformedRequestException("Request body must contain a JSON object");
+        }
+
+        validator.validate(root);
+
+        EventPayload event;
+        try {
+            event = mapper.treeToValue(root, EventPayload.class);
+        } catch (JsonProcessingException | IllegalArgumentException ex) {
+            throw new MalformedRequestException("Request body could not be mapped to an event", ex);
+        }
+
+        AdmissionResult result = admission.admit(event);
+        switch (result) {
+            case ACCEPTED -> HttpResponses.sendJson(
+                    exchange,
+                    mapper,
+                    STATUS_ACCEPTED,
+                    new AdmissionResponse(event.eventId(), "QUEUED"),
+                    HttpResponses.JSON_CONTENT_TYPE);
+            case QUEUE_FULL -> {
+                exchange.getResponseHeaders().set("Retry-After", "1");
+                sendProblem(exchange, STATUS_SERVICE_UNAVAILABLE,
+                        "urn:problem:ingestion:queue-full",
+                        "Service Unavailable",
+                        "Ingestion queue is full; retry later.",
+                        null);
+            }
+            case STOPPING -> {
+                exchange.getResponseHeaders().set("Retry-After", "5");
+                sendProblem(exchange, STATUS_SERVICE_UNAVAILABLE,
+                        "urn:problem:ingestion:stopping",
+                        "Service Unavailable",
+                        "Ingestion service is shutting down and not accepting new events.",
+                        null);
+            }
+        }
+    }
+
+    private static void requireJsonContentType(HttpExchange exchange) {
+        String raw = exchange.getRequestHeaders().getFirst("Content-Type");
+        if (raw == null || raw.isBlank()) {
+            throw new UnsupportedMediaTypeException("Content-Type must be application/json");
+        }
+        String mediaType = raw.split(";", 2)[0].trim();
+        if (!"application/json".equalsIgnoreCase(mediaType)) {
+            throw new UnsupportedMediaTypeException("Content-Type must be application/json");
+        }
+    }
+
+    private static void rejectUnsupportedContentEncoding(HttpExchange exchange) {
+        String encoding = exchange.getRequestHeaders().getFirst("Content-Encoding");
+        if (encoding != null && !encoding.isBlank() && !"identity".equalsIgnoreCase(encoding.trim())) {
+            throw new UnsupportedMediaTypeException(
+                    "Content-Encoding is not supported; send identity-encoded JSON");
+        }
+    }
+
+    private void methodNotAllowed(HttpExchange exchange, String allowed) throws IOException {
+        exchange.getResponseHeaders().set("Allow", allowed);
+        sendProblem(exchange, STATUS_METHOD_NOT_ALLOWED,
+                "urn:problem:ingestion:method-not-allowed",
+                "Method Not Allowed",
+                "Only " + allowed + " is supported for this resource.",
+                null);
+    }
+
+    private void sendProblem(
+            HttpExchange exchange,
+            int status,
+            String type,
+            String title,
+            String detail,
+            List<FieldErrorResponse> errors) throws IOException {
+        HttpResponses.sendProblem(
+                exchange,
+                mapper,
+                status,
+                type,
+                title,
+                detail,
+                exchange.getRequestURI().getPath(),
+                errors);
+    }
+}

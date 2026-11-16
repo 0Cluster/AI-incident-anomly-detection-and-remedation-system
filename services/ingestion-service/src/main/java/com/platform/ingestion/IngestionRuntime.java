@@ -1,0 +1,218 @@
+package com.platform.ingestion;
+
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.platform.ingestion.api.HttpApi;
+import com.platform.ingestion.config.IngestionConfig;
+import com.platform.ingestion.config.JsonSupport;
+import com.platform.ingestion.lifecycle.IngestionLifecycle;
+import com.platform.ingestion.queue.BoundedEventQueue;
+import com.platform.ingestion.service.EventAdmissionService;
+import com.platform.ingestion.service.EventValidator;
+import com.platform.ingestion.worker.EventProcessor;
+import com.platform.ingestion.worker.EventWorkerPool;
+import com.platform.ingestion.worker.LoggingEventProcessor;
+import com.sun.net.httpserver.HttpServer;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
+import java.io.IOException;
+import java.net.InetSocketAddress;
+import java.time.Duration;
+import java.util.Objects;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+
+/**
+ * Wires the HTTP server, lifecycle, queue and workers, and owns the single
+ * shutdown sequence.
+ *
+ * <p>Shutdown order:</p>
+ * <ol>
+ *   <li>transition RUNNING -> STOPPING (admission closes atomically);</li>
+ *   <li>stop the HTTP listener (bounded grace period for in-flight responses);</li>
+ *   <li>stop the virtual-thread HTTP executor;</li>
+ *   <li>let workers drain the queue for the configured deadline;</li>
+ *   <li>publish TERMINATED or FORCED_STOP and release the main latch.</li>
+ * </ol>
+ *
+ * <p>The default bounds are 10 seconds HTTP grace, 2 seconds of HTTP-executor
+ * cleanup, 8 seconds of worker drain, and up to 2 seconds of forced worker
+ * cleanup after the deadline. The absolute default worst case is therefore
+ * about 22 seconds. There is deliberately no unbounded wait anywhere.</p>
+ */
+public final class IngestionRuntime {
+
+    private static final Logger LOG = LoggerFactory.getLogger(IngestionRuntime.class);
+
+    private final IngestionConfig config;
+    private final IngestionLifecycle lifecycle;
+    private final BoundedEventQueue queue;
+    private final EventWorkerPool workerPool;
+    private final HttpApi httpApi;
+    private final CountDownLatch shutdownComplete = new CountDownLatch(1);
+
+    private final AtomicBoolean started = new AtomicBoolean(false);
+    private final AtomicBoolean shutdownStarted = new AtomicBoolean(false);
+
+    private volatile HttpServer server;
+    private volatile ExecutorService httpExecutor;
+    private volatile Thread shutdownHook;
+
+    public IngestionRuntime(IngestionConfig config) {
+        this(config, new LoggingEventProcessor(Duration.ofMillis(config.processingDelayMs())));
+    }
+
+    public IngestionRuntime(IngestionConfig config, EventProcessor processor) {
+        this.config = Objects.requireNonNull(config, "config must not be null");
+        Objects.requireNonNull(processor, "processor must not be null");
+
+        ObjectMapper mapper = JsonSupport.createObjectMapper();
+        this.lifecycle = new IngestionLifecycle();
+        this.queue = new BoundedEventQueue(config.queueCapacity());
+        EventValidator validator = new EventValidator(
+                mapper, config.maxPayloadBytes(), config.maxPayloadDepth());
+        EventAdmissionService admission = new EventAdmissionService(lifecycle, queue);
+        this.workerPool = new EventWorkerPool(
+                queue, processor, config.workerCount(), config.pollTimeoutMs(), lifecycle);
+        this.httpApi = new HttpApi(mapper, lifecycle, queue, validator, admission, config);
+    }
+
+    public void start() {
+        if (!started.compareAndSet(false, true)) {
+            throw new IllegalStateException("ingestion runtime already started");
+        }
+        try {
+            workerPool.start();
+
+            HttpServer newServer = HttpServer.create(
+                    new InetSocketAddress(config.port()), config.backlog());
+            ExecutorService newHttpExecutor = Executors.newThreadPerTaskExecutor(
+                    Thread.ofVirtual().name("http-vthread-", 1).factory());
+
+            // Publish the resources before start() so the failure path can
+            // still stop a partially started server/executor.
+            this.server = newServer;
+            this.httpExecutor = newHttpExecutor;
+
+            newServer.setExecutor(newHttpExecutor);
+            newServer.createContext("/", httpApi::handle);
+            newServer.start();
+
+            Thread hook = new Thread(this::shutdown, "ingestion-shutdown-hook");
+            Runtime.getRuntime().addShutdownHook(hook);
+            this.shutdownHook = hook;
+
+            LOG.info("ingestion service started: port={} workers={} queueCapacity={} "
+                            + "maxBodyBytes={} maxPayloadBytes={} maxPayloadDepth={} "
+                            + "httpVirtualThreads=true",
+                    port(), config.workerCount(), config.queueCapacity(),
+                    config.maxBodyBytes(), config.maxPayloadBytes(), config.maxPayloadDepth());
+        } catch (Exception ex) {
+            LOG.error("ingestion service failed to start", ex);
+            shutdown();
+            throw new IllegalStateException("Could not start ingestion service", ex);
+        }
+    }
+
+    public int port() {
+        HttpServer current = server;
+        return current == null ? config.port() : current.getAddress().getPort();
+    }
+
+    public void await() throws InterruptedException {
+        shutdownComplete.await();
+    }
+
+    /**
+     * Idempotent. The first caller runs the sequence; later callers return
+     * immediately because the first caller already completed (or is running)
+     * the bounded shutdown.
+     */
+    public void shutdown() {
+        if (!shutdownStarted.compareAndSet(false, true)) {
+            return;
+        }
+
+        LOG.info("shutdown started: state={} queueSize={} accepted={} processed={} failed={}",
+                lifecycle.state(), queue.size(), queue.snapshot().acceptedCount(),
+                queue.snapshot().processedCount(), queue.snapshot().failedCount());
+
+        try {
+            lifecycle.beginShutdown();
+
+            HttpServer currentServer = server;
+            if (currentServer != null) {
+                try {
+                    currentServer.stop(config.httpGraceSeconds());
+                    LOG.info("HTTP server stopped: graceSeconds={}", config.httpGraceSeconds());
+                } catch (RuntimeException ex) {
+                    LOG.warn("HTTP server stop failed", ex);
+                }
+            }
+
+            ExecutorService currentExecutor = httpExecutor;
+            if (currentExecutor != null) {
+                currentExecutor.shutdown();
+                try {
+                    if (!currentExecutor.awaitTermination(2, TimeUnit.SECONDS)) {
+                        currentExecutor.shutdownNow();
+                    }
+                } catch (InterruptedException ex) {
+                    Thread.currentThread().interrupt();
+                    currentExecutor.shutdownNow();
+                }
+            }
+
+            EventWorkerPool.DrainResult result =
+                    workerPool.drain(Duration.ofMillis(config.drainTimeoutMs()));
+            boolean forced = !result.drained() || result.remaining() > 0;
+            lifecycle.markTerminated(forced);
+
+            if (forced) {
+                LOG.warn("shutdown forced: remainingEvents={} processed={} failed={}",
+                        result.remaining(), result.snapshot().processedCount(),
+                        result.snapshot().failedCount());
+            } else {
+                LOG.info("shutdown drained: remainingEvents=0 processed={} failed={}",
+                        result.snapshot().processedCount(), result.snapshot().failedCount());
+            }
+            LOG.info("shutdown complete: state={}", lifecycle.state());
+        } catch (RuntimeException ex) {
+            LOG.error("unexpected shutdown failure; publishing FORCED_STOP", ex);
+            lifecycle.markTerminated(true);
+        } finally {
+            removeShutdownHook();
+            shutdownComplete.countDown();
+        }
+    }
+
+    private void removeShutdownHook() {
+        Thread hook = shutdownHook;
+        if (hook == null || Thread.currentThread() == hook) {
+            return;
+        }
+        try {
+            Runtime.getRuntime().removeShutdownHook(hook);
+            shutdownHook = null;
+        } catch (IllegalStateException | IllegalArgumentException ex) {
+            // JVM shutdown is already in progress, or the hook was never
+            // registered because startup failed. Nothing else to do.
+            LOG.debug("could not remove shutdown hook: {}", ex.getMessage());
+        }
+    }
+
+    public IngestionLifecycle lifecycle() {
+        return lifecycle;
+    }
+
+    public BoundedEventQueue queue() {
+        return queue;
+    }
+
+    public EventWorkerPool workerPool() {
+        return workerPool;
+    }
+}
