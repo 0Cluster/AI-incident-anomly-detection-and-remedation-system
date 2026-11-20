@@ -11,9 +11,9 @@ The repository is being built in small, verifiable daily increments. The current
 
 ## Current status
 
-Verified on 2026-11-16 with Java 21.0.12.1 on a 4-core Linux host:
+Verified on 2026-11-20 with Java 21.0.12.1 on a 4-core Linux host (benchmark measured 2026-11-16):
 
-- `mvn clean verify`: **51 tests, 0 failures, 0 errors**.
+- `mvn clean verify`: **54 tests, 0 failures, 0 errors**.
 - Executable shaded JAR: `services/ingestion-service/target/ingestion-service.jar`.
 - JAR smoke test: 202/400/422/413/415/503 responses, SIGTERM shutdown, final state `TERMINATED`.
 - Microbenchmark: 20,000 tasks, 10 ms blocking work, 200 platform threads, 3 measured runs.
@@ -65,6 +65,7 @@ All configuration is environment-driven. Defaults are explicit in `IngestionConf
 | Environment variable | Default | Meaning |
 |---|---:|---|
 | `INGESTION_PORT` | `8080` | HTTP port; `0` selects an ephemeral port |
+| `INGESTION_BIND_ADDRESS` | `127.0.0.1` | Bind address; loopback keeps the unauthenticated listener host-only |
 | `INGESTION_BACKLOG` | `1024` | TCP accept backlog |
 | `INGESTION_QUEUE_CAPACITY` | `1000` | Bounded in-memory event queue capacity |
 | `INGESTION_WORKER_COUNT` | `4` | Fixed platform-thread processing workers |
@@ -76,6 +77,8 @@ All configuration is environment-driven. Defaults are explicit in `IngestionConf
 | `INGESTION_HTTP_GRACE_SECONDS` | `10` | `HttpServer.stop` grace for in-flight HTTP |
 | `INGESTION_DRAIN_TIMEOUT_MS` | `8000` | Worker drain deadline before forced interrupt |
 | `INGESTION_DEBUG_HEADERS` | `false` | Adds `X-Request-Thread-Virtual` for verification |
+
+The listener binds to `127.0.0.1` by default. Set `INGESTION_BIND_ADDRESS` explicitly if a non-loopback interface is required; there is no authentication or TLS, so exposing it is a deliberate operator action.
 
 The worst-case default shutdown path is bounded at roughly 22 seconds: 10 s HTTP grace, 2 s HTTP executor cleanup, 8 s worker drain, and up to 2 s forced worker cleanup.
 
@@ -95,7 +98,7 @@ The worst-case default shutdown path is bounded at roughly 22 seconds: 10 s HTTP
 
 `GET /healthz` returns `200` while `RUNNING` and `503` while `STOPPING`, with queue counters and capacity.
 
-The accepted event shape is deliberately small: `eventId`, `eventType`, `timestamp`, `source`, and `payload`. Unknown fields are rejected with `422`. There is no schema registry, deduplication, or authentication yet.
+The accepted event shape is deliberately small: `eventId`, `eventType`, `timestamp`, `source`, and `payload`. Unknown fields are rejected with `422`. There is no schema registry, deduplication, or authentication yet. The Day 1 brief's `400`-for-invalid-fields wording is compared with this existing `422` refinement in [the Day 1 readiness audit](docs/day-01-readiness.md).
 
 ## Repository layout
 
@@ -106,6 +109,7 @@ The accepted event shape is deliberately small: `eventId`, `eventType`, `timesta
 ├── docs/
 │   ├── architecture/              # Design notes
 │   ├── learning/                  # Walkthroughs, measurements and interview notes
+│   ├── day-01-readiness.md        # Day 1 acceptance audit and one documented deviation
 │   └── project-status.md          # Verified / unverified / not implemented
 ├── AGENT_PROMPT.md                # Brief, deviations and verification record
 ├── PROJECT_MODEL.md               # Product/architecture model and decisions
@@ -142,6 +146,7 @@ These numbers show the expected advantage for blocking, I/O-like work; they are 
 
 - [Architecture: Day 2 ingestion](docs/architecture/day-02-ingestion.md)
 - [Learning: Day 2](docs/learning/day-02.md)
+- [Day 1 readiness audit](docs/day-01-readiness.md)
 - [Project status](docs/project-status.md)
 - [Virtual-thread benchmark](tools/virtual-thread-benchmark/README.md)
 - [Project model](PROJECT_MODEL.md)

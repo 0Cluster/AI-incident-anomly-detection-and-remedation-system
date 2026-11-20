@@ -159,6 +159,22 @@ class HttpApiIntegrationTest {
     }
 
     @Test
+    void bodyAtExactLimitIsAcceptedAndOneByteOverIsRejected() throws Exception {
+        int maxBody = 1_024;
+        start(new IngestionConfig(0, 16, 10, 1, maxBody, maxBody, 32, 20, 0, 0, 5_000, false),
+                new RecordingProcessor(2));
+        String base = TestEvents.validBody();
+        assertThat(base.getBytes(StandardCharsets.UTF_8).length).isLessThan(maxBody);
+
+        String exact = base + " ".repeat(maxBody - base.getBytes(StandardCharsets.UTF_8).length);
+        assertThat(exact.getBytes(StandardCharsets.UTF_8)).hasSize(maxBody);
+        assertThat(postEvents(exact, "application/json").statusCode()).isEqualTo(202);
+
+        HttpResponse<String> over = postEvents(exact + " ", "application/json");
+        assertProblem(over, 413, "urn:problem:ingestion:payload-too-large");
+    }
+
+    @Test
     void oversizedDeclaredBodyReturns413() throws Exception {
         start(new IngestionConfig(0, 16, 10, 1, 256, 200, 32, 20, 0, 0, 5_000, false),
                 new RecordingProcessor(0));

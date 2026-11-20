@@ -27,6 +27,14 @@ class IngestionRuntimeTest {
     }
 
     @Test
+    void bindsLoopbackByDefault() {
+        runtime = new IngestionRuntime(config(10, 1, 1_000), new RecordingProcessor(1));
+        runtime.start();
+
+        assertThat(runtime.address().getAddress().isLoopbackAddress()).isTrue();
+    }
+
+    @Test
     void normalShutdownDrainsQueueAndClosesListener() throws Exception {
         RecordingProcessor processor = new RecordingProcessor(20);
         runtime = new IngestionRuntime(config(100, 2, 5_000), processor);

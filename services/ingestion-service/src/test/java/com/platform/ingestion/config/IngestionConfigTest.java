@@ -14,6 +14,7 @@ class IngestionConfigTest {
         IngestionConfig config = IngestionConfig.fromEnvironment(Map.of());
 
         assertThat(config.port()).isEqualTo(8080);
+        assertThat(config.bindAddress()).isEqualTo("127.0.0.1");
         assertThat(config.backlog()).isEqualTo(1024);
         assertThat(config.queueCapacity()).isEqualTo(1000);
         assertThat(config.workerCount()).isEqualTo(4);
@@ -41,9 +42,11 @@ class IngestionConfigTest {
                 Map.entry("INGESTION_PROCESSING_DELAY_MS", "5"),
                 Map.entry("INGESTION_HTTP_GRACE_SECONDS", "0"),
                 Map.entry("INGESTION_DRAIN_TIMEOUT_MS", "100"),
-                Map.entry("INGESTION_DEBUG_HEADERS", "true")));
+                Map.entry("INGESTION_DEBUG_HEADERS", "true"),
+                Map.entry("INGESTION_BIND_ADDRESS", "0.0.0.0")));
 
         assertThat(config.port()).isZero();
+        assertThat(config.bindAddress()).isEqualTo("0.0.0.0");
         assertThat(config.backlog()).isEqualTo(32);
         assertThat(config.queueCapacity()).isEqualTo(12);
         assertThat(config.workerCount()).isEqualTo(2);

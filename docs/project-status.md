@@ -1,8 +1,8 @@
 # Project Status
 
-**Snapshot date:** 2026-11-16
+**Snapshot date:** 2026-11-20
 **Current increment:** Day 2 — bounded HTTP ingestion
-**Overall status:** Day 2 implemented and verified; durable stream, lakehouse, AI investigation, and Rust engine remain planned.
+**Overall status:** Day 2 implemented and verified; Day 1 acceptance audited with one documented `422`-vs-`400` deviation; durable stream, lakehouse, AI investigation, and Rust engine remain planned.
 
 This file separates what was actually verified from what is planned or unverified. Do not read a planned feature as implemented.
 
@@ -28,7 +28,7 @@ mvn clean verify
 Result:
 
 ```text
-Tests run: 51, Failures: 0, Errors: 0, Skipped: 0
+Tests run: 54, Failures: 0, Errors: 0, Skipped: 0
 BUILD SUCCESS
 ```
 
@@ -42,7 +42,7 @@ The JDK `com.sun.net.httpserver` API works from the shaded JAR on the classpath 
 
 ### HTTP behavior
 
-Verified by `HttpApiIntegrationTest` (17 tests) and a JAR smoke test:
+Verified by `HttpApiIntegrationTest` (18 tests) and a JAR smoke test:
 
 | Scenario | Observed |
 |---|---|
@@ -55,6 +55,9 @@ Verified by `HttpApiIntegrationTest` (17 tests) and a JAR smoke test:
 | Payload over depth limit | `422` |
 | Declared oversized body | `413` |
 | Chunked oversized body (no trusted Content-Length) | `413` |
+| Body exactly at the configured limit | `202` |
+| Body one byte over the configured limit | `413` |
+| Default listener bind | `127.0.0.1` loopback |
 | Unsupported Content-Type | `415` |
 | Unsupported Content-Encoding | `415` |
 | Queue full | `503`, `Retry-After: 1` |
@@ -66,6 +69,8 @@ Verified by `HttpApiIntegrationTest` (17 tests) and a JAR smoke test:
 | Virtual HTTP handler | `X-Request-Thread-Virtual: true` when debug headers are enabled |
 
 The integration tests use an actual HTTP client and actual server sockets; they are not controller-only mocks.
+
+The Day 1 brief asked for `400` on invalid required fields. The existing Day 2 contract returns `422` for schema validation and keeps `400` for malformed syntax/timestamps. That deviation and its rationale are recorded in [day-01-readiness.md](day-01-readiness.md).
 
 ### Concurrency and shutdown
 
@@ -79,9 +84,9 @@ Verified by deterministic latch-based tests:
 - Runtime shutdown is idempotent.
 - The listener is closed after shutdown.
 
-### JAR smoke observations
+### Earlier JAR smoke observations (2026-11-16)
 
-This was one smoke run, not a load test.
+This was one smoke run, not a load test. A later loopback/entry-point alignment smoke run is recorded in [day-01-readiness.md](day-01-readiness.md).
 
 Configuration: port 18080, queue capacity 1, one worker, 2 s simulated processing, max body 512 bytes, max payload 256 bytes, HTTP grace 2 s, drain deadline 8 s.
 

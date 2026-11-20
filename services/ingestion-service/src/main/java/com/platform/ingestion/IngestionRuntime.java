@@ -88,7 +88,7 @@ public final class IngestionRuntime {
             workerPool.start();
 
             HttpServer newServer = HttpServer.create(
-                    new InetSocketAddress(config.port()), config.backlog());
+                    new InetSocketAddress(config.bindAddress(), config.port()), config.backlog());
             ExecutorService newHttpExecutor = Executors.newThreadPerTaskExecutor(
                     Thread.ofVirtual().name("http-vthread-", 1).factory());
 
@@ -105,10 +105,10 @@ public final class IngestionRuntime {
             Runtime.getRuntime().addShutdownHook(hook);
             this.shutdownHook = hook;
 
-            LOG.info("ingestion service started: port={} workers={} queueCapacity={} "
+            LOG.info("ingestion service started: bindAddress={} port={} workers={} queueCapacity={} "
                             + "maxBodyBytes={} maxPayloadBytes={} maxPayloadDepth={} "
                             + "httpVirtualThreads=true",
-                    port(), config.workerCount(), config.queueCapacity(),
+                    config.bindAddress(), port(), config.workerCount(), config.queueCapacity(),
                     config.maxBodyBytes(), config.maxPayloadBytes(), config.maxPayloadDepth());
         } catch (Exception ex) {
             LOG.error("ingestion service failed to start", ex);
@@ -120,6 +120,18 @@ public final class IngestionRuntime {
     public int port() {
         HttpServer current = server;
         return current == null ? config.port() : current.getAddress().getPort();
+    }
+
+    /**
+     * Actual bound address after {@link #start()}; useful for ephemeral-port
+     * tests and for confirming that the default bind is loopback.
+     */
+    public InetSocketAddress address() {
+        HttpServer current = server;
+        if (current == null) {
+            throw new IllegalStateException("ingestion runtime has not started");
+        }
+        return current.getAddress();
     }
 
     public void await() throws InterruptedException {

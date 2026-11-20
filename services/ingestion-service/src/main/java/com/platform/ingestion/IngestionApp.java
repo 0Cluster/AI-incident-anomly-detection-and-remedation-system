@@ -9,11 +9,11 @@ import org.slf4j.LoggerFactory;
  * hook owns the bounded shutdown sequence. SIGTERM/SIGINT therefore trigger
  * the same code path as a programmatic shutdown.
  */
-public final class IngestionApplication {
+public final class IngestionApp {
 
-    private static final Logger LOG = LoggerFactory.getLogger(IngestionApplication.class);
+    private static final Logger LOG = LoggerFactory.getLogger(IngestionApp.class);
 
-    private IngestionApplication() {
+    private IngestionApp() {
     }
 
     public static void main(String[] args) {

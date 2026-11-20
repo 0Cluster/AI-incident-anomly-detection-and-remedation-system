@@ -76,7 +76,7 @@ Key in-memory components:
 - `IngestionLifecycle`: fair read/write lock coordinating admission and shutdown.
 - `BoundedEventQueue`: non-blocking bounded `ArrayBlockingQueue` plus counters.
 - `EventAdmissionService`: the only path from validated HTTP input to the queue.
-- `EventWorkerPool`: fixed platform-thread consumers; drains after admission closes.
+- `EventWorkerPool`: fixed platform-thread consumers with a synchronous handoff (no task backlog); drains after admission closes.
 - `IngestionRuntime`: wiring, HTTP executor, shutdown hook, bounded shutdown sequence.
 
 ## Correctness invariants
@@ -92,6 +92,7 @@ Key in-memory components:
 8. **Payload contents are not logged**: logs use IDs and metadata; `toString` omits payload values.
 9. **Failed processing does not kill the worker**: an `EventProcessor` exception increments `failedCount`; the worker continues.
 10. **Forced stop is visible**: if the drain deadline expires, the final state is `FORCED_STOP` and remaining queued events are reported.
+11. **Loopback by default**: the unauthenticated HTTP listener binds to `127.0.0.1`; exposing another interface requires an explicit configuration change.
 
 ## Technology decisions
 

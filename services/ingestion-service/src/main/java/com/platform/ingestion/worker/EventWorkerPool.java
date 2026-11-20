@@ -9,7 +9,8 @@ import org.slf4j.LoggerFactory;
 
 import java.time.Duration;
 import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
+import java.util.concurrent.SynchronousQueue;
+import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 
@@ -17,6 +18,12 @@ import java.util.concurrent.atomic.AtomicBoolean;
  * Fixed platform-thread worker pool. The worker count is the processing
  * concurrency bound; HTTP request concurrency is virtual and therefore
  * independent.
+ *
+ * <p>The executor is deliberately a {@link ThreadPoolExecutor} with a
+ * {@link SynchronousQueue}, not {@code Executors.newFixedThreadPool}: the
+ * latter owns an unbounded task queue. This pool submits exactly
+ * {@code workerCount} long-lived worker loops once at start, then accepts no
+ * more tasks, so there is no task backlog and no hidden memory growth path.</p>
  *
  * <p>Workers exit only when the lifecycle is no longer RUNNING and the queue is
  * empty. Once shutdown has published STOPPING, no new offers can occur (see
@@ -58,10 +65,16 @@ public final class EventWorkerPool {
         if (!started.compareAndSet(false, true)) {
             throw new IllegalStateException("worker pool already started");
         }
-        executor = Executors.newFixedThreadPool(workerCount,
-                Thread.ofPlatform().name("ingestion-worker-", 1).daemon(false).factory());
+        executor = new ThreadPoolExecutor(
+                workerCount,
+                workerCount,
+                0L,
+                TimeUnit.MILLISECONDS,
+                new SynchronousQueue<>(),
+                Thread.ofPlatform().name("ingestion-worker-", 1).daemon(false).factory(),
+                new ThreadPoolExecutor.AbortPolicy());
         for (int i = 0; i < workerCount; i++) {
-            executor.submit(this::runWorker);
+            executor.execute(this::runWorker);
         }
         LOG.info("started worker pool: workers={} pollTimeoutMs={}", workerCount, pollTimeoutMs);
     }

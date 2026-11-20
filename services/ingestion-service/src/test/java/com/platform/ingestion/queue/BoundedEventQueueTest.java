@@ -83,6 +83,22 @@ class BoundedEventQueueTest {
     }
 
     @Test
+    void preservesFifoOrderForAcceptedEvents() throws Exception {
+        BoundedEventQueue queue = new BoundedEventQueue(3);
+        EventPayload first = TestEvents.event("evt-1");
+        EventPayload second = TestEvents.event("evt-2");
+        EventPayload third = TestEvents.event("evt-3");
+
+        assertThat(queue.offer(first)).isTrue();
+        assertThat(queue.offer(second)).isTrue();
+        assertThat(queue.offer(third)).isTrue();
+
+        assertThat(queue.poll(100, TimeUnit.MILLISECONDS)).isSameAs(first);
+        assertThat(queue.poll(100, TimeUnit.MILLISECONDS)).isSameAs(second);
+        assertThat(queue.poll(100, TimeUnit.MILLISECONDS)).isSameAs(third);
+    }
+
+    @Test
     void recordsProcessingFailureAndShutdownRejectionCounters() {
         BoundedEventQueue queue = new BoundedEventQueue(2);
         queue.recordProcessed();
