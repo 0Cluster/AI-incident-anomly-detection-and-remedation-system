@@ -20,6 +20,13 @@ import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -59,6 +66,15 @@ class HttpApiIntegrationTest {
         assertThat(body.get("queueSize").asInt()).isZero();
         assertThat(body.get("queueCapacity").asInt()).isEqualTo(10);
         assertThat(body.get("acceptedCount").asLong()).isZero();
+
+        JsonNode metrics = requestMetrics(body);
+        assertThat(metrics.get("requestsReceived").asLong()).isZero();
+        assertThat(metrics.get("requestsAdmitted").asLong()).isZero();
+        assertThat(metrics.get("requestsRejected").asLong()).isZero();
+        assertThat(metrics.get("bytesRead").asLong()).isZero();
+        assertThat(metrics.get("inFlightRequests").asInt()).isZero();
+        assertThat(metrics.get("requestLatency").get("count").asLong()).isZero();
+        assertThat(metrics.get("rejectionsByReason").get("queue_full").asLong()).isZero();
     }
 
     @Test
@@ -81,6 +97,16 @@ class HttpApiIntegrationTest {
         assertThat(health.get("processedCount").asLong()).isEqualTo(1);
         assertThat(health.get("failedCount").asLong()).isZero();
         assertThat(health.get("queueSize").asInt()).isZero();
+
+        JsonNode metrics = requestMetrics(health);
+        assertThat(metrics.get("requestsReceived").asLong()).isEqualTo(1);
+        assertThat(metrics.get("requestsAdmitted").asLong()).isEqualTo(1);
+        assertThat(metrics.get("requestsRejected").asLong()).isZero();
+        assertThat(metrics.get("bytesRead").asLong())
+                .isEqualTo(TestEvents.validBody().getBytes(StandardCharsets.UTF_8).length);
+        assertThat(metrics.get("inFlightRequests").asInt()).isZero();
+        assertThat(metrics.get("requestLatency").get("count").asLong()).isEqualTo(1);
+        assertThat(metrics.get("requestLatency").get("p50Micros").asLong()).isPositive();
     }
 
     @Test
@@ -175,6 +201,30 @@ class HttpApiIntegrationTest {
     }
 
     @Test
+    void requestMetricsClassifyMalformedValidationAndMediaTypeRejections() throws Exception {
+        start(defaultConfig(10, 1), new RecordingProcessor(0));
+
+        assertProblem(postEvents("{\"eventId\":", "application/json"),
+                400, "urn:problem:ingestion:malformed-request");
+        assertProblem(postEvents("""
+                {"eventId":"evt-bad","unexpected":true,"payload":{}}
+                """, "application/json"),
+                422, "urn:problem:ingestion:validation-failed");
+        assertProblem(postEvents(TestEvents.validBody(), "text/plain"),
+                415, "urn:problem:ingestion:unsupported-media-type");
+
+        JsonNode metrics = requestMetrics(mapper.readTree(get("/healthz").body()));
+        assertThat(metrics.get("requestsReceived").asLong()).isEqualTo(3);
+        assertThat(metrics.get("requestsAdmitted").asLong()).isZero();
+        assertThat(metrics.get("requestsRejected").asLong()).isEqualTo(3);
+        assertThat(metrics.get("rejectionsByReason").get("malformed_request").asLong()).isEqualTo(1);
+        assertThat(metrics.get("rejectionsByReason").get("field_validation").asLong()).isEqualTo(1);
+        assertThat(metrics.get("rejectionsByReason").get("unsupported_media_type").asLong()).isEqualTo(1);
+        assertThat(metrics.get("inFlightRequests").asInt()).isZero();
+        assertThat(metrics.get("requestLatency").get("count").asLong()).isEqualTo(3);
+    }
+
+    @Test
     void oversizedDeclaredBodyReturns413() throws Exception {
         start(new IngestionConfig(0, 16, 10, 1, 256, 200, 32, 20, 0, 0, 5_000, false),
                 new RecordingProcessor(0));
@@ -183,6 +233,13 @@ class HttpApiIntegrationTest {
         HttpResponse<String> response = postEvents(body, "application/json");
 
         assertProblem(response, 413, "urn:problem:ingestion:payload-too-large");
+
+        JsonNode metrics = requestMetrics(mapper.readTree(get("/healthz").body()));
+        assertThat(metrics.get("requestsReceived").asLong()).isEqualTo(1);
+        assertThat(metrics.get("requestsAdmitted").asLong()).isZero();
+        assertThat(metrics.get("requestsRejected").asLong()).isEqualTo(1);
+        assertThat(metrics.get("bytesRead").asLong()).isZero();
+        assertThat(metrics.get("rejectionsByReason").get("payload_too_large").asLong()).isEqualTo(1);
     }
 
     @Test
@@ -198,6 +255,10 @@ class HttpApiIntegrationTest {
         HttpResponse<String> response = client.send(request, HttpResponse.BodyHandlers.ofString());
 
         assertProblem(response, 413, "urn:problem:ingestion:payload-too-large");
+
+        JsonNode metrics = requestMetrics(mapper.readTree(get("/healthz").body()));
+        assertThat(metrics.get("bytesRead").asLong()).isGreaterThan(256);
+        assertThat(metrics.get("rejectionsByReason").get("payload_too_large").asLong()).isEqualTo(1);
     }
 
     @Test
@@ -254,6 +315,16 @@ class HttpApiIntegrationTest {
         assertThat(health.get("acceptedCount").asLong()).isEqualTo(2);
         assertThat(health.get("rejectedCount").asLong()).isEqualTo(1);
         assertThat(health.get("processedCount").asLong()).isEqualTo(2);
+
+        JsonNode metrics = requestMetrics(health);
+        assertThat(metrics.get("requestsReceived").asLong()).isEqualTo(3);
+        assertThat(metrics.get("requestsAdmitted").asLong()).isEqualTo(2);
+        assertThat(metrics.get("requestsRejected").asLong()).isEqualTo(1);
+        assertThat(metrics.get("rejectionsByReason").get("queue_full").asLong()).isEqualTo(1);
+        assertThat(metrics.get("inFlightRequests").asInt()).isZero();
+        assertThat(metrics.get("requestLatency").get("count").asLong()).isEqualTo(3);
+        assertThat(metrics.get("bytesRead").asLong())
+                .isEqualTo(3L * TestEvents.body("evt-1").getBytes(StandardCharsets.UTF_8).length);
     }
 
     @Test
@@ -270,6 +341,13 @@ class HttpApiIntegrationTest {
         JsonNode body = mapper.readTree(health.body());
         assertThat(body.get("status").asText()).isEqualTo("STOPPING");
         assertThat(body.get("shutdownRejectedCount").asLong()).isEqualTo(1);
+
+        JsonNode metrics = requestMetrics(body);
+        assertThat(metrics.get("requestsReceived").asLong()).isEqualTo(1);
+        assertThat(metrics.get("requestsAdmitted").asLong()).isZero();
+        assertThat(metrics.get("requestsRejected").asLong()).isEqualTo(1);
+        assertThat(metrics.get("rejectionsByReason").get("stopping").asLong()).isEqualTo(1);
+        assertThat(metrics.get("inFlightRequests").asInt()).isZero();
     }
 
     @Test
@@ -290,6 +368,48 @@ class HttpApiIntegrationTest {
 
         HttpResponse<String> missing = get("/missing");
         assertProblem(missing, 404, "urn:problem:ingestion:not-found");
+
+        JsonNode metrics = requestMetrics(mapper.readTree(get("/healthz").body()));
+        assertThat(metrics.get("requestsReceived").asLong()).isEqualTo(1);
+        assertThat(metrics.get("requestsAdmitted").asLong()).isZero();
+        assertThat(metrics.get("requestsRejected").asLong()).isEqualTo(1);
+        assertThat(metrics.get("rejectionsByReason").get("method_not_allowed").asLong()).isEqualTo(1);
+        assertThat(metrics.get("requestLatency").get("count").asLong()).isEqualTo(1);
+    }
+
+    @Test
+    void concurrentRequestHandlersRemainBoundedAndMetricsBalance() throws Exception {
+        int requests = 32;
+        RecordingProcessor processor = new RecordingProcessor(requests);
+        start(defaultConfig(128, 2), processor);
+        ExecutorService callers = Executors.newFixedThreadPool(8);
+        CountDownLatch startGate = new CountDownLatch(1);
+        List<Future<Integer>> futures = new ArrayList<>();
+
+        try {
+            for (int i = 0; i < requests; i++) {
+                String body = TestEvents.body("evt-concurrent-" + i);
+                futures.add(callers.submit(() -> {
+                    startGate.await();
+                    return postEvents(body, "application/json").statusCode();
+                }));
+            }
+            startGate.countDown();
+
+            for (Future<Integer> future : futures) {
+                assertThat(future.get(5, TimeUnit.SECONDS)).isEqualTo(202);
+            }
+            assertThat(processor.awaitProcessed(5_000)).isTrue();
+        } finally {
+            callers.shutdownNow();
+        }
+
+        JsonNode metrics = requestMetrics(mapper.readTree(get("/healthz").body()));
+        assertThat(metrics.get("requestsReceived").asLong()).isEqualTo(requests);
+        assertThat(metrics.get("requestsAdmitted").asLong()).isEqualTo(requests);
+        assertThat(metrics.get("requestsRejected").asLong()).isZero();
+        assertThat(metrics.get("inFlightRequests").asInt()).isZero();
+        assertThat(metrics.get("requestLatency").get("count").asLong()).isEqualTo(requests);
     }
 
     @Test
@@ -345,6 +465,12 @@ class HttpApiIntegrationTest {
             builder.header("Content-Type", contentType);
         }
         return client.send(builder.build(), HttpResponse.BodyHandlers.ofString());
+    }
+
+    private static JsonNode requestMetrics(JsonNode health) {
+        JsonNode metrics = health.get("requestMetrics");
+        assertThat(metrics).as("requestMetrics").isNotNull();
+        return metrics;
     }
 
     private void assertProblem(HttpResponse<String> response, int status, String type) throws Exception {

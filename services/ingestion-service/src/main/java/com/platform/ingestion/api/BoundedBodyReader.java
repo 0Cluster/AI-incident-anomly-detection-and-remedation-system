@@ -1,5 +1,6 @@
 package com.platform.ingestion.api;
 
+import com.platform.ingestion.metrics.MetricsCollector;
 import com.platform.ingestion.service.MalformedRequestException;
 import com.sun.net.httpserver.HttpExchange;
 
@@ -14,6 +15,10 @@ import java.io.InputStream;
  * request) or lie. The loop counts every byte actually read and throws as soon
  * as the ceiling is crossed. A declared oversized length is rejected before
  * reading to avoid consuming unnecessary bandwidth.</p>
+ *
+ * <p>The metrics overload records actual body bytes read, including bytes read
+ * before an oversized chunked body is rejected. It never counts headers or a
+ * declared length that was rejected before reading.</p>
  */
 public final class BoundedBodyReader {
 
@@ -23,6 +28,11 @@ public final class BoundedBodyReader {
     }
 
     public static byte[] read(HttpExchange exchange, int maxBytes) throws IOException {
+        return read(exchange, maxBytes, null);
+    }
+
+    public static byte[] read(HttpExchange exchange, int maxBytes, MetricsCollector metrics)
+            throws IOException {
         if (maxBytes <= 0) {
             throw new IllegalArgumentException("maxBytes must be > 0");
         }
@@ -49,6 +59,9 @@ public final class BoundedBodyReader {
             int total = 0;
             int read;
             while ((read = input.read(chunk)) != -1) {
+                if (metrics != null) {
+                    metrics.addBytesRead(read);
+                }
                 total += read;
                 if (total > maxBytes) {
                     throw new PayloadTooLargeException(maxBytes);

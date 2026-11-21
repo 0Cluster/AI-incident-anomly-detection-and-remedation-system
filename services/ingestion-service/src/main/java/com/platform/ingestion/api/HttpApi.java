@@ -6,6 +6,8 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.platform.ingestion.config.IngestionConfig;
 import com.platform.ingestion.lifecycle.IngestionLifecycle;
 import com.platform.ingestion.lifecycle.IngestionState;
+import com.platform.ingestion.metrics.MetricsCollector;
+import com.platform.ingestion.metrics.MetricsCollector.RejectionReason;
 import com.platform.ingestion.model.EventPayload;
 import com.platform.ingestion.queue.EventQueue;
 import com.platform.ingestion.queue.QueueSnapshot;
@@ -58,6 +60,7 @@ public final class HttpApi {
     private final EventValidator validator;
     private final EventAdmissionService admission;
     private final IngestionConfig config;
+    private final MetricsCollector metrics;
 
     public HttpApi(
             ObjectMapper mapper,
@@ -65,30 +68,38 @@ public final class HttpApi {
             EventQueue queue,
             EventValidator validator,
             EventAdmissionService admission,
-            IngestionConfig config) {
+            IngestionConfig config,
+            MetricsCollector metrics) {
         this.mapper = Objects.requireNonNull(mapper);
         this.lifecycle = Objects.requireNonNull(lifecycle);
         this.queue = Objects.requireNonNull(queue);
         this.validator = Objects.requireNonNull(validator);
         this.admission = Objects.requireNonNull(admission);
         this.config = Objects.requireNonNull(config);
+        this.metrics = Objects.requireNonNull(metrics);
     }
 
     public void handle(HttpExchange exchange) throws IOException {
-        if (config.debugHeaders()) {
-            exchange.getResponseHeaders().set(
-                    "X-Request-Thread-Virtual",
-                    Boolean.toString(Thread.currentThread().isVirtual()));
+        String path = exchange.getRequestURI().getPath();
+        boolean eventRequest = "/events".equals(path);
+        EventRequestState requestState = new EventRequestState();
+        long startNanos = eventRequest ? System.nanoTime() : 0L;
+        if (eventRequest) {
+            metrics.requestStarted();
         }
 
-        String path = exchange.getRequestURI().getPath();
         try {
+            if (config.debugHeaders()) {
+                exchange.getResponseHeaders().set(
+                        "X-Request-Thread-Virtual",
+                        Boolean.toString(Thread.currentThread().isVirtual()));
+            }
             if ("/healthz".equals(path)) {
                 handleHealth(exchange);
                 return;
             }
-            if ("/events".equals(path)) {
-                handleEvents(exchange);
+            if (eventRequest) {
+                handleEvents(exchange, requestState);
                 return;
             }
             sendProblem(exchange, STATUS_NOT_FOUND,
@@ -97,24 +108,36 @@ public final class HttpApi {
                     "No resource exists at " + path,
                     null);
         } catch (PayloadTooLargeException ex) {
+            if (eventRequest) {
+                recordRejection(requestState, RejectionReason.PAYLOAD_TOO_LARGE);
+            }
             sendProblem(exchange, STATUS_PAYLOAD_TOO_LARGE,
                     "urn:problem:ingestion:payload-too-large",
                     "Payload Too Large",
                     ex.getMessage(),
                     null);
         } catch (UnsupportedMediaTypeException ex) {
+            if (eventRequest) {
+                recordRejection(requestState, RejectionReason.UNSUPPORTED_MEDIA_TYPE);
+            }
             sendProblem(exchange, STATUS_UNSUPPORTED_MEDIA_TYPE,
                     "urn:problem:ingestion:unsupported-media-type",
                     "Unsupported Media Type",
                     ex.getMessage(),
                     null);
         } catch (MalformedRequestException ex) {
+            if (eventRequest) {
+                recordRejection(requestState, RejectionReason.MALFORMED_REQUEST);
+            }
             sendProblem(exchange, STATUS_BAD_REQUEST,
                     "urn:problem:ingestion:malformed-request",
                     "Bad Request",
                     ex.getMessage(),
                     null);
         } catch (ValidationException ex) {
+            if (eventRequest) {
+                recordRejection(requestState, RejectionReason.FIELD_VALIDATION);
+            }
             List<FieldErrorResponse> errors = ex.errors().stream()
                     .map(error -> new FieldErrorResponse(error.field(), error.message()))
                     .toList();
@@ -124,11 +147,17 @@ public final class HttpApi {
                     "One or more request fields are invalid.",
                     errors);
         } catch (IOException ex) {
+            if (eventRequest) {
+                recordRejection(requestState, RejectionReason.IO_ERROR);
+            }
             // Usually a client disconnect or a failed response write. There is
             // no useful HTTP status to send if the exchange is already broken.
             LOG.debug("HTTP exchange I/O failure method={} path={}: {}",
                     exchange.getRequestMethod(), path, ex.getMessage());
         } catch (Exception ex) {
+            if (eventRequest) {
+                recordRejection(requestState, RejectionReason.INTERNAL_ERROR);
+            }
             LOG.error("unexpected request failure method={} path={}",
                     exchange.getRequestMethod(), path, ex);
             if (exchange.getResponseCode() == -1) {
@@ -144,8 +173,31 @@ public final class HttpApi {
                 }
             }
         } finally {
-            exchange.close();
+            try {
+                exchange.close();
+            } finally {
+                if (eventRequest) {
+                    metrics.requestCompleted(System.nanoTime() - startNanos);
+                }
+            }
         }
+    }
+
+    private void recordRejection(EventRequestState state, RejectionReason reason) {
+        if (state.admitted || state.rejectionRecorded) {
+            return;
+        }
+        state.rejectionRecorded = true;
+        metrics.eventRejected(reason);
+    }
+
+    /**
+     * Mutable per-request outcome. It prevents a response-write failure after
+     * a queue/validation rejection from being counted as a second rejection.
+     */
+    private static final class EventRequestState {
+        private boolean admitted;
+        private boolean rejectionRecorded;
     }
 
     private void handleHealth(HttpExchange exchange) throws IOException {
@@ -165,19 +217,21 @@ public final class HttpApi {
                 snapshot.rejectedCount(),
                 snapshot.processedCount(),
                 snapshot.failedCount(),
-                snapshot.shutdownRejectedCount());
+                snapshot.shutdownRejectedCount(),
+                metrics.snapshot());
         HttpResponses.sendJson(exchange, mapper, status, health, HttpResponses.JSON_CONTENT_TYPE);
     }
 
-    private void handleEvents(HttpExchange exchange) throws IOException {
+    private void handleEvents(HttpExchange exchange, EventRequestState requestState) throws IOException {
         if (!"POST".equals(exchange.getRequestMethod())) {
+            recordRejection(requestState, RejectionReason.METHOD_NOT_ALLOWED);
             methodNotAllowed(exchange, "POST");
             return;
         }
         requireJsonContentType(exchange);
         rejectUnsupportedContentEncoding(exchange);
 
-        byte[] body = BoundedBodyReader.read(exchange, config.maxBodyBytes());
+        byte[] body = BoundedBodyReader.read(exchange, config.maxBodyBytes(), metrics);
         if (body.length == 0) {
             throw new MalformedRequestException("Request body must contain a JSON object");
         }
@@ -202,13 +256,18 @@ public final class HttpApi {
 
         AdmissionResult result = admission.admit(event);
         switch (result) {
-            case ACCEPTED -> HttpResponses.sendJson(
-                    exchange,
-                    mapper,
-                    STATUS_ACCEPTED,
-                    new AdmissionResponse(event.eventId(), "QUEUED"),
-                    HttpResponses.JSON_CONTENT_TYPE);
+            case ACCEPTED -> {
+                requestState.admitted = true;
+                metrics.eventAdmitted();
+                HttpResponses.sendJson(
+                        exchange,
+                        mapper,
+                        STATUS_ACCEPTED,
+                        new AdmissionResponse(event.eventId(), "QUEUED"),
+                        HttpResponses.JSON_CONTENT_TYPE);
+            }
             case QUEUE_FULL -> {
+                recordRejection(requestState, RejectionReason.QUEUE_FULL);
                 exchange.getResponseHeaders().set("Retry-After", "1");
                 sendProblem(exchange, STATUS_SERVICE_UNAVAILABLE,
                         "urn:problem:ingestion:queue-full",
@@ -217,6 +276,7 @@ public final class HttpApi {
                         null);
             }
             case STOPPING -> {
+                recordRejection(requestState, RejectionReason.STOPPING);
                 exchange.getResponseHeaders().set("Retry-After", "5");
                 sendProblem(exchange, STATUS_SERVICE_UNAVAILABLE,
                         "urn:problem:ingestion:stopping",

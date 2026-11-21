@@ -251,7 +251,7 @@ The HTTP edge is the JDK's built-in `HttpServer`:
 
 - one context for `/`,
 - a virtual-thread-per-task executor:
-  `Executors.newThreadPerTaskExecutor(Thread.ofVirtual().name("http-vthread-", 1).factory())`,
+  `Executors.newVirtualThreadPerTaskExecutor()`,
 - HTTP/1.1 only.
 
 This choice keeps the stack small and makes the thread model visible. It is not a production edge: no TLS, no HTTP/2, no sophisticated connection management, and limited observability. The future adapter boundary is `HttpApi`, not the rest of the service.
@@ -329,8 +329,51 @@ Kafka should not be bolted into `HttpApi`. The transport adapter must define ret
 - No deduplication by event ID.
 - No per-client rate limit or fairness.
 - No authentication/TLS.
-- No Prometheus/tracing/request IDs.
+- No Prometheus/tracing/request IDs; `/healthz` exposes JSON counters and a fixed-bucket request-latency histogram only.
 - No schema version negotiation.
 - Logging every processed event at INFO is a demo choice and is noisy at scale.
 - The JDK HTTP server is not a hardened production edge.
 - The shutdown hook uses JVM process termination semantics; a hard kill (`SIGKILL`) cannot drain.
+
+## 16. Request metrics increment (2026-11-21)
+
+The HTTP request executor is now exactly
+`Executors.newVirtualThreadPerTaskExecutor()`. The worker pool, queue capacity,
+admission boundary, response contract, and stop-before-executor-shutdown order
+are unchanged. Virtual threads change the cost of waiting handlers, not the
+queue or processing capacity.
+
+`MetricsCollector` is scoped to `/events` handlers:
+
+- `requestsReceived` counts every event handler attempt, including wrong-method
+  and invalid requests.
+- `requestsAdmitted` increments only after the bounded queue's non-blocking
+  offer returns accepted.
+- `requestsRejected` counts non-admitted event attempts and records exactly one
+  named reason.
+- `bytesRead` counts actual request-body bytes; headers are not counted, and a
+  declared oversized body rejected before reading counts zero.
+- `inFlightRequests` is an `AtomicInteger` gauge incremented at handler start
+  and decremented in `finally` after exchange close.
+- `requestLatency` records one observation per completed event handler. Units
+  are microseconds; the first finite bucket is `<=100` and the last finite
+  bucket is `<=10,000,000`, with an overflow bucket. Quantiles are
+  bucket-resolution estimates.
+
+`LongAdder` is used for counters and histogram buckets. A concurrent snapshot is
+not one atomic multi-counter read, so rejection breakdowns and histogram counts
+can be briefly inconsistent. It is not used as an in-flight balance or a
+precise percentile calculation.
+
+`/healthz` embeds the snapshot as `requestMetrics`. Health and unknown-path
+requests are excluded so the health request does not change its own response.
+
+The new tests cover empty and boundary histogram states, known quantiles,
+overflow, rejection classification, bytes, balanced in-flight counts, queue-full
+non-admission, and 32 concurrent HTTP requests. `mvn clean verify` on
+2026-11-21 ran 66 tests with zero failures, errors, or skips. A current-JAR
+smoke with queue capacity 1 returned `202/202/503`, `400`, `422`, `413`, and
+`415`; health reported 7 received, 2 admitted, 5 rejected, and zero in-flight.
+A bounded manual run of 300 measured requests at concurrency 16 returned 300
+`202` responses; it is documented in [the benchmark README](../../tools/http-ingestion-benchmark/README.md)
+and is not a saturation claim.

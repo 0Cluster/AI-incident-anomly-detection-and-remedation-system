@@ -330,7 +330,141 @@ Then follow the curl examples in the README. Use `Ctrl-C`/SIGTERM to observe the
 
 1. Replace the in-memory queue with a durable transport and define delivery semantics.
 2. Add idempotency/dedup before accepting duplicate event IDs as harmless.
-3. Add real metrics, tracing, and request IDs.
+3. Add Prometheus scraping, tracing, and request IDs; the JSON request metrics and fixed-bucket histogram now exist.
 4. Run a service-level load test and find the saturation point, not just a thread microbenchmark.
 5. Add authentication/authorization and a TLS edge if the service is exposed.
 6. Integrate the incident/evidence path without letting the AI layer invent unsupported facts.
+
+## 17. Virtual-thread executor and truthfully scoped metrics (2026-11-21)
+
+### Executor change
+
+The HTTP handler executor is now exactly:
+
+```java
+Executors.newVirtualThreadPerTaskExecutor()
+```
+
+Previously it was `Executors.newThreadPerTaskExecutor(...)` with a named
+virtual-thread factory. Both run one virtual thread per request task; the
+increment makes the standard Java 21 factory explicit. The processing pool is
+still a fixed platform-thread pool. Virtual threads do not enlarge the queue,
+add CPU capacity, or change the admission boundary.
+
+The shutdown order is still:
+
+1. publish `STOPPING` through the lifecycle write lock,
+2. stop the HTTP listener,
+3. shut down the HTTP executor,
+4. drain workers with the configured deadline,
+5. publish `TERMINATED` or `FORCED_STOP`.
+
+The executor is not shut down before the server finishes submitting request
+tasks. The runtime tests still cover normal drain, stopping rejection, and a
+forced deadline.
+
+### What the request metrics mean
+
+`/healthz` now includes `requestMetrics`. The scope is deliberately `/events`
+only. If `/healthz` counted itself, every read would change the numbers it
+returns.
+
+| Field | Meaning |
+|---|---|
+| `requestsReceived` | Every `/events` handler attempt that started, including invalid and wrong-method requests |
+| `requestsAdmitted` | Subset accepted by the bounded queue; updated only after `offer` succeeds |
+| `requestsRejected` | Subset not admitted; one named reason per request |
+| `bytesRead` | Actual request-body bytes read; no headers; zero for a declared oversized body rejected before reading |
+| `inFlightRequests` | Event handlers currently running; `AtomicInteger`, not a cumulative counter |
+| `requestLatency` | One observation per completed event handler, from handler entry through exchange close |
+
+The queue's existing `offeredCount`, `acceptedCount`, and `processedCount`
+remain separate states. A request can be received and invalid without becoming
+an offer; an offer can be rejected; an accepted event can still be waiting for
+a worker. `202` still means queued only.
+
+Rejection reasons are `malformed_request`, `field_validation`,
+`payload_too_large`, `unsupported_media_type`, `method_not_allowed`,
+`queue_full`, `stopping`, `io_error`, and `internal_error`. A response-write
+failure after an event was admitted is not counted as a rejection, because the
+event was already admitted.
+
+### Latency histogram
+
+Latency is measured with `System.nanoTime()` and reported in microseconds. The
+upper bounds are inclusive: `100`, `250`, `500`, `1_000`, `2_500`, `5_000`,
+`10_000`, `25_000`, `50_000`, `100_000`, `250_000`, `500_000`, `1_000_000`,
+`2_500_000`, `5_000_000`, and `10_000_000` µs. Slower observations go into an
+overflow bucket.
+
+`p50Micros`, `p95Micros`, and `p99Micros` are estimates at bucket resolution:
+the reported value is the bucket's upper bound, not an interpolation. An
+estimate in overflow is `-1`. This is intentionally a small local histogram,
+not a percentile library.
+
+The counters and bucket counters are `LongAdder`s. Concurrent `sum()` calls are
+not one atomic snapshot; while requests complete, reason totals and buckets can
+be briefly inconsistent. The in-flight gauge is separate and balanced in
+`finally`, including error and malformed paths. The implementation does not use
+`ThreadMXBean` platform-thread counts as a virtual-thread count, or heap usage
+as RSS.
+
+### Tests and actual results
+
+`mvn clean verify` on 2026-11-21:
+
+```text
+Tests run: 66, Failures: 0, Errors: 0, Skipped: 0
+BUILD SUCCESS
+```
+
+The new `LatencyHistogramTest` and `MetricsCollectorTest` cover empty state,
+inclusive bucket boundaries, known quantiles, overflow, named rejections,
+bytes, balanced in-flight counts, and concurrent counter updates. The HTTP
+integration suite covers valid, malformed, validation-failed, oversized,
+queue-full, stopping, wrong-method, and 32 concurrent requests. The queue-full
+test asserts `requestsAdmitted=2` and `requestsRejected=1` for two accepted
+events plus one rejected offer.
+
+A current-JAR smoke run on port 18084 with queue capacity 1, one worker, and a
+2-second processing delay returned `202/202/503` for three valid attempts, then
+`400`, `422`, `413`, and `415` for malformed, invalid-field, oversized, and
+unsupported requests. Health reported `requestsReceived=7`,
+`requestsAdmitted=2`, `requestsRejected=5`, `inFlightRequests=0`, and the
+expected five rejection reasons. SIGTERM drained both accepted events and ended
+at `TERMINATED` with exit status 143.
+
+A separate bounded host-only check is available at
+`tools/http-ingestion-benchmark/run.sh`. Actual 2026-11-21 run on OpenJDK
+`21.0.12.1`, 4-core Linux host:
+
+```text
+config: requests=300 concurrency=16 warmup=50@8 queue=1000 workers=4 processingDelayMs=0
+http_status_counts=202:300
+curl_latency_ms min=1.064 p50=8.854 p95=17.644 p99=21.841 max=34.015
+wall_seconds=1.008 measured_throughput_requests_per_second=297.5
+server_metrics_after requestsReceived=350 requestsAdmitted=350 requestsRejected=0 bytesRead=62650 inFlightRequests=0
+server_latency_histogram unit=microseconds count=350 meanMicros=4799.797 p50Micros=5000 p95Micros=10000 p99Micros=50000 overflowCount=0
+server_exit_status=143
+```
+
+The server metrics include 50 warmup requests. The `curl` throughput is
+dominated by starting one short-lived client process per request, so it is not
+a service-capacity result. The service histogram is a bucket estimate. The run
+is not a saturation test, and no 5,000-connection or 25,000-requests/second
+claim is made. The automated concurrency level is 32; the manual level is 16.
+
+To reproduce the bounded check:
+
+```bash
+mvn clean verify
+./tools/http-ingestion-benchmark/run.sh
+```
+
+Stage lower levels first and stop if statuses other than `202` appear, the queue
+grows, or `inFlightRequests` does not return to zero:
+
+```bash
+CONCURRENCY=8 REQUESTS=100 ./tools/http-ingestion-benchmark/run.sh
+CONCURRENCY=16 REQUESTS=300 ./tools/http-ingestion-benchmark/run.sh
+```

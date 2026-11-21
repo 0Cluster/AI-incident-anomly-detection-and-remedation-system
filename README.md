@@ -11,12 +11,15 @@ The repository is being built in small, verifiable daily increments. The current
 
 ## Current status
 
-Verified on 2026-11-20 with Java 21.0.12.1 on a 4-core Linux host (benchmark measured 2026-11-16):
+Verified on 2026-11-21 with Java 21.0.12.1 on a 4-core Linux host (the virtual-thread microbenchmark was measured 2026-11-16 and was not rerun in this increment):
 
-- `mvn clean verify`: **54 tests, 0 failures, 0 errors**.
+- `mvn clean verify`: **66 tests, 0 failures, 0 errors, 0 skipped**.
 - Executable shaded JAR: `services/ingestion-service/target/ingestion-service.jar`.
-- JAR smoke test: 202/400/422/413/415/503 responses, SIGTERM shutdown, final state `TERMINATED`.
-- Microbenchmark: 20,000 tasks, 10 ms blocking work, 200 platform threads, 3 measured runs.
+- HTTP request handling uses `Executors.newVirtualThreadPerTaskExecutor()`; processing remains a fixed platform-thread pool.
+- `/healthz` exposes request/admission metrics and a fixed-bucket latency histogram.
+- JAR smoke test: 202/400/422/413/415/503 responses, balanced request metrics, SIGTERM shutdown, final state `TERMINATED`.
+- Bounded manual HTTP check: 300 measured requests, concurrency 16, all `202`; no saturation claim.
+- Microbenchmark: 20,000 tasks, 10 ms blocking work, 200 platform threads, 3 measured runs (historical, not rerun).
 
 See [docs/project-status.md](docs/project-status.md) for the exact verified/unverified split and raw measurements.
 
@@ -96,7 +99,39 @@ The worst-case default shutdown path is bounded at roughly 22 seconds: 10 s HTTP
 | `500` | Unexpected internal failure | RFC 7807 `problem+json` |
 | `503` | Queue full (`Retry-After: 1`) or service stopping (`Retry-After: 5`) | RFC 7807 `problem+json` |
 
-`GET /healthz` returns `200` while `RUNNING` and `503` while `STOPPING`, with queue counters and capacity.
+`GET /healthz` returns `200` while `RUNNING` and `503` while `STOPPING`, with queue counters, capacity, and `requestMetrics`.
+
+### Request metrics
+
+`requestMetrics` covers `/events` handlers. `/healthz`, unknown paths, and the
+health request itself are excluded, so reading health does not change the
+metrics it returns.
+
+| Field | Definition |
+|---|---|
+| `requestsReceived` | `/events` requests that entered the handler, including wrong-method, malformed, invalid, oversized, queue-full, and stopping requests |
+| `requestsAdmitted` | subset whose event was accepted by the bounded queue; incremented only after the non-blocking offer succeeds |
+| `requestsRejected` | subset that did not reach queue admission, broken down in `rejectionsByReason` |
+| `bytesRead` | request-body bytes actually read; headers and a declared oversized body rejected before reading are not counted |
+| `inFlightRequests` | event handlers currently executing; an atomic gauge, not a counter |
+| `requestLatency` | one observation per completed `/events` handler, from handler entry through exchange close |
+
+Rejection reasons are `malformed_request`, `field_validation`,
+`payload_too_large`, `unsupported_media_type`, `method_not_allowed`,
+`queue_full`, `stopping`, `io_error`, and `internal_error`.
+
+Latency is recorded in **microseconds**. The fixed bucket upper bounds are
+inclusive: `100, 250, 500, 1_000, 2_500, 5_000, 10_000, 25_000, 50_000,
+100_000, 250_000, 500_000, 1_000_000, 2_500_000, 5_000_000, 10_000_000` µs,
+followed by an overflow bucket. `p50Micros`, `p95Micros`, and `p99Micros` are
+estimates at bucket resolution; `-1` means the estimate is in overflow.
+
+Counters use `LongAdder` where contention is expected. Concurrent `sum()`
+values are not one atomic snapshot, so reason counts, rejected totals, and
+histogram buckets can be briefly inconsistent while requests are completing.
+The in-flight gauge uses `AtomicInteger`. The queue's `offeredCount` remains the
+number of validated events that reached the offer boundary; `requestsAdmitted`
+is the subset accepted. `processedCount` is a later worker state.
 
 The accepted event shape is deliberately small: `eventId`, `eventType`, `timestamp`, `source`, and `payload`. Unknown fields are rejected with `422`. There is no schema registry, deduplication, or authentication yet. The Day 1 brief's `400`-for-invalid-fields wording is compared with this existing `422` refinement in [the Day 1 readiness audit](docs/day-01-readiness.md).
 
@@ -106,6 +141,7 @@ The accepted event shape is deliberately small: `eventId`, `eventType`, `timesta
 .
 ├── services/ingestion-service/     # Day 2 service: Java 21 + JDK HttpServer
 ├── tools/virtual-thread-benchmark/ # Standalone virtual vs platform thread benchmark
+├── tools/http-ingestion-benchmark/ # Bounded host-only HTTP request-metrics check
 ├── docs/
 │   ├── architecture/              # Design notes
 │   ├── learning/                  # Walkthroughs, measurements and interview notes
@@ -131,9 +167,10 @@ This is a recorded deviation, not an unmentioned substitution. The trade-offs an
 ```bash
 mvn clean verify
 ./tools/virtual-thread-benchmark/run.sh
+./tools/http-ingestion-benchmark/run.sh
 ```
 
-The benchmark is a microbenchmark of `Thread.sleep` work, not a service load test. On this 4-core host it measured:
+The virtual-thread benchmark is a microbenchmark of `Thread.sleep` work, not a service load test. It was not rerun in the 2026-11-21 metrics increment. On this 4-core host it measured:
 
 | Mode | Median wall | Median throughput | Median p99 |
 |---|---:|---:|---:|
@@ -142,6 +179,23 @@ The benchmark is a microbenchmark of `Thread.sleep` work, not a service load tes
 
 These numbers show the expected advantage for blocking, I/O-like work; they are **not** a claim that virtual threads make CPU-bound work faster. The full table, including all runs and caveats, is in [docs/learning/day-02.md](docs/learning/day-02.md).
 
+The bounded HTTP check is a separate, reproducible admission-path check. It is
+not a saturation benchmark. Actual 2026-11-21 run: 50 warmup requests at
+concurrency 8, then 300 measured requests at concurrency 16, with a queue of
+1,000 and four workers. All 300 measured responses were `202`; the service saw
+350 received/admitted (warmup plus measured), zero rejected, zero in-flight at
+the health read, and shut down to `TERMINATED` with `remainingEvents=0`.
+
+| Measurement | p50 | p95 | p99 |
+|---|---:|---:|---:|
+| Client `curl` end-to-end | 8.854 ms | 17.644 ms | 21.841 ms |
+| Service histogram (bucket estimate) | 5,000 µs | 10,000 µs | 50,000 µs |
+
+The reported 297.5 requests/s is dominated by starting one short-lived `curl`
+process per request; it is not service capacity. See the
+[benchmark README](tools/http-ingestion-benchmark/README.md) for exact commands,
+options, and limitations.
+
 ## Documentation
 
 - [Architecture: Day 2 ingestion](docs/architecture/day-02-ingestion.md)
@@ -149,9 +203,10 @@ These numbers show the expected advantage for blocking, I/O-like work; they are 
 - [Day 1 readiness audit](docs/day-01-readiness.md)
 - [Project status](docs/project-status.md)
 - [Virtual-thread benchmark](tools/virtual-thread-benchmark/README.md)
+- [Bounded HTTP benchmark](tools/http-ingestion-benchmark/README.md)
 - [Project model](PROJECT_MODEL.md)
 - [Roadmap](ROADMAP.md)
 
 ## What is intentionally absent
 
-Kafka, Flink, Iceberg/Paimon, Trino, Qdrant, MySQL, Redis, Docker, Kubernetes, LLM calls, and durable storage are future work. Day 2 runs on one host with in-memory state only.
+Kafka, Flink, Iceberg/Paimon, Trino, Qdrant, MySQL, Redis, Docker, Kubernetes, LLM calls, and durable storage are future work. Day 2 runs on one host with in-memory state only. `/healthz` exposes JSON counters and a latency histogram, but there is no Prometheus scrape endpoint, tracing, dashboard, or external metrics store.

@@ -11,6 +11,7 @@ import org.junit.jupiter.api.Test;
 import java.io.IOException;
 import java.net.InetSocketAddress;
 import java.net.Socket;
+import java.util.concurrent.TimeUnit;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -76,8 +77,11 @@ class IngestionRuntimeTest {
             assertThat(runtime.queue().offer(TestEvents.event("evt-queued-" + i))).isTrue();
         }
 
+        long shutdownStartNanos = System.nanoTime();
         runtime.shutdown();
+        long shutdownMillis = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - shutdownStartNanos);
 
+        assertThat(shutdownMillis).isLessThan(3_000L);
         assertThat(runtime.lifecycle().state()).isEqualTo(IngestionState.FORCED_STOP);
         assertThat(runtime.queue().size()).isGreaterThanOrEqualTo(1);
         assertThat(runtime.queue().snapshot().failedCount()).isGreaterThanOrEqualTo(1);

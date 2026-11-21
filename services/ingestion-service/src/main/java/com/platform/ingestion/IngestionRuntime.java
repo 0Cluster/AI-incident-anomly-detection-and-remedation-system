@@ -5,6 +5,7 @@ import com.platform.ingestion.api.HttpApi;
 import com.platform.ingestion.config.IngestionConfig;
 import com.platform.ingestion.config.JsonSupport;
 import com.platform.ingestion.lifecycle.IngestionLifecycle;
+import com.platform.ingestion.metrics.MetricsCollector;
 import com.platform.ingestion.queue.BoundedEventQueue;
 import com.platform.ingestion.service.EventAdmissionService;
 import com.platform.ingestion.service.EventValidator;
@@ -50,6 +51,7 @@ public final class IngestionRuntime {
     private final IngestionConfig config;
     private final IngestionLifecycle lifecycle;
     private final BoundedEventQueue queue;
+    private final MetricsCollector metrics;
     private final EventWorkerPool workerPool;
     private final HttpApi httpApi;
     private final CountDownLatch shutdownComplete = new CountDownLatch(1);
@@ -72,12 +74,13 @@ public final class IngestionRuntime {
         ObjectMapper mapper = JsonSupport.createObjectMapper();
         this.lifecycle = new IngestionLifecycle();
         this.queue = new BoundedEventQueue(config.queueCapacity());
+        this.metrics = new MetricsCollector();
         EventValidator validator = new EventValidator(
                 mapper, config.maxPayloadBytes(), config.maxPayloadDepth());
         EventAdmissionService admission = new EventAdmissionService(lifecycle, queue);
         this.workerPool = new EventWorkerPool(
                 queue, processor, config.workerCount(), config.pollTimeoutMs(), lifecycle);
-        this.httpApi = new HttpApi(mapper, lifecycle, queue, validator, admission, config);
+        this.httpApi = new HttpApi(mapper, lifecycle, queue, validator, admission, config, metrics);
     }
 
     public void start() {
@@ -89,8 +92,7 @@ public final class IngestionRuntime {
 
             HttpServer newServer = HttpServer.create(
                     new InetSocketAddress(config.bindAddress(), config.port()), config.backlog());
-            ExecutorService newHttpExecutor = Executors.newThreadPerTaskExecutor(
-                    Thread.ofVirtual().name("http-vthread-", 1).factory());
+            ExecutorService newHttpExecutor = Executors.newVirtualThreadPerTaskExecutor();
 
             // Publish the resources before start() so the failure path can
             // still stop a partially started server/executor.
@@ -222,6 +224,10 @@ public final class IngestionRuntime {
 
     public BoundedEventQueue queue() {
         return queue;
+    }
+
+    public MetricsCollector metrics() {
+        return metrics;
     }
 
     public EventWorkerPool workerPool() {
