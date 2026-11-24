@@ -7,6 +7,8 @@ import com.platform.ingestion.config.JsonSupport;
 import com.platform.ingestion.lifecycle.IngestionLifecycle;
 import com.platform.ingestion.metrics.MetricsCollector;
 import com.platform.ingestion.queue.BoundedEventQueue;
+import com.platform.ingestion.ratelimit.NoopRateLimiter;
+import com.platform.ingestion.ratelimit.RateLimiter;
 import com.platform.ingestion.service.EventAdmissionService;
 import com.platform.ingestion.service.EventValidator;
 import com.platform.ingestion.worker.EventProcessor;
@@ -54,6 +56,7 @@ public final class IngestionRuntime {
     private final MetricsCollector metrics;
     private final EventWorkerPool workerPool;
     private final HttpApi httpApi;
+    private final AutoCloseable ownedResources;
     private final CountDownLatch shutdownComplete = new CountDownLatch(1);
 
     private final AtomicBoolean started = new AtomicBoolean(false);
@@ -68,8 +71,21 @@ public final class IngestionRuntime {
     }
 
     public IngestionRuntime(IngestionConfig config, EventProcessor processor) {
+        this(config, processor, NoopRateLimiter.INSTANCE, null);
+    }
+
+    /**
+     * Full Day 3 wiring. {@code ownedResources}, when present, is closed only
+     * after the HTTP listener/executor are stopped and workers have drained.
+     */
+    public IngestionRuntime(
+            IngestionConfig config,
+            EventProcessor processor,
+            RateLimiter rateLimiter,
+            AutoCloseable ownedResources) {
         this.config = Objects.requireNonNull(config, "config must not be null");
         Objects.requireNonNull(processor, "processor must not be null");
+        this.ownedResources = ownedResources;
 
         ObjectMapper mapper = JsonSupport.createObjectMapper();
         this.lifecycle = new IngestionLifecycle();
@@ -80,7 +96,9 @@ public final class IngestionRuntime {
         EventAdmissionService admission = new EventAdmissionService(lifecycle, queue);
         this.workerPool = new EventWorkerPool(
                 queue, processor, config.workerCount(), config.pollTimeoutMs(), lifecycle);
-        this.httpApi = new HttpApi(mapper, lifecycle, queue, validator, admission, config, metrics);
+        this.httpApi = new HttpApi(mapper, lifecycle, queue, validator, admission,
+                Objects.requireNonNull(rateLimiter, "rateLimiter must not be null"),
+                config, metrics);
     }
 
     public void start() {
@@ -199,7 +217,19 @@ public final class IngestionRuntime {
             lifecycle.markTerminated(true);
         } finally {
             removeShutdownHook();
+            closeOwnedResources();
             shutdownComplete.countDown();
+        }
+    }
+
+    private void closeOwnedResources() {
+        if (ownedResources == null) {
+            return;
+        }
+        try {
+            ownedResources.close();
+        } catch (Exception ex) {
+            LOG.warn("owned Day 3 resources failed to close: {}", ex.toString());
         }
     }
 

@@ -1,6 +1,7 @@
 target/
 out/
 *.class
+.env
 .idea/
 *.iml
 .vscode/

@@ -4,6 +4,8 @@
 **Runtime:** Java 21.0.12.1, Maven 3.10.0, four-core Linux host.
 **Scope:** one process, in-memory queue, no durable store and no external infrastructure.
 
+> Historical Day 2 design. Day 3 adds worker-side MySQL persistence and a Redis admission limiter; the bounded HTTP/queue behavior below remains authoritative. `202` is still queue-only.
+
 ## 1. Goal and non-goal
 
 The goal is a correct, understandable ingestion boundary that can say no:

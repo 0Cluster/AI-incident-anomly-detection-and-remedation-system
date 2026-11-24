@@ -11,6 +11,8 @@ import com.platform.ingestion.metrics.MetricsCollector.RejectionReason;
 import com.platform.ingestion.model.EventPayload;
 import com.platform.ingestion.queue.EventQueue;
 import com.platform.ingestion.queue.QueueSnapshot;
+import com.platform.ingestion.ratelimit.RateLimitDecision;
+import com.platform.ingestion.ratelimit.RateLimiter;
 import com.platform.ingestion.service.AdmissionResult;
 import com.platform.ingestion.service.EventAdmissionService;
 import com.platform.ingestion.service.EventValidator;
@@ -36,7 +38,11 @@ import java.util.Objects;
  *   <li>413: body exceeded the byte ceiling, including chunked bodies.</li>
  *   <li>415: unsupported Content-Type or non-identity Content-Encoding.</li>
  *   <li>422: field/schema validation failed.</li>
- *   <li>503: queue full (Retry-After: 1) or shutting down (Retry-After: 5).</li>
+ *   <li>429: the configured per-source Redis sliding-window quota rejected
+ *       the validated event before queue admission.</li>
+ *   <li>503: queue full (Retry-After: 1), limiter unavailable under the
+ *       fail-closed policy (Retry-After: 1), or shutting down
+ *       (Retry-After: 5).</li>
  * </ul>
  */
 public final class HttpApi {
@@ -51,6 +57,7 @@ public final class HttpApi {
     private static final int STATUS_PAYLOAD_TOO_LARGE = 413;
     private static final int STATUS_UNSUPPORTED_MEDIA_TYPE = 415;
     private static final int STATUS_UNPROCESSABLE_ENTITY = 422;
+    private static final int STATUS_TOO_MANY_REQUESTS = 429;
     private static final int STATUS_INTERNAL_SERVER_ERROR = 500;
     private static final int STATUS_SERVICE_UNAVAILABLE = 503;
 
@@ -59,6 +66,7 @@ public final class HttpApi {
     private final EventQueue queue;
     private final EventValidator validator;
     private final EventAdmissionService admission;
+    private final RateLimiter rateLimiter;
     private final IngestionConfig config;
     private final MetricsCollector metrics;
 
@@ -68,6 +76,7 @@ public final class HttpApi {
             EventQueue queue,
             EventValidator validator,
             EventAdmissionService admission,
+            RateLimiter rateLimiter,
             IngestionConfig config,
             MetricsCollector metrics) {
         this.mapper = Objects.requireNonNull(mapper);
@@ -75,6 +84,7 @@ public final class HttpApi {
         this.queue = Objects.requireNonNull(queue);
         this.validator = Objects.requireNonNull(validator);
         this.admission = Objects.requireNonNull(admission);
+        this.rateLimiter = Objects.requireNonNull(rateLimiter);
         this.config = Objects.requireNonNull(config);
         this.metrics = Objects.requireNonNull(metrics);
     }
@@ -254,6 +264,10 @@ public final class HttpApi {
             throw new MalformedRequestException("Request body could not be mapped to an event", ex);
         }
 
+        if (!checkRateLimit(exchange, event, requestState)) {
+            return;
+        }
+
         AdmissionResult result = admission.admit(event);
         switch (result) {
             case ACCEPTED -> {
@@ -285,6 +299,66 @@ public final class HttpApi {
                         null);
             }
         }
+    }
+
+    /**
+     * The event {@code source} is the current tenant-like key because the Day 2
+     * contract has no authenticated tenant field. The limiter runs only after
+     * schema validation and before queue admission, so malformed requests do
+     * not consume quota. A limiter error is never treated as approval unless
+     * the limiter itself has explicitly applied a configured fail-open policy.
+     */
+    private boolean checkRateLimit(
+            HttpExchange exchange, EventPayload event, EventRequestState requestState)
+            throws IOException {
+        RateLimitDecision decision;
+        try {
+            decision = rateLimiter.check(event.source(), event.eventId());
+        } catch (RuntimeException ex) {
+            LOG.warn("rate limiter check failed tenant={} eventId={} error={}",
+                    event.source(), event.eventId(), ex.toString());
+            decision = RateLimitDecision.unavailable();
+        }
+
+        switch (decision.outcome()) {
+            case ALLOWED -> {
+                if (decision.degraded()) {
+                    metrics.rateLimiterDegraded();
+                    LOG.warn("admission allowed by degraded rate limiter tenant={} eventId={}",
+                            event.source(), event.eventId());
+                }
+                return true;
+            }
+            case DENIED -> {
+                recordRejection(requestState, RejectionReason.RATE_LIMITED);
+                exchange.getResponseHeaders().set(
+                        "Retry-After", Long.toString(decision.retryAfterSeconds()));
+                LOG.info("admission rejected: reason=rate_limited tenant={} eventId={} "
+                                + "count={} retryAfterSeconds={}",
+                        event.source(), event.eventId(), decision.currentCount(),
+                        decision.retryAfterSeconds());
+                sendProblem(exchange, STATUS_TOO_MANY_REQUESTS,
+                        "urn:problem:ingestion:rate-limited",
+                        "Too Many Requests",
+                        "Rate limit exceeded for this source; retry after "
+                                + decision.retryAfterSeconds() + " second(s).",
+                        null);
+                return false;
+            }
+            case UNAVAILABLE -> {
+                recordRejection(requestState, RejectionReason.LIMITER_UNAVAILABLE);
+                exchange.getResponseHeaders().set("Retry-After", "1");
+                LOG.warn("admission rejected: reason=limiter_unavailable tenant={} eventId={}",
+                        event.source(), event.eventId());
+                sendProblem(exchange, STATUS_SERVICE_UNAVAILABLE,
+                        "urn:problem:ingestion:limiter-unavailable",
+                        "Service Unavailable",
+                        "Admission limiter is unavailable; the event was not queued.",
+                        null);
+                return false;
+            }
+        }
+        return true;
     }
 
     private static void requireJsonContentType(HttpExchange exchange) {

@@ -2,6 +2,8 @@
 
 This is the walkthrough I would use to explain Day 2 in an interview or code review. It includes the actual measurements from the local runs, including the unflattering first virtual-thread run.
 
+> Historical Day 2 walkthrough. Day 3 keeps this admission path and adds worker-side MySQL persistence plus a Redis limiter; `202` remains queue-only.
+
 ## 1. What was built
 
 A bounded HTTP ingestion service:

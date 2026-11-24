@@ -1,0 +1,63 @@
+name: capstone
+
+# Day 3 local dependencies. Only the "db" profile is used by the ingestion
+# service. Credentials come from an untracked .env file; see .env.example.
+services:
+  mysql:
+    image: mysql:8.0.40
+    profiles: ["db"]
+    container_name: capstone-mysql
+    restart: "no"
+    environment:
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:?set MYSQL_ROOT_PASSWORD in .env}
+      MYSQL_DATABASE: ${MYSQL_DATABASE:-incidents}
+      MYSQL_USER: ${MYSQL_USER:-incident}
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD:?set MYSQL_PASSWORD in .env}
+      TZ: UTC
+    command:
+      - --character-set-server=utf8mb4
+      - --collation-server=utf8mb4_0900_ai_ci
+      - --default-time-zone=+00:00
+      - --innodb-buffer-pool-size=128M
+      - --max-connections=40
+      - --performance-schema=OFF
+    ports:
+      - "127.0.0.1:3306:3306"
+    volumes:
+      - capstone-mysql-data:/var/lib/mysql
+    healthcheck:
+      test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 -uroot -p$$MYSQL_ROOT_PASSWORD --silent"]
+      interval: 5s
+      timeout: 3s
+      retries: 24
+      start_period: 20s
+    mem_limit: 512m
+    cpus: 1.0
+
+  redis:
+    image: redis:7.4.2-alpine
+    profiles: ["db"]
+    container_name: capstone-redis
+    restart: "no"
+    command:
+      - redis-server
+      - --save
+      - ""
+      - --appendonly
+      - "no"
+      - --maxmemory
+      - 96mb
+      - --maxmemory-policy
+      - noeviction
+    ports:
+      - "127.0.0.1:6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+    mem_limit: 128m
+    cpus: 0.5
+
+volumes:
+  capstone-mysql-data:

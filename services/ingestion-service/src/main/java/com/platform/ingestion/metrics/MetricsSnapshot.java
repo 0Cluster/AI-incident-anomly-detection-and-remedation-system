@@ -20,6 +20,7 @@ public record MetricsSnapshot(
         long requestsRejected,
         long bytesRead,
         int inFlightRequests,
+        long rateLimiterDegraded,
         Map<String, Long> rejectionsByReason,
         LatencySnapshot requestLatency) {
 

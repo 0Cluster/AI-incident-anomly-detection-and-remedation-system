@@ -21,6 +21,11 @@ The script starts the JAR on `127.0.0.1:18082`, performs a warmup, sends the
 measured requests, reads `/healthz`, sends `SIGTERM`, and prints the results.
 It fails if the service does not become ready or the JAR is missing.
 
+On Day 3 the script explicitly sets `INGESTION_PERSISTENCE_ENABLED=false` and
+`INGESTION_RATE_LIMIT_ENABLED=false`. It remains the historical Day 2 in-memory
+admission check and does not require MySQL/Redis. It is not a Day 3 DB/Redis
+benchmark.
+
 ## Options
 
 Environment variables are read with these defaults:
@@ -83,7 +88,8 @@ values are bucket-resolution estimates, not exact interpolated percentiles.
   45 ms.
 - It does not saturate the queue or test sustained overload, reconnects, TLS,
   authentication, crash recovery, or multi-instance behavior.
-- It uses one fixed event ID. The service has no deduplication, so repeated IDs
-  are accepted; that is expected Day 2 behavior.
+- It uses one fixed event ID. With Day 3 persistence disabled for this check,
+  there is no durable MySQL deduplication; repeated IDs are accepted, as in
+  Day 2.
 - The automated suite tests 32 concurrent HTTP requests. The manual run above
   tests 16 concurrent `curl` processes; no higher manual level was run.

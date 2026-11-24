@@ -3,8 +3,9 @@ package com.platform.ingestion.api;
 import com.platform.ingestion.metrics.MetricsSnapshot;
 
 /**
- * Operational snapshot. These counters are process-local; they reset on
- * restart because there is no persistent store yet.
+ * Operational snapshot. Queue and request counters are process-local and reset
+ * on restart; they do not report MySQL or Redis health. Durable event rows are
+ * queried from MySQL separately.
  */
 public record HealthResponse(
         String status,

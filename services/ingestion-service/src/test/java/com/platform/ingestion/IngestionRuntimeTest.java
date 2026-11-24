@@ -2,6 +2,7 @@ package com.platform.ingestion;
 
 import com.platform.ingestion.config.IngestionConfig;
 import com.platform.ingestion.lifecycle.IngestionState;
+import com.platform.ingestion.ratelimit.NoopRateLimiter;
 import com.platform.ingestion.support.RecordingProcessor;
 import com.platform.ingestion.support.SlowProcessor;
 import com.platform.ingestion.support.TestEvents;
@@ -12,6 +13,7 @@ import java.io.IOException;
 import java.net.InetSocketAddress;
 import java.net.Socket;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -86,6 +88,21 @@ class IngestionRuntimeTest {
         assertThat(runtime.queue().size()).isGreaterThanOrEqualTo(1);
         assertThat(runtime.queue().snapshot().failedCount()).isGreaterThanOrEqualTo(1);
         assertThat(runtime.workerPool().isTerminated()).isTrue();
+    }
+
+    @Test
+    void shutdownClosesOwnedDependenciesAfterWorkersStop() {
+        AtomicBoolean closed = new AtomicBoolean(false);
+        runtime = new IngestionRuntime(
+                config(10, 1, 1_000),
+                new RecordingProcessor(1),
+                NoopRateLimiter.INSTANCE,
+                () -> closed.set(true));
+        runtime.start();
+
+        runtime.shutdown();
+
+        assertThat(closed).isTrue();
     }
 
     private static IngestionConfig config(int queueCapacity, int workers, long drainTimeoutMs) {

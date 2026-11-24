@@ -1,6 +1,6 @@
 # Agent Brief and Decision Record
 
-This file records the Day 2 working brief, the deliberate deviations, and the verification evidence. It is a normalized transcription of the session brief, not a claim of verbatim wording.
+This file records the Day 2 and Day 3 working briefs, the deliberate deviations, and the verification evidence. It is a normalized transcription of the session brief, not a claim of verbatim wording.
 
 ## Day 2 brief (normalized)
 
@@ -176,7 +176,31 @@ feat(ingestion): implement bounded java 21 ingestion service
 - Durable transport (Kafka) and an outbox/idempotency strategy.
 - Real metrics (Micrometer/Prometheus) and request IDs.
 - Authentication/authorization, TLS, per-client rate limits.
-- Schema/versioning and deduplication policy.
+- Schema/versioning and deduplication policy (Day 3 adds MySQL event-ID uniqueness; transport-level dedupe is still future).
 - Load testing with a real HTTP tool and service-level SLOs.
 - Replace the JDK HTTP edge or harden it if the project moves beyond a local capstone.
 - Connect the ingestion contract to the future stream/lakehouse/AI investigation stages.
+
+## Day 3 brief (normalized)
+
+Add the smallest compatible persistence/admission increment:
+
+- MySQL 8.0/InnoDB remains the durable source of truth for committed events and incidents.
+- Flyway-managed schema, HikariCP with configurable pool/timeout, no committed secrets.
+- Event IDs are durable idempotency keys; duplicate IDs do not create duplicate rows.
+- Incident transitions use a non-null optimistic version; zero affected rows is a conflict.
+- Redis 7 Lua sliding-window limiter: server `TIME`, per-tenant key, unique request member, prune/count/reject-or-add/expire atomically.
+- Existing `POST /events` maps quota denial to `429`; Redis outage is fail-closed by default and explicit.
+- No Kafka, lakehouse, AI, frontend, HA, exactly-once, or cross-system atomicity claim.
+
+Deliberate decisions and deviations:
+
+- Event persistence stays worker-side behind `EventProcessor`, so `202` remains bounded queue admission and is not made durable. MySQL is a source of truth only for committed rows.
+- The limiter runs after validation and before queue admission. It uses event `source` as the tenant-like key because there is no authenticated tenant field; this is not a security boundary.
+- The supplied repository had no Compose file, schema, incident model, or Redis client. The increment adds a local `db` profile, Flyway schema, and the explicit libraries rather than assuming hidden infrastructure.
+- Incidents have `service_name` and a service/time index because the repository now has a real `findRecentByService` query. No `incident_events` or `audit_logs` table is added without a contract.
+- Redis `SET NX PX` is not used as a persistence dedup gate. MySQL primary-key uniqueness is the durable guard.
+- `429` counts as an HTTP admission rejection; it does not mean MySQL rejected or persisted the event.
+- The default quota is 100 per source per 1-second Redis window; this is a local default, not a capacity claim.
+
+Verification is recorded in [docs/project-status.md](docs/project-status.md) and [docs/learning/day-03.md](docs/learning/day-03.md). The Day 2 brief and measurements above are historical and remain unchanged.

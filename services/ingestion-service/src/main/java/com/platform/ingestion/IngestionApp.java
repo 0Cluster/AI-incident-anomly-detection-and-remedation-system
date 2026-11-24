@@ -1,8 +1,14 @@
 package com.platform.ingestion;
 
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.platform.ingestion.config.Day3Config;
 import com.platform.ingestion.config.IngestionConfig;
+import com.platform.ingestion.config.JsonSupport;
+import com.platform.ingestion.worker.LoggingEventProcessor;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+
+import java.time.Duration;
 
 /**
  * Executable entry point. The main thread blocks on a latch; the JVM shutdown
@@ -18,15 +24,30 @@ public final class IngestionApp {
 
     public static void main(String[] args) {
         IngestionConfig config;
+        Day3Config day3Config;
         try {
             config = IngestionConfig.fromEnvironment();
+            day3Config = Day3Config.fromEnvironment();
         } catch (RuntimeException ex) {
             System.err.println("Invalid ingestion configuration: " + ex.getMessage());
             System.exit(2);
             return;
         }
 
-        IngestionRuntime runtime = new IngestionRuntime(config);
+        ObjectMapper mapper = JsonSupport.createObjectMapper();
+        Day3Resources resources;
+        try {
+            resources = Day3Resources.open(
+                    day3Config, mapper,
+                    new LoggingEventProcessor(Duration.ofMillis(config.processingDelayMs())));
+        } catch (RuntimeException ex) {
+            LOG.error("could not initialize Day 3 dependencies", ex);
+            System.exit(1);
+            return;
+        }
+
+        IngestionRuntime runtime = new IngestionRuntime(
+                config, resources.eventProcessor(), resources.rateLimiter(), resources);
         try {
             runtime.start();
             runtime.await();

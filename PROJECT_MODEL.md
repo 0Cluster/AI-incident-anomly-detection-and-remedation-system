@@ -9,7 +9,7 @@ events -> bounded ingestion -> durable stream -> processing/correlation
        -> lakehouse tables -> SQL/analytics -> incident context -> AI investigation
 ```
 
-A second resume project, a Rust LSM-tree key-value engine, lives in the same 15-day capstone but is built in later increments. Day 2 is only the first stage of the platform: bounded, observable ingestion.
+A second resume project, a Rust LSM-tree key-value engine, lives in the same 15-day capstone but is built in later increments. Day 2 built bounded, observable ingestion. Day 3 adds asynchronous MySQL persistence, internal incident versioning, and a Redis admission limiter.
 
 ## What the platform is for
 
@@ -29,55 +29,59 @@ The platform should ingest those events safely, preserve enough context to corre
 Planned capabilities, in order:
 
 1. **Bounded ingestion** (implemented Day 2): validate and admit events without allowing overload to become unbounded memory growth.
-2. **Durable transport and processing** (planned): Kafka-backed intake, stream processing, deduplication, windows/correlation.
-3. **Lakehouse analytics** (planned): Iceberg-based tables queried through Trino; Paimon is a stretch option, not the baseline.
-4. **Incident correlation and detection** (planned): normalize signals into incident candidates with evidence.
-5. **AI investigation** (planned): Groq-backed generation with a mandatory offline mock fallback; retrieval and report generation with guarded and fast modes measured separately.
-6. **Operational hardening** (planned): observability, security boundaries, load tests, failure drills.
+2. **Durable state** (implemented Day 3): workers persist events to MySQL; incidents have an optimistic version; Redis enforces a per-source sliding-window quota.
+3. **Durable transport and processing** (planned): Kafka-backed intake, stream processing, windows/correlation. Day 3 persistence does not make queue admission durable.
+4. **Lakehouse analytics** (planned): Iceberg-based tables queried through Trino; Paimon is a stretch option, not the baseline.
+5. **Incident correlation and detection** (planned): normalize signals into incident candidates with evidence; the Day 3 incident table/version is the foundation, not the public workflow.
+6. **AI investigation** (planned): Groq-backed generation with a mandatory offline mock fallback; retrieval and report generation with guarded and fast modes measured separately.
+7. **Operational hardening** (planned): observability, security boundaries, load tests, failure drills.
 
 ### Project B: Rust LSM-tree key-value engine
 
-Planned later: memtable, WAL, SSTable, compaction, bloom filters, snapshots, recovery, and benchmarks. It is intentionally not mixed into the Day 2 Java service.
+Planned later: memtable, WAL, SSTable, compaction, bloom filters, snapshots, recovery, and benchmarks. It is intentionally not mixed into the Java ingestion service.
 
-## Day 2 architecture model
+## Day 3 architecture model
 
 ```text
-                       +--------------------------------------+
-                       |        IngestionRuntime              |
-                       |                                      |
-HTTP request  -------> |  HttpApi (JDK HttpServer)            |
-                       |    |                                 |
-                       |    +--> content-type/encoding checks |
-                       |    +--> bounded body reader          |
-                       |    +--> Jackson readTree             |
-                       |    +--> EventValidator (422/400)     |
-                       |    +--> EventPayload (deep copy)     |
-                       |    +--> EventAdmissionService        |
-                       |             |                        |
-                       |             v                        |
-                       |   IngestionLifecycle read lock       |
-                       |             |                        |
-                       |   BoundedEventQueue (offer)          |
-                       |             |                        |
-                       |             v                        |
-                       |   fixed platform worker pool         |
-                       |   (EventProcessor placeholder)       |
-                       |                                      |
-                       |  shutdown hook -> STOPPING -> drain   |
-                       +--------------------------------------+
+                       +------------------------------------------+
+                       |            IngestionRuntime              |
+                       |                                          |
+HTTP request  -------> | HttpApi (JDK HttpServer)                 |
+                       |   +--> body/Content-Type/timestamp checks |
+                       |   +--> EventValidator (422/400)            |
+                       |   +--> EventPayload (deep copy)            |
+                       |   +--> Redis Lua limiter                   |
+                       |          allowed | 429 | 503 fail-closed  |
+                       |   +--> EventAdmissionService               |
+                       |             |                            |
+                       |   IngestionLifecycle read lock             |
+                       |             |                            |
+                       |   BoundedEventQueue (non-blocking offer)   |
+                       |             |                            |
+                       |             v                            |
+                       |   fixed platform worker pool               |
+                       |       JdbcEventProcessor                   |
+                       |       +--> HikariCP --> MySQL events       |
+                       |       +--> bounded transient retry         |
+                       |                                          |
+                       | shutdown: HTTP -> executor -> drain ->     |
+                       |           close Redis pool -> Hikari pool  |
+                       +------------------------------------------+
 ```
 
-Key in-memory components:
+Day 3 components:
 
-- `HttpApi`: status mapping, RFC 7807 responses, health endpoint.
-- `BoundedBodyReader`: byte-counting body reader that never trusts `Content-Length` alone.
-- `EventValidator`: exact fields, scalar limits, timestamp syntax, payload byte/depth limits.
-- `EventPayload`: immutable record with defensive deep copies of mutable Jackson trees.
-- `IngestionLifecycle`: fair read/write lock coordinating admission and shutdown.
-- `BoundedEventQueue`: non-blocking bounded `ArrayBlockingQueue` plus counters.
-- `EventAdmissionService`: the only path from validated HTTP input to the queue.
-- `EventWorkerPool`: fixed platform-thread consumers with a synchronous handoff (no task backlog); drains after admission closes.
-- `IngestionRuntime`: wiring, HTTP executor, shutdown hook, bounded shutdown sequence.
+- `HttpApi`: existing routes/statuses plus `429` rate-limited and `503` limiter-unavailable mapping.
+- `RedisSlidingWindowRateLimiter`: one Lua script; Redis `TIME` is the clock; one sorted-set key per event `source`.
+- `EventAdmissionService` / `BoundedEventQueue`: unchanged Day 2 admission semantics. The limiter runs before this path.
+- `JdbcEventProcessor`: worker-side event insert behind `EventProcessor`; idempotent duplicate handling and bounded retries for transient SQL states.
+- `Database`: one owned HikariCP pool plus Flyway migration.
+- `JdbcEventRepository`: `events` PK idempotency and read-back.
+- `JdbcIncidentRepository`: create/read/list and `WHERE incident_id=? AND version=?` transition. Internal only; no incident HTTP route.
+- `Day3Resources`: lifecycle owner for the pool and Redis client; closed only after workers drain.
+- `IngestionRuntime`: unchanged bounded shutdown ordering plus dependency close at the end.
+
+The Day 2 in-memory request path remains documented in [docs/architecture/day-02-ingestion.md](docs/architecture/day-02-ingestion.md).
 
 ## Correctness invariants
 
@@ -93,6 +97,11 @@ Key in-memory components:
 9. **Failed processing does not kill the worker**: an `EventProcessor` exception increments `failedCount`; the worker continues.
 10. **Forced stop is visible**: if the drain deadline expires, the final state is `FORCED_STOP` and remaining queued events are reported.
 11. **Loopback by default**: the unauthenticated HTTP listener binds to `127.0.0.1`; exposing another interface requires an explicit configuration change.
+12. **Durable event identity**: `events.event_id` is the primary key. A duplicate insert is an idempotent duplicate, not a second row.
+13. **Optimistic incident protection**: incident updates increment `version` only when the caller's expected version matches. Zero affected rows is a conflict.
+14. **Transaction discipline**: production event/incident writes are single auto-commit statements. No transaction is held open across HTTP/LLM calls. The rollback test uses an explicit transaction to prove partial rows do not survive.
+15. **Limiter atomicity**: prune/count/duplicate-check/add/expire is one Lua script. Concurrent instances sharing the same key cannot exceed quota, and application host time is not used.
+16. **Dependency failure is explicit**: Redis failure is fail-closed by default; fail-open is opt-in, logged, and counted in `rateLimiterDegraded`. MySQL failure is counted as a worker failure after bounded retries, not returned as a successful durable write.
 
 ## Technology decisions
 
@@ -106,9 +115,12 @@ Key in-memory components:
 | Queue | `ArrayBlockingQueue` | Implemented | Bounded, non-blocking `offer`, simple to reason about |
 | Workers | Fixed platform-thread pool | Implemented | Processing concurrency is explicitly capped |
 | HTTP concurrency | Virtual-thread-per-task executor | Implemented | I/O-like request handling without a large platform pool |
-| Logging | SLF4J + Logback | Implemented | Standard, no framework lifecycle |
-| Tests | JUnit 5 + AssertJ | Implemented | Fast unit tests, real HTTP integration tests, deterministic latches |
-| Durable stream | Kafka | Planned | Needed after Day 2; explicitly out of scope today |
+| Logging | SLF4J + Logback | Implemented | Standard, no framework lifecycle; structured key=value context for Day 3 paths |
+| Tests | JUnit 5 + AssertJ | Implemented | Fast unit tests, real HTTP/MySQL/Redis integration tests, deterministic latches |
+| Durable state | MySQL 8.0/InnoDB + Flyway | Implemented Day 3 | Durable event/incident rows and a tracked schema |
+| Connection pool | HikariCP | Implemented Day 3 | Bounded, configurable JDBC pool owned by the runtime |
+| Admission limiter | Redis 7 + Lua | Implemented Day 3 | Atomic sliding window for the existing `/events` path |
+| Durable stream | Kafka | Planned | Still needed for a queue that survives process restart |
 | Processing | Flink or equivalent | Planned | Stream correlation/windowing is future work |
 | Lakehouse | Iceberg + Trino (Paimon stretch) | Planned | Queryable analytical history |
 | Retrieval | Qdrant | Planned | Evidence retrieval for AI investigation |
@@ -128,15 +140,16 @@ The decision should remain visible in review. If the platform later needs a hard
 
 ## Scope discipline
 
-Day 2 intentionally does **not** include:
+Day 3 intentionally does **not** include:
 
-- Kafka, Flink, Iceberg, Paimon, Trino, Qdrant, MySQL, Redis, Docker, or Kubernetes.
-- Durable storage, replication, exactly-once delivery, or replay.
-- Authentication, authorization, TLS, per-tenant quotas, or schema registry.
-- LLM calls or MCP tools.
-- A production-grade metrics/tracing stack.
+- Kafka, Flink, Iceberg, Paimon, Trino, Qdrant, MongoDB, Cassandra, Kubernetes, or a frontend.
+- A durable queue, replication, failover, exactly-once delivery, or replay.
+- Public incident APIs, incident-event relationships, or audit-log tables.
+- Authentication, authorization, TLS, or authenticated tenant identity. The limiter uses the client-supplied event `source`; it is not a security boundary.
+- Redis deduplication as an authoritative persistence gate, cross-system atomicity, or an outbox.
+- LLM calls, MCP tools, or a production-grade metrics/tracing stack.
 
-These are future increments, not hidden claims. See [ROADMAP.md](ROADMAP.md) and [docs/project-status.md](docs/project-status.md).
+MySQL and Redis are single local containers on loopback. Their Compose limits are local-development bounds. See [ROADMAP.md](ROADMAP.md) and [docs/project-status.md](docs/project-status.md).
 
 ## Performance philosophy
 
@@ -169,14 +182,14 @@ Rules:
 - `eventId`, `eventType`, and `source` are non-blank strings up to 128 characters.
 - `timestamp` must be an ISO-8601 instant.
 - `payload` may be any JSON value except JSON `null`; it is bounded by serialized bytes and nesting depth.
-- Duplicate JSON keys are not detected; Jackson's last value wins. There is no deduplication by `eventId`.
+- Duplicate JSON keys are not detected; Jackson's last value wins. HTTP admission does not deduplicate; MySQL worker inserts are idempotent by `eventId` through the primary key.
 
-This contract is intentionally strict for Day 2. Schema evolution, compatibility, and a dedupe policy come with durable transport.
+This contract is intentionally strict and preserved from Day 2. Schema evolution and transport-level replay/dedupe semantics remain future work; the MySQL event ID is only the durable worker-side guard.
 
 ## Next model steps
 
-1. Make the queue boundary replaceable by a durable transport adapter.
-2. Add idempotency and replay semantics before claiming reliable delivery.
-3. Add service-level load tests and real metrics.
-4. Connect incident correlation and AI investigation only after the evidence path is trustworthy.
+1. Make the queue boundary replaceable by a durable transport adapter (Kafka), and define what `202` means after that change.
+2. Add replay/retry/dead-letter semantics before claiming reliable delivery. The Day 3 bounded retry is not a durable retry queue.
+3. Add service-level load tests and real metrics for the DB/Redis path.
+4. Connect incident correlation and AI investigation only after the evidence path is trustworthy; add public incident APIs only with their contract.
 5. Keep the Rust LSM project a separate, clearly scoped engine rather than an unmaintained sidecar.
