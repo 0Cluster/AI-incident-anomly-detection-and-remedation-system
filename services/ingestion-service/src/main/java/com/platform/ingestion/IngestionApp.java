@@ -47,7 +47,8 @@ public final class IngestionApp {
         }
 
         IngestionRuntime runtime = new IngestionRuntime(
-                config, resources.eventProcessor(), resources.rateLimiter(), resources);
+                config, resources.eventProcessor(), resources.rateLimiter(), resources,
+                resources.incidentCircuitBreakerSnapshotSupplier());
         try {
             runtime.start();
             runtime.await();

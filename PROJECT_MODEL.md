@@ -9,7 +9,7 @@ events -> bounded ingestion -> durable stream -> processing/correlation
        -> lakehouse tables -> SQL/analytics -> incident context -> AI investigation
 ```
 
-A second resume project, a Rust LSM-tree key-value engine, lives in the same 15-day capstone but is built in later increments. Day 2 built bounded, observable ingestion. Day 3 adds asynchronous MySQL persistence, internal incident versioning, and a Redis admission limiter.
+A second resume project, a Rust LSM-tree key-value engine, lives in the same 15-day capstone but is built in later increments. Day 2 built bounded, observable ingestion. Day 3 added asynchronous MySQL persistence, internal incident versioning, and a Redis admission limiter. Day 4 added database-enforced epoch fencing, transactional incident audit rollback, and a Resilience4j circuit breaker around incident writes.
 
 ## What the platform is for
 
@@ -30,17 +30,18 @@ Planned capabilities, in order:
 
 1. **Bounded ingestion** (implemented Day 2): validate and admit events without allowing overload to become unbounded memory growth.
 2. **Durable state** (implemented Day 3): workers persist events to MySQL; incidents have an optimistic version; Redis enforces a per-source sliding-window quota.
-3. **Durable transport and processing** (planned): Kafka-backed intake, stream processing, windows/correlation. Day 3 persistence does not make queue admission durable.
-4. **Lakehouse analytics** (planned): Iceberg-based tables queried through Trino; Paimon is a stretch option, not the baseline.
-5. **Incident correlation and detection** (planned): normalize signals into incident candidates with evidence; the Day 3 incident table/version is the foundation, not the public workflow.
-6. **AI investigation** (planned): Groq-backed generation with a mandatory offline mock fallback; retrieval and report generation with guarded and fast modes measured separately.
-7. **Operational hardening** (planned): observability, security boundaries, load tests, failure drills.
+3. **Fenced incident writes and resilience** (implemented Day 4): epoch registration is forward-only, protected updates require epoch + version, audit rows share the transaction, and Resilience4j guards the write path.
+4. **Durable transport and processing** (planned): Kafka-backed intake, stream processing, windows/correlation. Day 3 persistence does not make queue admission durable.
+5. **Lakehouse analytics** (planned): Iceberg-based tables queried through Trino; Paimon is a stretch option, not the baseline.
+6. **Incident correlation and detection** (planned): normalize signals into incident candidates with evidence; the Day 3 incident table/version is the foundation, not the public workflow.
+7. **AI investigation** (planned): Groq-backed generation with a mandatory offline mock fallback; retrieval and report generation with guarded and fast modes measured separately.
+8. **Operational hardening** (planned): observability, security boundaries, load tests, failure drills.
 
 ### Project B: Rust LSM-tree key-value engine
 
 Planned later: memtable, WAL, SSTable, compaction, bloom filters, snapshots, recovery, and benchmarks. It is intentionally not mixed into the Java ingestion service.
 
-## Day 3 architecture model
+## Day 3/Day 4 architecture model
 
 ```text
                        +------------------------------------------+
@@ -75,11 +76,32 @@ Day 3 components:
 - `RedisSlidingWindowRateLimiter`: one Lua script; Redis `TIME` is the clock; one sorted-set key per event `source`.
 - `EventAdmissionService` / `BoundedEventQueue`: unchanged Day 2 admission semantics. The limiter runs before this path.
 - `JdbcEventProcessor`: worker-side event insert behind `EventProcessor`; idempotent duplicate handling and bounded retries for transient SQL states.
-- `Database`: one owned HikariCP pool plus Flyway migration.
+- `Database`: one owned HikariCP pool plus Flyway migrations.
 - `JdbcEventRepository`: `events` PK idempotency and read-back.
-- `JdbcIncidentRepository`: create/read/list and `WHERE incident_id=? AND version=?` transition. Internal only; no incident HTTP route.
+- `JdbcIncidentRepository`: read/list plus package-private fenced write primitives. There is no public version-only transition.
+- `JdbcIncidentWriter`: owns the epoch registration and the transaction containing the protected update and audit row.
+- `TrustedIncidentEpochProvider`: the explicit trusted seam for resolving an ownership epoch. No lease-backed implementation is shipped.
+- `ResilientIncidentWriter` / `IncidentCircuitBreaker`: Resilience4j wrapper around every incident write; business exceptions are ignored, dependency failures are counted.
 - `Day3Resources`: lifecycle owner for the pool and Redis client; closed only after workers drain.
-- `IngestionRuntime`: unchanged bounded shutdown ordering plus dependency close at the end.
+- `IngestionRuntime`: unchanged bounded shutdown ordering plus dependency close at the end; `/healthz` includes the breaker snapshot.
+
+Day 4 incident write path (internal; no public incident route):
+
+```text
+Database.incidentWriter()
+  -> ResilientIncidentWriter                    [process-local breaker]
+       CLOSED / HALF_OPEN -> JdbcIncidentWriter [one InnoDB transaction]
+            -> UPDATE incidents
+               WHERE incident_id = ? AND epoch = ? AND version = ?
+            -> INSERT incident_audit_logs
+            -> COMMIT (or ROLLBACK on any rejection/failure)
+       OPEN -> IncidentCircuitOpenException; JDBC is not called
+```
+
+`epoch` and `version` remain independent: epoch is the ownership fencing token
+and moves only forward; version is the row revision and increments on successful
+protected updates. A version increment is not proof of leadership. There is no
+distributed epoch issuer in this repository.
 
 The Day 2 in-memory request path remains documented in [docs/architecture/day-02-ingestion.md](docs/architecture/day-02-ingestion.md).
 
@@ -98,10 +120,13 @@ The Day 2 in-memory request path remains documented in [docs/architecture/day-02
 10. **Forced stop is visible**: if the drain deadline expires, the final state is `FORCED_STOP` and remaining queued events are reported.
 11. **Loopback by default**: the unauthenticated HTTP listener binds to `127.0.0.1`; exposing another interface requires an explicit configuration change.
 12. **Durable event identity**: `events.event_id` is the primary key. A duplicate insert is an idempotent duplicate, not a second row.
-13. **Optimistic incident protection**: incident updates increment `version` only when the caller's expected version matches. Zero affected rows is a conflict.
-14. **Transaction discipline**: production event/incident writes are single auto-commit statements. No transaction is held open across HTTP/LLM calls. The rollback test uses an explicit transaction to prove partial rows do not survive.
-15. **Limiter atomicity**: prune/count/duplicate-check/add/expire is one Lua script. Concurrent instances sharing the same key cannot exceed quota, and application host time is not used.
-16. **Dependency failure is explicit**: Redis failure is fail-closed by default; fail-open is opt-in, logged, and counted in `rateLimiterDegraded`. MySQL failure is counted as a worker failure after bounded retries, not returned as a successful durable write.
+13. **Fenced incident protection**: incident updates require the stored epoch and expected version to match. Zero affected rows is a stale-epoch/optimistic conflict, never success.
+14. **Registration is forward-only**: a lower epoch cannot replace a higher stored epoch; the same epoch is explicitly idempotent.
+15. **Incident transaction discipline**: a successful protected update and its audit row commit together. A rejected update or failed audit insert rolls the whole transaction back. No external call runs inside that transaction.
+16. **Breaker classification**: only dependency failures count against the incident write breaker. Stale epoch, optimistic conflict, not found, and invalid input are ignored. OPEN rejects without invoking JDBC; there is no success fallback or retry.
+17. **Transaction discipline**: production event writes are single auto-commit statements. No transaction is held open across HTTP/LLM calls.
+18. **Limiter atomicity**: prune/count/duplicate-check/add/expire is one Lua script. Concurrent instances sharing the same key cannot exceed quota, and application host time is not used.
+19. **Dependency failure is explicit**: Redis failure is fail-closed by default; fail-open is opt-in, logged, and counted in `rateLimiterDegraded`. MySQL event failure is counted as a worker failure after bounded retries, not returned as a successful durable write.
 
 ## Technology decisions
 
@@ -119,6 +144,7 @@ The Day 2 in-memory request path remains documented in [docs/architecture/day-02
 | Tests | JUnit 5 + AssertJ | Implemented | Fast unit tests, real HTTP/MySQL/Redis integration tests, deterministic latches |
 | Durable state | MySQL 8.0/InnoDB + Flyway | Implemented Day 3 | Durable event/incident rows and a tracked schema |
 | Connection pool | HikariCP | Implemented Day 3 | Bounded, configurable JDBC pool owned by the runtime |
+| Incident resilience | Resilience4j 2.4 circuit breaker | Implemented Day 4 | Count-based failures/slow calls; no Spring or framework migration |
 | Admission limiter | Redis 7 + Lua | Implemented Day 3 | Atomic sliding window for the existing `/events` path |
 | Durable stream | Kafka | Planned | Still needed for a queue that survives process restart |
 | Processing | Flink or equivalent | Planned | Stream correlation/windowing is future work |
@@ -140,14 +166,19 @@ The decision should remain visible in review. If the platform later needs a hard
 
 ## Scope discipline
 
-Day 3 intentionally does **not** include:
+Day 3/4 intentionally do **not** include:
 
 - Kafka, Flink, Iceberg, Paimon, Trino, Qdrant, MongoDB, Cassandra, Kubernetes, or a frontend.
 - A durable queue, replication, failover, exactly-once delivery, or replay.
-- Public incident APIs, incident-event relationships, or audit-log tables.
+- A public incident API or incident-event relationship.
+- Raft, leader election, a distributed lock, or a production distributed epoch issuer.
 - Authentication, authorization, TLS, or authenticated tenant identity. The limiter uses the client-supplied event `source`; it is not a security boundary.
 - Redis deduplication as an authoritative persistence gate, cross-system atomicity, or an outbox.
 - LLM calls, MCP tools, or a production-grade metrics/tracing stack.
+
+`incident_audit_logs` now exists because Day 4 requires a transactional side
+effect that rolls back with a rejected update. It is not a general audit search
+API.
 
 MySQL and Redis are single local containers on loopback. Their Compose limits are local-development bounds. See [ROADMAP.md](ROADMAP.md) and [docs/project-status.md](docs/project-status.md).
 
@@ -188,8 +219,9 @@ This contract is intentionally strict and preserved from Day 2. Schema evolution
 
 ## Next model steps
 
-1. Make the queue boundary replaceable by a durable transport adapter (Kafka), and define what `202` means after that change.
-2. Add replay/retry/dead-letter semantics before claiming reliable delivery. The Day 3 bounded retry is not a durable retry queue.
-3. Add service-level load tests and real metrics for the DB/Redis path.
-4. Connect incident correlation and AI investigation only after the evidence path is trustworthy; add public incident APIs only with their contract.
-5. Keep the Rust LSM project a separate, clearly scoped engine rather than an unmaintained sidecar.
+1. Define the durable transport contract and make the queue boundary replaceable by Kafka; define what `202` means after that change.
+2. Add replay/retry/dead-letter semantics before claiming reliable delivery. The Day 3 bounded retry and Day 4 circuit breaker are not durable retries.
+3. Decide the real epoch issuer/lease authority before any multi-node incident writer exists; the current epoch column is enforcement, not issuance.
+4. Add service-level load tests and real metrics for the DB/Redis path, including breaker-state transitions under sustained failure.
+5. Connect incident correlation and AI investigation only after the evidence path is trustworthy; add public incident APIs only with their contract.
+6. Keep the Rust LSM project a separate, clearly scoped engine rather than an unmaintained sidecar.

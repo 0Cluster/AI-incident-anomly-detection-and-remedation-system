@@ -33,7 +33,8 @@ class DatabaseSchemaIntegrationTest {
                         FROM information_schema.tables
                         WHERE table_schema = DATABASE()
                         ORDER BY table_name
-                        """)).containsExactly("events", "flyway_schema_history", "incidents");
+                        """)).containsExactly(
+                        "events", "flyway_schema_history", "incident_audit_logs", "incidents");
 
                 assertThat(query(connection, """
                         SELECT data_type
@@ -52,23 +53,41 @@ class DatabaseSchemaIntegrationTest {
                         """)).containsExactly("NO");
 
                 assertThat(query(connection, """
+                        SELECT CONCAT(column_name, '|', data_type, '|', is_nullable)
+                        FROM information_schema.columns
+                        WHERE table_schema = DATABASE()
+                          AND table_name = 'incidents'
+                          AND column_name IN ('epoch', 'title')
+                        ORDER BY column_name
+                        """)).containsExactly(
+                        "epoch|bigint|NO",
+                        "title|varchar|NO");
+
+                assertThat(query(connection, """
                         SELECT index_name
                         FROM information_schema.statistics
                         WHERE table_schema = DATABASE()
                           AND table_name = 'incidents'
                         """)).contains("idx_incidents_service_created");
 
+                assertThat(query(connection, """
+                        SELECT index_name
+                        FROM information_schema.statistics
+                        WHERE table_schema = DATABASE()
+                          AND table_name = 'incident_audit_logs'
+                        """)).contains("idx_incident_audit_incident");
+
                 assertThat(singleLong(connection, """
                         SELECT COUNT(*)
                         FROM flyway_schema_history
-                        WHERE success = 1 AND version = '1'
+                        WHERE success = 1 AND version = '2'
                         """)).isEqualTo(1);
 
                 assertThat(query(connection, """
                         SELECT table_name
                         FROM information_schema.tables
                         WHERE table_schema = DATABASE()
-                          AND table_name IN ('incident_events', 'audit_logs')
+                          AND table_name = 'incident_events'
                         """)).isEmpty();
             }
         }

@@ -3,6 +3,7 @@ package com.platform.ingestion;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.platform.ingestion.config.Day3Config;
 import com.platform.ingestion.persistence.Database;
+import com.platform.ingestion.persistence.IncidentCircuitBreakerSnapshot;
 import com.platform.ingestion.persistence.JdbcEventProcessor;
 import com.platform.ingestion.ratelimit.NoopRateLimiter;
 import com.platform.ingestion.ratelimit.RateLimiter;
@@ -13,11 +14,13 @@ import org.slf4j.LoggerFactory;
 
 import java.util.Objects;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.Supplier;
 
 /**
- * Owns Day 3 dependencies for one process. The ingestion runtime closes this
- * after HTTP handlers stop and workers drain, so neither a Hikari connection
- * nor a Jedis connection is closed while it can still be in use.
+ * Owns Day 3 dependencies and the Day 4 incident breaker snapshot for one
+ * process. The ingestion runtime closes this after HTTP handlers stop and
+ * workers drain, so neither a Hikari connection nor a Jedis connection is
+ * closed while it can still be in use.
  */
 public final class Day3Resources implements AutoCloseable {
 
@@ -93,6 +96,14 @@ public final class Day3Resources implements AutoCloseable {
 
     public EventProcessor eventProcessor() {
         return eventProcessor;
+    }
+
+    /**
+     * Null when persistence is disabled. The supplier is evaluated per health
+     * request so the snapshot reflects the current breaker state.
+     */
+    public Supplier<IncidentCircuitBreakerSnapshot> incidentCircuitBreakerSnapshotSupplier() {
+        return database == null ? null : database::incidentCircuitBreakerSnapshot;
     }
 
     @Override

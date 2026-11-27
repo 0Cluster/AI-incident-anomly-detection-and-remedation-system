@@ -1,5 +1,9 @@
 # Day 3 Learning: Durable State Without Pretending 202 Is Durable
 
+> **Historical Day 3 record.** The version-only incident transition described
+> here was replaced in Day 4 by epoch+version fencing and a transactional audit
+> row. See [Day 4](../architecture/day-04-resilience-epoch-fencing.md).
+
 **Date:** 2026-11-24
 **Environment:** Java 21.0.12.1, Maven 3.10.0, MySQL 8.0.40, Redis 7.4.2, Linux, 4 CPUs.
 

@@ -1,11 +1,14 @@
 package com.platform.ingestion.api;
 
 import com.platform.ingestion.metrics.MetricsSnapshot;
+import com.platform.ingestion.persistence.IncidentCircuitBreakerSnapshot;
 
 /**
  * Operational snapshot. Queue and request counters are process-local and reset
  * on restart; they do not report MySQL or Redis health. Durable event rows are
- * queried from MySQL separately.
+ * queried from MySQL separately. {@code incidentCircuitBreaker} is null when
+ * persistence is disabled and otherwise reports the internal incident write
+ * breaker state.
  */
 public record HealthResponse(
         String status,
@@ -17,5 +20,6 @@ public record HealthResponse(
         long processedCount,
         long failedCount,
         long shutdownRejectedCount,
-        MetricsSnapshot requestMetrics) {
+        MetricsSnapshot requestMetrics,
+        IncidentCircuitBreakerSnapshot incidentCircuitBreaker) {
 }

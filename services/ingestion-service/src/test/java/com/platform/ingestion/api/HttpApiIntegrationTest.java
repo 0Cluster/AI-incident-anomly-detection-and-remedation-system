@@ -5,6 +5,8 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.platform.ingestion.IngestionRuntime;
 import com.platform.ingestion.config.IngestionConfig;
 import com.platform.ingestion.config.JsonSupport;
+import com.platform.ingestion.persistence.IncidentCircuitBreakerSnapshot;
+import com.platform.ingestion.ratelimit.NoopRateLimiter;
 import com.platform.ingestion.support.BlockingProcessor;
 import com.platform.ingestion.support.RecordingProcessor;
 import com.platform.ingestion.support.TestEvents;
@@ -66,6 +68,7 @@ class HttpApiIntegrationTest {
         assertThat(body.get("queueSize").asInt()).isZero();
         assertThat(body.get("queueCapacity").asInt()).isEqualTo(10);
         assertThat(body.get("acceptedCount").asLong()).isZero();
+        assertThat(body.has("incidentCircuitBreaker")).isFalse();
 
         JsonNode metrics = requestMetrics(body);
         assertThat(metrics.get("requestsReceived").asLong()).isZero();
@@ -75,6 +78,28 @@ class HttpApiIntegrationTest {
         assertThat(metrics.get("inFlightRequests").asInt()).isZero();
         assertThat(metrics.get("requestLatency").get("count").asLong()).isZero();
         assertThat(metrics.get("rejectionsByReason").get("queue_full").asLong()).isZero();
+    }
+
+    @Test
+    void healthzExposesIncidentCircuitBreakerSnapshotWhenWired() throws Exception {
+        runtime = new IngestionRuntime(
+                defaultConfig(10, 1),
+                new RecordingProcessor(0),
+                NoopRateLimiter.INSTANCE,
+                null,
+                () -> new IncidentCircuitBreakerSnapshot(
+                        "incident-db-write", "OPEN", 50f, 0f, 10, 5, 5, 0, 4));
+        runtime.start();
+
+        JsonNode breaker = mapper.readTree(get("/healthz").body())
+                .get("incidentCircuitBreaker");
+
+        assertThat(breaker).isNotNull();
+        assertThat(breaker.get("name").asText()).isEqualTo("incident-db-write");
+        assertThat(breaker.get("state").asText()).isEqualTo("OPEN");
+        assertThat(breaker.get("failureRate").asDouble()).isEqualTo(50.0);
+        assertThat(breaker.get("failedCalls").asInt()).isEqualTo(5);
+        assertThat(breaker.get("notPermittedCalls").asLong()).isEqualTo(4);
     }
 
     @Test

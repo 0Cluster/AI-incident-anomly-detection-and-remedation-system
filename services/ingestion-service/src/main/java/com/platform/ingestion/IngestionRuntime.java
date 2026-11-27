@@ -6,6 +6,7 @@ import com.platform.ingestion.config.IngestionConfig;
 import com.platform.ingestion.config.JsonSupport;
 import com.platform.ingestion.lifecycle.IngestionLifecycle;
 import com.platform.ingestion.metrics.MetricsCollector;
+import com.platform.ingestion.persistence.IncidentCircuitBreakerSnapshot;
 import com.platform.ingestion.queue.BoundedEventQueue;
 import com.platform.ingestion.ratelimit.NoopRateLimiter;
 import com.platform.ingestion.ratelimit.RateLimiter;
@@ -27,6 +28,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.Supplier;
 
 /**
  * Wires the HTTP server, lifecycle, queue and workers, and owns the single
@@ -57,6 +59,7 @@ public final class IngestionRuntime {
     private final EventWorkerPool workerPool;
     private final HttpApi httpApi;
     private final AutoCloseable ownedResources;
+    private final Supplier<IncidentCircuitBreakerSnapshot> incidentCircuitBreaker;
     private final CountDownLatch shutdownComplete = new CountDownLatch(1);
 
     private final AtomicBoolean started = new AtomicBoolean(false);
@@ -71,21 +74,33 @@ public final class IngestionRuntime {
     }
 
     public IngestionRuntime(IngestionConfig config, EventProcessor processor) {
-        this(config, processor, NoopRateLimiter.INSTANCE, null);
+        this(config, processor, NoopRateLimiter.INSTANCE, null, null);
     }
 
-    /**
-     * Full Day 3 wiring. {@code ownedResources}, when present, is closed only
-     * after the HTTP listener/executor are stopped and workers have drained.
-     */
     public IngestionRuntime(
             IngestionConfig config,
             EventProcessor processor,
             RateLimiter rateLimiter,
             AutoCloseable ownedResources) {
+        this(config, processor, rateLimiter, ownedResources, null);
+    }
+
+    /**
+     * Full Day 3/Day 4 wiring. {@code ownedResources}, when present, is closed
+     * only after the HTTP listener/executor are stopped and workers have
+     * drained. The optional supplier exposes the incident write breaker state
+     * through {@code /healthz}.
+     */
+    public IngestionRuntime(
+            IngestionConfig config,
+            EventProcessor processor,
+            RateLimiter rateLimiter,
+            AutoCloseable ownedResources,
+            Supplier<IncidentCircuitBreakerSnapshot> incidentCircuitBreaker) {
         this.config = Objects.requireNonNull(config, "config must not be null");
         Objects.requireNonNull(processor, "processor must not be null");
         this.ownedResources = ownedResources;
+        this.incidentCircuitBreaker = incidentCircuitBreaker;
 
         ObjectMapper mapper = JsonSupport.createObjectMapper();
         this.lifecycle = new IngestionLifecycle();
@@ -98,7 +113,7 @@ public final class IngestionRuntime {
                 queue, processor, config.workerCount(), config.pollTimeoutMs(), lifecycle);
         this.httpApi = new HttpApi(mapper, lifecycle, queue, validator, admission,
                 Objects.requireNonNull(rateLimiter, "rateLimiter must not be null"),
-                config, metrics);
+                config, metrics, incidentCircuitBreaker);
     }
 
     public void start() {

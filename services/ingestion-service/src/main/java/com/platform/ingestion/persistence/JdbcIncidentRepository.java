@@ -1,8 +1,5 @@
 package com.platform.ingestion.persistence;
 
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
-
 import javax.sql.DataSource;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
@@ -16,20 +13,18 @@ import java.util.Objects;
 import java.util.Optional;
 
 /**
- * Durable incidents with an optimistic version token.
+ * JDBC access for the internal incident model.
  *
- * <p>Every method uses try-with-resources and a single auto-commit statement.
- * The transition is one conditional update:
- * {@code WHERE incident_id = ? AND version = ?}. Zero affected rows is a
- * conflict, never success. The follow-up existence check is only used to
- * distinguish a stale version from a deleted/missing row.</p>
+ * <p>Reads are public. All write primitives are package-private and are used by
+ * {@link JdbcIncidentWriter}, which owns the transaction that combines a
+ * fenced update with its audit row. There is deliberately no public
+ * version-only update that could bypass the fencing epoch.</p>
  */
 public final class JdbcIncidentRepository {
 
-    private static final Logger LOG = LoggerFactory.getLogger(JdbcIncidentRepository.class);
-
     private static final String SELECT_COLUMNS = """
-            SELECT incident_id, service_name, status, version, created_at, updated_at
+            SELECT incident_id, service_name, status, title, version, epoch,
+                   created_at, updated_at
             FROM incidents
             """;
 
@@ -39,30 +34,44 @@ public final class JdbcIncidentRepository {
         this.dataSource = Objects.requireNonNull(dataSource, "dataSource must not be null");
     }
 
-    public Incident create(String incidentId, String serviceName, String status) throws SQLException {
+    /**
+     * Inserts a new incident at epoch 0 / version 0. The writer supplies the
+     * title; blank titles are rejected before touching the database.
+     */
+    Incident create(String incidentId, String serviceName, String status, String title)
+            throws SQLException {
         requireText(incidentId, "incidentId", 128);
         requireText(serviceName, "serviceName", 128);
         requireText(status, "status", 32);
+        requireText(title, "title", 255);
         String sql = """
-                INSERT INTO incidents(incident_id, service_name, status, version, created_at, updated_at)
-                VALUES (?, ?, ?, 0, UTC_TIMESTAMP(6), UTC_TIMESTAMP(6))
+                INSERT INTO incidents(incident_id, service_name, status, title, version, epoch,
+                                      created_at, updated_at)
+                VALUES (?, ?, ?, ?, 0, 0, UTC_TIMESTAMP(6), UTC_TIMESTAMP(6))
                 """;
         try (Connection connection = dataSource.getConnection();
              PreparedStatement statement = connection.prepareStatement(sql)) {
             statement.setString(1, incidentId);
             statement.setString(2, serviceName);
             statement.setString(3, status);
+            statement.setString(4, title);
             statement.executeUpdate();
+            return findById(connection, incidentId)
+                    .orElseThrow(() -> new SQLException(
+                            "Incident insert did not produce a readable row"));
         }
-        return findById(incidentId)
-                .orElseThrow(() -> new SQLException("Incident insert did not produce a readable row"));
     }
 
     public Optional<Incident> findById(String incidentId) throws SQLException {
         requireText(incidentId, "incidentId", 128);
+        try (Connection connection = dataSource.getConnection()) {
+            return findById(connection, incidentId);
+        }
+    }
+
+    Optional<Incident> findById(Connection connection, String incidentId) throws SQLException {
         String sql = SELECT_COLUMNS + " WHERE incident_id = ?";
-        try (Connection connection = dataSource.getConnection();
-             PreparedStatement statement = connection.prepareStatement(sql)) {
+        try (PreparedStatement statement = connection.prepareStatement(sql)) {
             statement.setString(1, incidentId);
             try (ResultSet result = statement.executeQuery()) {
                 return result.next() ? Optional.of(map(result)) : Optional.empty();
@@ -72,7 +81,7 @@ public final class JdbcIncidentRepository {
 
     /**
      * Uses the service/time index declared in the migration. No other incident
-     * query exists in this increment, so no additional indexes were added.
+     * list query exists in this increment.
      */
     public List<Incident> findRecentByService(String serviceName, int limit) throws SQLException {
         requireText(serviceName, "serviceName", 128);
@@ -95,42 +104,77 @@ public final class JdbcIncidentRepository {
         return List.copyOf(incidents);
     }
 
-    public IncidentUpdateResult updateStatus(
-            String incidentId, long expectedVersion, String newStatus) throws SQLException {
-        requireText(incidentId, "incidentId", 128);
-        requireText(newStatus, "newStatus", 32);
-        if (expectedVersion < 0) {
-            throw new IllegalArgumentException("expectedVersion must be >= 0");
-        }
+    /**
+     * Registers a newer epoch only if it is strictly greater than the stored
+     * value. The caller classifies zero rows; a lower epoch can never replace a
+     * higher one.
+     */
+    int registerEpoch(Connection connection, String incidentId, long newEpoch)
+            throws SQLException {
         String sql = """
                 UPDATE incidents
-                SET status = ?, version = version + 1, updated_at = UTC_TIMESTAMP(6)
-                WHERE incident_id = ? AND version = ?
+                SET epoch = ?, updated_at = UTC_TIMESTAMP(6)
+                WHERE incident_id = ? AND epoch < ?
                 """;
-        try (Connection connection = dataSource.getConnection();
-             PreparedStatement statement = connection.prepareStatement(sql)) {
-            statement.setString(1, newStatus);
+        try (PreparedStatement statement = connection.prepareStatement(sql)) {
+            statement.setLong(1, newEpoch);
             statement.setString(2, incidentId);
-            statement.setLong(3, expectedVersion);
-            int affected = statement.executeUpdate();
-            if (affected == 1) {
-                return IncidentUpdateResult.UPDATED;
-            }
-            if (affected > 1) {
-                throw new SQLException("Optimistic update affected " + affected + " rows");
-            }
+            statement.setLong(3, newEpoch);
+            return statement.executeUpdate();
         }
-        Optional<Incident> current = findById(incidentId);
-        if (current.isPresent()) {
-            LOG.info("incident optimistic conflict incidentId={} expectedVersion={} "
-                            + "currentVersion={} status={}",
-                    incidentId, expectedVersion, current.get().version(),
-                    current.get().status());
-            return IncidentUpdateResult.STALE_VERSION;
+    }
+
+    /**
+     * The atomic fencing decision: both the ownership epoch and the optimistic
+     * version must match. The update increments only the version; the epoch is
+     * changed solely by {@link #registerEpoch(Connection, String, long)}.
+     */
+    int updateProtected(
+            Connection connection,
+            String incidentId,
+            long fencingEpoch,
+            long expectedVersion,
+            String newStatus,
+            String newTitle) throws SQLException {
+        String sql = """
+                UPDATE incidents
+                SET status = ?, title = ?, version = version + 1,
+                    updated_at = UTC_TIMESTAMP(6)
+                WHERE incident_id = ? AND epoch = ? AND version = ?
+                """;
+        try (PreparedStatement statement = connection.prepareStatement(sql)) {
+            statement.setString(1, newStatus);
+            statement.setString(2, newTitle);
+            statement.setString(3, incidentId);
+            statement.setLong(4, fencingEpoch);
+            statement.setLong(5, expectedVersion);
+            return statement.executeUpdate();
         }
-        LOG.warn("incident transition target not found incidentId={} expectedVersion={}",
-                incidentId, expectedVersion);
-        return IncidentUpdateResult.NOT_FOUND;
+    }
+
+    void insertAudit(
+            Connection connection,
+            String incidentId,
+            long fencingEpoch,
+            long fromVersion,
+            long toVersion,
+            String newStatus,
+            String newTitle) throws SQLException {
+        String sql = """
+                INSERT INTO incident_audit_logs(
+                        incident_id, operation, fencing_epoch, from_version, to_version,
+                        new_status, new_title, recorded_at)
+                VALUES (?, 'FENCED_UPDATE', ?, ?, ?, ?, ?, UTC_TIMESTAMP(6))
+                """;
+        try (PreparedStatement statement = connection.prepareStatement(sql)) {
+            statement.setString(1, incidentId);
+            statement.setLong(2, fencingEpoch);
+            statement.setLong(3, fromVersion);
+            statement.setLong(4, toVersion);
+            statement.setString(5, newStatus);
+            statement.setString(6, newTitle);
+            statement.executeUpdate();
+        }
     }
 
     private static Incident map(ResultSet result) throws SQLException {
@@ -138,14 +182,16 @@ public final class JdbcIncidentRepository {
                 result.getString("incident_id"),
                 result.getString("service_name"),
                 result.getString("status"),
+                result.getString("title"),
                 result.getLong("version"),
+                result.getLong("epoch"),
                 result.getObject("created_at", LocalDateTime.class)
                         .toInstant(ZoneOffset.UTC),
                 result.getObject("updated_at", LocalDateTime.class)
                         .toInstant(ZoneOffset.UTC));
     }
 
-    private static void requireText(String value, String field, int maxLength) {
+    static void requireText(String value, String field, int maxLength) {
         Objects.requireNonNull(value, field + " must not be null");
         if (value.isBlank()) {
             throw new IllegalArgumentException(field + " must not be blank");

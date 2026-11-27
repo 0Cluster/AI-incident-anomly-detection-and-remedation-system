@@ -1,8 +1,8 @@
 # Project Status
 
-**Snapshot date:** 2026-11-24
-**Current increment:** Day 3 — MySQL persistence, optimistic incident versions, Redis sliding-window admission limiting
-**Overall status:** Day 3 implemented and verified against real MySQL 8.0.40 and Redis 7.4.2. Day 2 bounded ingestion remains the admission layer. Kafka/stream/lakehouse/AI and the Rust engine remain planned.
+**Snapshot date:** 2026-11-27
+**Current increment:** Day 4 — epoch fencing, transactional incident audit rollback, and Resilience4j circuit breaking
+**Overall status:** Day 4 implemented and verified against real MySQL 8.0.40/InnoDB. The existing Day 3 event persistence and Redis limiter regression also passed. Kafka/stream/lakehouse/AI and the Rust engine remain planned.
 
 This file separates what was actually verified from what is planned or unverified. Do not read a planned feature as implemented.
 
@@ -14,15 +14,16 @@ Environment:
 openjdk version "21.0.12.1" 2026-08-18
 Apache Maven 3.10.0
 Linux 7.2.9-zen1-1-zen x86_64
-4 available processors
-MySQL Community Server 8.0.40 (InnoDB, default storage engine)
-Redis 7.4.2 (standalone)
+MySQL Community Server 8.0.40 (InnoDB)
+Redis 7.4.2 (standalone, existing Day 3 regression only)
+Resilience4j 2.4.0 (circuit-breaker module)
 ```
 
 Local Compose profile `db`:
 - `mysql:8.0.40`, loopback `127.0.0.1:3306`, named volume `capstone_capstone-mysql-data`, 512 MiB / 1 CPU limit, 128 MiB InnoDB buffer pool, max connections 40.
-- `redis:7.4.2-alpine`, loopback `127.0.0.1:6379`, no volume, no disk persistence, 128 MiB / 0.5 CPU limit, 96 MiB maxmemory, `noeviction`.
+- `redis:7.4.2-alpine`, loopback `127.0.0.1:6379`, no volume, no disk persistence, 128 MiB / 0.5 CPU limit.
 - No application container; the shaded JAR runs on the host.
+- Day 4 needs only MySQL. Redis was started only for the existing limiter regression.
 
 ### Build and tests
 
@@ -35,23 +36,37 @@ mvn clean verify
 Result:
 
 ```text
-Tests run: 94, Failures: 0, Errors: 0, Skipped: 14
+Tests run: 108, Failures: 0, Errors: 0, Skipped: 17
 BUILD SUCCESS
 ```
 
-The 14 skipped tests are the MySQL/Redis integration classes. They are gated behind:
-`-Dday3.it=true`.
+The 17 skipped tests are the MySQL/Redis integration classes. They are gated behind `-Dday3.it=true` (the cumulative real-dependency gate).
 
-Command with the `db` profile running and `.env` sourced:
+Command with only MySQL running and `.env` sourced:
 
 ```bash
-mvn -Dday3.it=true test
+mvn -Dday3.it=true verify
 ```
 
 Result:
 
 ```text
-Tests run: 94, Failures: 0, Errors: 0, Skipped: 0
+Tests run: 108, Failures: 0, Errors: 0, Skipped: 7
+BUILD SUCCESS
+```
+
+The seven skips are the existing Redis-dependent tests (`RateLimitHttpIntegrationTest` and six `RedisSlidingWindowRateLimiterIntegrationTest` cases). All MySQL-backed Day 4 tests ran.
+
+Command with MySQL and Redis running and `.env` sourced:
+
+```bash
+mvn -Dday3.it=true clean verify
+```
+
+Result:
+
+```text
+Tests run: 108, Failures: 0, Errors: 0, Skipped: 0
 BUILD SUCCESS
 ```
 
@@ -63,137 +78,184 @@ services/ingestion-service/target/ingestion-service.jar
 
 ### Schema and migration
 
-Flyway migration:
-`services/ingestion-service/src/main/resources/db/migration/V1__create_events_and_incidents.sql`.
+Flyway resources:
+
+- `services/ingestion-service/src/main/resources/db/migration/V1__create_events_and_incidents.sql`
+- `services/ingestion-service/src/main/resources/db/migration/V2__add_incident_epoch_and_audit.sql`
 
 A clean disposable database test asserted:
+
 - MySQL reports `8.0.x`;
-- tables are exactly `events`, `incidents`, and `flyway_schema_history`;
+- tables are exactly `events`, `flyway_schema_history`, `incident_audit_logs`, and `incidents`;
 - `events.payload` is MySQL `JSON`;
 - `incidents.version` is `BIGINT NOT NULL`;
-- `idx_incidents_service_created` exists;
-- Flyway version 1 succeeded;
-- no `incident_events` or `audit_logs` table exists yet.
+- `incidents.epoch` is `BIGINT NOT NULL`;
+- `incidents.title` is `VARCHAR NOT NULL`;
+- `idx_incidents_service_created` and the foreign-key index `idx_incident_audit_incident` exist;
+- Flyway version 2 succeeded;
+- no `incident_events` table exists.
 
-The application runs Flyway before opening the HTTP listener. Startup log:
-
-```text
-database ready: product=MySQL version=8.0.40 poolSize=4 connectionTimeoutMs=2000
-```
-
-### Event persistence and rollback
-
-Verified against real MySQL:
-- valid event insert and read-back preserve ID, type, timestamp, source, payload;
-- duplicate event ID returns `DUPLICATE` and leaves exactly one row with the first payload;
-- an explicit transaction that inserts a row and then hits a duplicate key rolls back completely; the first row is absent;
-- HTTP requests `202` twice with the same event ID produce one durable row and two successful worker completions;
-- worker persistence retries only transient SQL states, up to the configured bound; permanent SQL errors are not retried.
-
-### Incident optimistic concurrency
-
-Verified against real MySQL:
-- two clients read the same incident version 0;
-- the first update to version 0 succeeds and increments to version 1;
-- the second update with version 0 returns `STALE_VERSION`, not success;
-- status remains the first write's value;
-- missing incident returns `NOT_FOUND`;
-- a separate transaction holding `SELECT ... FOR UPDATE` causes a second connection's `FOR UPDATE NOWAIT` to fail with MySQL error 3572. This demonstrates the row lock; optimistic versioning is still the transition mechanism.
-
-No public incident route was added. The repository is internal until an incident API/correlation contract exists.
-
-### Redis sliding-window limiter
-
-The limiter is one Lua script using Redis server `TIME`, millisecond sorted-set scores, the event ID as member, `ZREMRANGEBYSCORE`, `ZCARD`, `ZSCORE`, `ZADD`, and `PEXPIRE`. The key is per event `source`.
-
-Actual integration results:
-
-| Test | Result |
-|---|---|
-| 150 distinct requests, quota 100, 1s window | 100 admitted, 50 denied, **186 ms elapsed**, therefore all hit the same window |
-| 150 concurrent distinct requests, quota 100, 16 callers | exactly 100 admitted, 50 denied |
-| Same admitted ID retried while present | allowed, `duplicate=true`, count stayed 1; no extra slot |
-| Two tenants, each quota 2 | each tenant independently admitted 2; no shared quota |
-| Expiry, window 150 ms | second request denied; after a measured 250 ms sleep, next request admitted |
-| Redis unavailable, fail-closed | `UNAVAILABLE`, no admission |
-| Redis unavailable, fail-open opt-in | `ALLOWED`, `degraded=true` |
-| Existing HTTP route with quota 2 in 5s | `202`, `202`, `429`; `Retry-After` present |
-| Docker/Jedis/MySQL shutdown | Redis pool and Hikari pool close after workers drain |
-
-The 186 ms result is a correctness observation on this host, not a throughput or
-capacity claim. The limiter is not a security boundary because `source` is
-client-supplied and there is no authenticated tenant identity.
-
-### Final JAR smoke with MySQL + Redis
-
-Configuration: port `18086`, queue capacity `100`, 2 workers, persistence enabled,
-rate-limit quota `2` in a `5000` ms window, fail-closed.
+Flyway log excerpt:
 
 ```text
-valid_1_status=202
-valid_2_status=202
-valid_3_status=429 (Retry-After: 5)
-duplicate_evt_final3_1_status=202
-malformed_status=400
-health.status=RUNNING
-health.processedCount=3
-health.failedCount=0
-requestMetrics.requestsReceived=5
-requestMetrics.requestsAdmitted=3
-requestMetrics.requestsRejected=2
-requestMetrics.inFlightRequests=0
-requestMetrics.rateLimiterDegraded=0
-rejectionsByReason.rate_limited=1
-mysql row for evt-final3-1=1 (duplicate did not add a row)
-process_exit_status=143
-shutdown: state=TERMINATED, remainingEvents=0, processed=3, failed=0
-shutdown closed Redis then Hikari (`database pool closed`)
+Migrating schema ... to version "1 - create events and incidents"
+Migrating schema ... to version "2 - add incident epoch and audit"
+Successfully applied 2 migrations, now at version v2
+database ready: product=MySQL version=8.0.40 poolSize=2 connectionTimeoutMs=2000
+incident write circuit breaker: failureRate=50.0% slowCallMs=200 slowRate=50.0% window=10 minCalls=5 openWaitMs=5000 halfOpenCalls=3
 ```
 
-The 429 is an admission rejection by Redis, not a durable database rejection.
-The duplicate 202 was allowed by the limiter's existing-member fast path and was
-an idempotent duplicate at MySQL.
+### Executable smoke check
 
-### Resource observations
+The shaded JAR was started against the real MySQL container with the Redis limiter
+disabled, then probed and stopped with `SIGTERM`:
 
-After the test suite, `docker stats --no-stream` reported:
-
-```text
-capstone-mysql   182.2 MiB / 512 MiB   (35.58% memory limit), 0.77% CPU sample
-capstone-redis   8.758 MiB / 128 MiB   (6.84% memory limit), 6.07% CPU sample
+```bash
+set -a
+. ./.env
+set +a
+INGESTION_PORT=18080 \
+INGESTION_PERSISTENCE_ENABLED=true \
+INGESTION_RATE_LIMIT_ENABLED=false \
+java -jar services/ingestion-service/target/ingestion-service.jar
 ```
 
-These are idle/shortly-after-test observations, not sustained-load measurements.
-The host had about 7.6 GiB total RAM. No CPU or memory benchmark was run for the
-DB/Redis path.
+`GET /healthz` returned `200` with `"status":"RUNNING"` and:
 
-### Historical Day 2 evidence
+```json
+"incidentCircuitBreaker":{"name":"incident-db-write","state":"CLOSED",
+"failureRate":-1.0,"slowCallRate":-1.0,"bufferedCalls":0,
+"successfulCalls":0,"failedCalls":0,"slowCalls":0,"notPermittedCalls":0}
+```
 
-Day 2 remains verified but is not the current increment:
-- bounded queue and fixed workers;
-- virtual-thread HTTP executor;
-- request/admission/latency metrics;
-- 66-test baseline before Day 3 (now 94 tests including Day 3 unit tests);
-- historical 300-request/concurrency-16 all-202 check, client p50 `8.854 ms`,
-  p95 `17.644 ms`, p99 `21.841 ms`, curl-process dominated;
-- SIGTERM drain to `TERMINATED`.
+Startup logs showed both Flyway migrations applied to version 2, the MySQL
+connection pool ready, and the production breaker values. `SIGTERM` completed
+the bounded shutdown and closed the pool.
 
-The Day 2 HTTP benchmark now explicitly starts the JAR with
-`INGESTION_PERSISTENCE_ENABLED=false` and `INGESTION_RATE_LIMIT_ENABLED=false`, so
-its historical in-memory result is still reproducible and does not require the
-`db` profile.
+### Epoch registration and protected writes
+
+Verified against real MySQL/InnoDB:
+
+- create starts at `epoch=0`, `version=0`;
+- register epoch 10 -> `REGISTERED`;
+- register epoch 11 -> `REGISTERED`;
+- register epoch 11 again -> `IDEMPOTENT`; the stored epoch stays 11;
+- register epoch 9 -> `StaleEpochException`; the stored epoch stays 11;
+- protected update with epoch 10 / version 0 -> `StaleEpochException`;
+- protected update with epoch 11 / version 0 -> success, `version=1`, status/title updated;
+- repeat with epoch 11 / version 0 -> `OptimisticConcurrencyException`;
+- missing incident -> `IncidentNotFoundException`;
+- a stale version does not report success.
+
+The conditional SQL is one statement:
+
+```sql
+UPDATE incidents
+SET status = ?, title = ?, version = version + 1,
+    updated_at = UTC_TIMESTAMP(6)
+WHERE incident_id = ? AND epoch = ? AND version = ?
+```
+
+### Concurrency and transaction rollback
+
+Two independent repository reads observed version 0. Two worker threads waited
+on a `CyclicBarrier`, then called the protected writer concurrently. Exactly one
+update succeeded, the other received `OptimisticConcurrencyException`, the final
+row was version 1, and exactly one `incident_audit_logs` row existed.
+
+Audit rollback was verified in both directions:
+
+- a stale-version update threw and added no audit row;
+- a valid update added one audit row;
+- a test-created trigger (`SIGNAL SQLSTATE '45000'`) made the audit insert fail;
+  the incident kept its old status, title, and version, and no audit row remained.
+
+A separate transaction still holds `SELECT ... FOR UPDATE`; a second connection's
+`FOR UPDATE NOWAIT` fails with MySQL error 3572. This is a locking demonstration,
+not a replacement for the epoch/version transition.
+
+### Circuit breaker
+
+Production configuration (fixed in `IncidentResilienceConfig`):
+
+| Setting | Value |
+|---|---:|
+| Failure rate threshold | 50% |
+| Slow call duration threshold | 200 ms |
+| Slow call rate threshold | 50% |
+| Sliding window | 10 calls (count-based) |
+| Minimum calls | 5 |
+| Wait in OPEN | 5 seconds |
+| Permitted HALF_OPEN trials | 3 |
+
+Unit tests with short durations verified:
+
+- CLOSED permits calls and records success;
+- repeated `IncidentPersistenceException` failures open the circuit;
+- OPEN rejects without invoking the delegate;
+- HALF_OPEN permits exactly three blocked trial calls, rejects the fourth, then
+  closes after the three succeed;
+- three failed HALF_OPEN probes reopen the circuit;
+- `StaleEpochException`, `OptimisticConcurrencyException`,
+  `IncidentNotFoundException`, and `IllegalArgumentException` do not increase the
+  failure count;
+- three slow 40 ms calls in a 4-call window open via the 25 ms/50% slow-call
+  threshold.
+
+A real MySQL test verified:
+
+- six optimistic conflicts and three stale-epoch conflicts left the breaker
+  CLOSED with `failedCalls=0`;
+- after closing the Hikari pool, dependency failures opened the breaker;
+- the next call threw `IncidentCircuitOpenException` and did not reach JDBC.
+
+`GET /healthz` now includes `incidentCircuitBreaker` when persistence is enabled:
+
+```json
+{
+  "name": "incident-db-write",
+  "state": "CLOSED",
+  "failureRate": -1.0,
+  "slowCallRate": -1.0,
+  "bufferedCalls": 0,
+  "successfulCalls": 0,
+  "failedCalls": 0,
+  "slowCalls": 0,
+  "notPermittedCalls": 0
+}
+```
+
+Resilience4j returns `-1.0` while there are too few calls to compute a rate.
+This is a process-local breaker snapshot, not a MySQL readiness probe.
+
+### Existing Day 3 regression
+
+The full real-dependency run also passed the existing tests for event
+persistence, duplicate event IDs, transaction rollback, Redis quota/concurrency,
+tenant isolation, expiry, Redis outage policy, and HTTP `429`. No Day 3
+measurement was re-benchmarked in this run; the historical 186 ms 150/100 result
+remains a correctness observation, not a throughput claim.
 
 ## 2. Unverified or not measured
 
-- **No Day 3 load test.** The 150/100 and concurrency tests are correctness tests. No sustained throughput, p50/p95/p99 under load, connection saturation, or long-running soak test was run.
-- **No 5,000-connection or 25,000-request/second claim.** The automated HTTP concurrency remains 32; the limiter concurrency test used 16 callers.
-- **No crash/recovery test.** Redis contains disposable limiter entries and MySQL is a single local container. Queue admission is still volatile.
-- **No HA, replication, failover, or multi-instance deployment.** Multiple app instances sharing one Redis key are enforced by the Lua script, but no multi-instance HTTP deployment was tested.
-- **No exactly-once or cross-system atomicity.** Redis and MySQL can fail independently. A 202 is not a durable commit.
-- **No MySQL outage test via a destructive host change.** Retry behavior is unit-tested with simulated transient `SQLException`; the final JAR smoke used a healthy MySQL.
-- **No auth/TLS/tenant authentication.** `source` is client-controlled.
-- **No incident public API, incident-event link, or audit log.**
-- **No large payload/fuzz testing beyond the existing Day 2 examples.**
+- **No multi-node deployment or leadership test.** Epoch fencing was exercised
+  through one MySQL container and local JVM sessions. No Raft, lease service, or
+  network partition was tested.
+- **No distributed epoch issuer.** The caller supplies the token. The schema
+  enforces forward movement but does not decide who is the legitimate owner.
+- **No shared circuit-breaker state.** Each JVM has its own breaker and metrics;
+  no cross-instance coordination was tested.
+- **No sustained load or slow-call production timing test.** Slow-call behavior
+  used test-specific 25–40 ms values. The production 200 ms threshold and 5 s
+  OPEN wait were not load-tested.
+- **No crash/recovery or retry/outbox test.** Rejected incident writes are not
+  queued or retried automatically.
+- **No HA, replication, failover, backup, or MySQL outage via host destruction.**
+  The breaker outage test closed the Hikari pool deliberately.
+- **No public incident API, authenticated owner identity, TLS, or authorization.**
+  The epoch value is only as trustworthy as the internal caller.
+- **No resource measurement this run.** Docker CPU/memory readings were not
+  captured for Day 4; earlier Day 3 idle observations are historical.
 - **No Windows/macOS verification.**
 - **No Prometheus/tracing/dashboard.** JSON `/healthz` only.
 
@@ -201,90 +263,104 @@ its historical in-memory result is still reproducible and does not require the
 
 | Area | Status | Notes |
 |---|---|---|
+| Distributed epoch issuer / lease authority | Not implemented | Epoch storage/enforcement only |
+| Raft / leader election / distributed lock | Not implemented | Explicit non-goal for Day 4 |
+| Public incident API | Not implemented | Internal writer/repository only |
+| Incident-event relationship | Not implemented | `incident_events` absent |
+| Incident retry/outbox/DLQ | Not implemented | Breaker does not retry |
 | Kafka / durable transport | Not implemented | Queue remains process-local |
-| Outbox / durable retry / dead-letter | Not implemented | Worker has bounded retry only |
+| Outbox / durable event retry / DLQ | Not implemented | Worker has bounded retry only |
 | Stream processing / Flink | Not implemented | Planned |
-| Iceberg/Paimon lakehouse | Not implemented | Iceberg + Trino baseline; Paimon stretch |
+| Iceberg/Paimon lakehouse | Not implemented | Planned |
 | Trino queries | Not implemented | Planned |
 | Qdrant retrieval | Not implemented | Planned |
-| Groq/LLM investigation | Not implemented | Offline mock fallback planned with it |
-| Public incident API | Not implemented | Repository/table only |
-| incident_events / audit_logs | Not implemented | No current relationship/audit contract |
-| Redis dedup gate | Not implemented | MySQL PK is the durable guard |
+| Groq/LLM investigation | Not implemented | Planned |
 | HA/multi-instance deployment | Not implemented | Single local dependencies |
-| Authentication/TLS | Not implemented | Limiter is not an auth boundary |
+| Authentication/TLS | Not implemented | Internal-only writer |
 | Prometheus/tracing | Not implemented | JSON metrics only |
-| Rust LSM engine | Not implemented | Separate future resume project |
+| Rust LSM engine | Not implemented | Separate future project |
 
 ## 4. Known limitations and risks
 
-1. **202 is still not durable.** A crash after queue admission and before worker commit loses the event. This is the central remaining reliability gap.
-2. **Worker persistence failures are counted and lost.** The bounded retry is not a durable retry queue or DLQ.
-3. **No incident API.** The durable incident model and optimistic transition are internal foundations.
-4. **Limiter identity is spoofable.** `source` is supplied by the client; different sources use different keys, but this is not authenticated tenant isolation.
-5. **Redis is disposable.** No AOF/RDB persistence, no HA. Restarting Redis resets the active window.
-6. **Default fail-closed can make the service unavailable.** If Redis is down, validated requests return `503`; operators must choose fail-open explicitly if that trade-off is acceptable.
-7. **Single MySQL instance.** No replication/failover/backup tested.
-8. **No transaction spanning incident + related rows.** Current writes are one statement; future multi-row workflows must use explicit transactions and rollback.
-9. **Metrics are process-local and approximate.** `LongAdder` snapshots are not atomic; latency quantiles are fixed-bucket estimates; `/healthz` does not probe MySQL/Redis.
-10. **Bounded shutdown depends on cooperative processors.** A JDBC/Redis call that ignores interruption can outlive the drain deadline.
+1. **Epoch issuance is external.** The database rejects stale tokens but cannot
+   prove the caller was authorized to register the latest one.
+2. **`202` is still not durable.** A crash after queue admission and before the
+   worker commit loses the event.
+3. **Incident writes are internal.** There is no HTTP route or service workflow
+   invoking the protected writer yet.
+4. **The breaker is process-local.** It protects one JVM from a failing
+   dependency; it is not cluster-wide health state.
+5. **OPEN is not a fallback.** Callers receive a dependency-unavailable error;
+   the system does not pretend the write succeeded.
+6. **No retry.** A rejected write requires a fresh read and caller retry.
+7. **Audit logs record successful transitions only.** Failed attempts are logged
+   but not persisted because their transaction rolls back.
+8. **Single MySQL instance.** No replication/failover/backup tested.
+9. **Limiter identity is spoofable.** `source` is supplied by the client.
+10. **The Day 1 `422`-vs-`400` deviation remains documented.** Day 4 preserves
+    the existing event status contract.
 11. **Local Compose limits are not production sizing.**
-12. **The Day 1 `422`-vs-`400` deviation remains documented.** Day 3 preserves the existing status contract.
+12. **Bounded shutdown depends on cooperative processors.** A JDBC/Redis call
+    that ignores interruption can outlive the drain deadline.
 
-## 5. Day 3 acceptance checklist
+## 5. Day 4 acceptance checklist
 
 | Requirement | Status |
 |---|---|
-| Clean-database schema/migration | Done; Flyway, MySQL 8.0.40 |
-| Event persistence expected values | Done |
-| Duplicate event ID handled | Done; one row, duplicate outcome |
-| Rollback leaves no partial rows | Done |
-| Two clients / one optimistic winner | Done |
-| Stale update is not success | Done |
-| `SELECT ... FOR UPDATE` demonstrated | Done; `NOWAIT` error 3572 test |
-| N admitted, N+1 denied | Done; 100/150 |
-| Concurrent distinct requests bounded by quota | Done; 100 admitted |
-| Same admitted ID retry does not charge twice | Done |
-| Different tenants have separate keys | Done |
-| Expiry removes old entry | Done; 150 ms window, 250 ms sleep |
-| Redis-down policy tested | Done; fail-closed and explicit fail-open |
-| 429 through existing API | Done; real Redis HTTP test and JAR smoke |
-| MySQL unique event ID is durable guard | Done |
-| 429 not called a DB rejection | Done |
-| JDBC/Redis resources close | Done; shutdown logs/test |
-| No DB transaction during external calls | Done; no external calls, single-statement writes |
-| No secrets committed | Done; `.env` ignored, required password env |
-| 150/100 inside one second | Done; 186 ms, reported |
-| Load-test claims | Not claimed; no Day 3 load test |
+| Epoch/version schema via migration | Done; Flyway V2, MySQL 8.0.40 |
+| Higher epoch replaces lower | Done |
+| Lower epoch rejected | Done; `StaleEpochException` |
+| Same-epoch registration idempotent | Done; `IDEMPOTENT` |
+| Stale-owner write rejected by database | Done; epoch + version predicate |
+| Concurrent same-version writes: one winner | Done; real InnoDB barrier test |
+| Rejected update not reported as success | Done; domain exception |
+| Transactional audit rolls back | Done; stale and forced-trigger cases |
+| Resilience4j integrated at incident write boundary | Done; 2.4.0, no Spring |
+| Failure/slow-call thresholds configured | Done; 50%/200 ms/50%/10/5/5 s/3 |
+| CLOSED behavior | Done; unit test |
+| OPEN rejects without DB call | Done; unit + real closed-pool test |
+| HALF_OPEN success/failure behavior | Done; 3 trial calls |
+| Business exceptions excluded | Done; unit + real MySQL test |
+| Slow calls counted | Done; 25 ms test threshold |
+| Health/metrics exposure | Done; `/healthz` breaker snapshot |
+| Existing regression | Done; 108/108 with MySQL + Redis |
+| Trusted token-provider interface | Done; `TrustedIncidentEpochProvider` |
+| No distributed lease/Raft implementation | Done; documented as out of scope |
+| No unrelated stack migration | Done; only Resilience4j dependency |
+| Documentation limitations | Done; architecture + learning + status |
 
 ## 6. Reproduce
 
 ```bash
 cp .env.example .env
-# edit local-only passwords
+# edit local-only passwords; INGESTION_DB_PASSWORD must match MYSQL_PASSWORD
 set -a
 . ./.env
 set +a
 
-docker compose --profile db up -d
+# Day 4 needs only MySQL.
+docker compose --profile db up -d mysql
 docker compose --profile db ps
 
 mvn clean verify
-mvn -Dday3.it=true test
-java -jar services/ingestion-service/target/ingestion-service.jar
+mvn -Dday3.it=true clean verify
+
+# Optional existing Day 3 Redis regression.
+docker compose --profile db up -d redis
+mvn -Dday3.it=true clean verify
 ```
 
-Check the migration:
+Inspect the schema and migration:
 
 ```bash
 docker exec capstone-mysql \
   mysql -u"$MYSQL_USER" -p"$MYSQL_PASSWORD" "$MYSQL_DATABASE" \
-  -e "SELECT version, description, success FROM flyway_schema_history;"
+  -e "SHOW COLUMNS FROM incidents; SELECT version, description, success FROM flyway_schema_history;"
 ```
 
 ## 7. Cleanup
 
-Stop only and keep the named MySQL volume:
+Stop and keep the named MySQL volume:
 
 ```bash
 docker compose --profile db down
@@ -296,15 +372,25 @@ Stop, remove containers, and delete the named MySQL volume:
 docker compose --profile db down -v
 ```
 
-Redis has no volume. The volume deletion is destructive and removes all local
-`events`/`incidents` rows; run a backup first if those rows matter. The untracked
-`.env` file can be removed separately:
+Redis has no volume. Volume deletion is destructive and removes local
+`events`/`incidents`/`incident_audit_logs` rows. The untracked `.env` can be
+removed separately:
 
 ```bash
 rm -f .env
 ```
 
-This verification run used `down -v`, removed the local `.env`, and confirmed no
-`day3_it_*` databases or `day3test:*` Redis keys remained. The podman/docker
-images `mysql:8.0.40` and `redis:7.4.2-alpine` were retained in the local image
-cache; remove them separately if disk reclamation is needed.
+This verification run removed the test databases it created. After the final
+smoke check, the actual cleanup was:
+
+```bash
+set -a
+. ./.env
+set +a
+docker compose --profile db down -v
+rm -f .env
+```
+
+That removed both containers, the Compose network, the named MySQL volume, and
+the local `.env`. No capstone container or volume remains. Recreate from
+`.env.example` when rerunning. The build output under `target/` is left in place.

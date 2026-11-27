@@ -13,7 +13,7 @@
 
   <artifactId>ingestion-service</artifactId>
   <name>ingestion-service</name>
-  <description>Bounded HTTP ingestion service with MySQL persistence and Redis admission limiting</description>
+  <description>Bounded HTTP ingestion service with MySQL persistence, fenced incident writes, Resilience4j, and Redis admission limiting</description>
 
   <dependencies>
     <dependency>
@@ -51,6 +51,10 @@
     <dependency>
       <groupId>org.flywaydb</groupId>
       <artifactId>flyway-mysql</artifactId>
+    </dependency>
+    <dependency>
+      <groupId>io.github.resilience4j</groupId>
+      <artifactId>resilience4j-circuitbreaker</artifactId>
     </dependency>
 
     <dependency>

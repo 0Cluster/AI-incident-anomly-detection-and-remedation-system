@@ -1,5 +1,9 @@
 # Day 3 Architecture: MySQL Persistence and Redis Admission Limits
 
+> **Historical Day 3 record.** Day 4 supersedes the incident transition section
+> with epoch fencing, a transactional audit row, and a Resilience4j write
+> breaker. See [day-04-resilience-epoch-fencing.md](day-04-resilience-epoch-fencing.md).
+
 **Status:** implemented and verified on 2026-11-24 against MySQL 8.0.40 and Redis 7.4.2.
 **Scope:** the smallest persistent-state and admission-limiting increment on top of the Day 2 bounded ingestion service.
 

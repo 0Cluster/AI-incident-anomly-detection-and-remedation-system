@@ -9,6 +9,7 @@ import com.platform.ingestion.lifecycle.IngestionState;
 import com.platform.ingestion.metrics.MetricsCollector;
 import com.platform.ingestion.metrics.MetricsCollector.RejectionReason;
 import com.platform.ingestion.model.EventPayload;
+import com.platform.ingestion.persistence.IncidentCircuitBreakerSnapshot;
 import com.platform.ingestion.queue.EventQueue;
 import com.platform.ingestion.queue.QueueSnapshot;
 import com.platform.ingestion.ratelimit.RateLimitDecision;
@@ -25,6 +26,7 @@ import org.slf4j.LoggerFactory;
 import java.io.IOException;
 import java.util.List;
 import java.util.Objects;
+import java.util.function.Supplier;
 
 /**
  * HTTP boundary.
@@ -69,6 +71,7 @@ public final class HttpApi {
     private final RateLimiter rateLimiter;
     private final IngestionConfig config;
     private final MetricsCollector metrics;
+    private final Supplier<IncidentCircuitBreakerSnapshot> incidentCircuitBreaker;
 
     public HttpApi(
             ObjectMapper mapper,
@@ -79,6 +82,19 @@ public final class HttpApi {
             RateLimiter rateLimiter,
             IngestionConfig config,
             MetricsCollector metrics) {
+        this(mapper, lifecycle, queue, validator, admission, rateLimiter, config, metrics, null);
+    }
+
+    public HttpApi(
+            ObjectMapper mapper,
+            IngestionLifecycle lifecycle,
+            EventQueue queue,
+            EventValidator validator,
+            EventAdmissionService admission,
+            RateLimiter rateLimiter,
+            IngestionConfig config,
+            MetricsCollector metrics,
+            Supplier<IncidentCircuitBreakerSnapshot> incidentCircuitBreaker) {
         this.mapper = Objects.requireNonNull(mapper);
         this.lifecycle = Objects.requireNonNull(lifecycle);
         this.queue = Objects.requireNonNull(queue);
@@ -87,6 +103,7 @@ public final class HttpApi {
         this.rateLimiter = Objects.requireNonNull(rateLimiter);
         this.config = Objects.requireNonNull(config);
         this.metrics = Objects.requireNonNull(metrics);
+        this.incidentCircuitBreaker = incidentCircuitBreaker;
     }
 
     public void handle(HttpExchange exchange) throws IOException {
@@ -228,8 +245,21 @@ public final class HttpApi {
                 snapshot.processedCount(),
                 snapshot.failedCount(),
                 snapshot.shutdownRejectedCount(),
-                metrics.snapshot());
+                metrics.snapshot(),
+                circuitBreakerSnapshot());
         HttpResponses.sendJson(exchange, mapper, status, health, HttpResponses.JSON_CONTENT_TYPE);
+    }
+
+    private IncidentCircuitBreakerSnapshot circuitBreakerSnapshot() {
+        if (incidentCircuitBreaker == null) {
+            return null;
+        }
+        try {
+            return incidentCircuitBreaker.get();
+        } catch (RuntimeException ex) {
+            LOG.warn("could not read incident circuit breaker state: {}", ex.toString());
+            return null;
+        }
     }
 
     private void handleEvents(HttpExchange exchange, EventRequestState requestState) throws IOException {

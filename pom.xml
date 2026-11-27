@@ -31,6 +31,7 @@
     <mysql.connector.version>9.1.0</mysql.connector.version>
     <jedis.version>5.2.0</jedis.version>
     <flyway.version>10.20.1</flyway.version>
+    <resilience4j.version>2.4.0</resilience4j.version>
 
     <maven.compiler.plugin.version>3.16.0</maven.compiler.plugin.version>
     <maven.surefire.plugin.version>3.6.1</maven.surefire.plugin.version>
@@ -92,6 +93,11 @@
         <groupId>org.flywaydb</groupId>
         <artifactId>flyway-mysql</artifactId>
         <version>${flyway.version}</version>
+      </dependency>
+      <dependency>
+        <groupId>io.github.resilience4j</groupId>
+        <artifactId>resilience4j-circuitbreaker</artifactId>
+        <version>${resilience4j.version}</version>
       </dependency>
     </dependencies>
   </dependencyManagement>

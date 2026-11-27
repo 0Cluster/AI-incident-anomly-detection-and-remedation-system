@@ -26,12 +26,18 @@ public final class Database implements AutoCloseable {
     private final HikariDataSource dataSource;
     private final JdbcEventRepository events;
     private final JdbcIncidentRepository incidents;
+    private final IncidentCircuitBreaker incidentCircuitBreaker;
+    private final IncidentWriter incidentWriter;
     private final AtomicBoolean closed = new AtomicBoolean(false);
 
     private Database(HikariDataSource dataSource, ObjectMapper mapper) {
         this.dataSource = dataSource;
         this.events = new JdbcEventRepository(dataSource, mapper);
         this.incidents = new JdbcIncidentRepository(dataSource);
+        this.incidentCircuitBreaker = new IncidentCircuitBreaker(
+                IncidentResilienceConfig.production());
+        this.incidentWriter = new ResilientIncidentWriter(
+                new JdbcIncidentWriter(dataSource, incidents), incidentCircuitBreaker);
     }
 
     public static Database connect(Day3Config config, ObjectMapper mapper) {
@@ -68,6 +74,15 @@ public final class Database implements AutoCloseable {
                         connection.getMetaData().getDatabaseProductVersion(),
                         config.dbPoolSize(), config.dbConnectionTimeoutMs());
             }
+            LOG.info("incident write circuit breaker: failureRate={}% slowCallMs={} "
+                            + "slowRate={}% window={} minCalls={} openWaitMs={} halfOpenCalls={}",
+                    IncidentResilienceConfig.PRODUCTION_FAILURE_RATE_THRESHOLD,
+                    IncidentResilienceConfig.PRODUCTION_SLOW_CALL_DURATION.toMillis(),
+                    IncidentResilienceConfig.PRODUCTION_SLOW_CALL_RATE_THRESHOLD,
+                    IncidentResilienceConfig.PRODUCTION_SLIDING_WINDOW_SIZE,
+                    IncidentResilienceConfig.PRODUCTION_MINIMUM_NUMBER_OF_CALLS,
+                    IncidentResilienceConfig.PRODUCTION_WAIT_DURATION_IN_OPEN_STATE.toMillis(),
+                    IncidentResilienceConfig.PRODUCTION_PERMITTED_CALLS_IN_HALF_OPEN);
             return new Database(dataSource, mapper);
         } catch (SQLException | RuntimeException ex) {
             dataSource.close();
@@ -85,6 +100,19 @@ public final class Database implements AutoCloseable {
 
     public JdbcIncidentRepository incidents() {
         return incidents;
+    }
+
+    /**
+     * The only mutating incident path. It enforces the fencing epoch, the
+     * optimistic version, and the transaction containing the audit row, and it
+     * is wrapped by the Resilience4j write circuit breaker.
+     */
+    public IncidentWriter incidentWriter() {
+        return incidentWriter;
+    }
+
+    public IncidentCircuitBreakerSnapshot incidentCircuitBreakerSnapshot() {
+        return incidentCircuitBreaker.snapshot();
     }
 
     @Override
