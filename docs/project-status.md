@@ -1,12 +1,142 @@
 # Project Status
 
-**Snapshot date:** 2026-11-27
-**Current increment:** Day 4 — epoch fencing, transactional incident audit rollback, and Resilience4j circuit breaking
-**Overall status:** Day 4 implemented and verified against real MySQL 8.0.40/InnoDB. The existing Day 3 event persistence and Redis limiter regression also passed. Kafka/stream/lakehouse/AI and the Rust engine remain planned.
+**Snapshot date:** 2026-11-28
+**Current increment:** Day 5 — idempotent Kafka producer boundary for validated events
+**Overall status:** Day 5 is implemented and verified against a real single-node Kafka 3.9.0 KRaft broker. Day 4 MySQL/InnoDB fencing and Resilience4j evidence remains historical and unchanged below. Kafka consumers, stream/lakehouse/AI, and the Rust engine remain planned.
 
 This file separates what was actually verified from what is planned or unverified. Do not read a planned feature as implemented.
 
-## 1. Verified today
+## Day 5 (current)
+
+Environment:
+
+```text
+openjdk version "21.0.12.1" 2026-08-18
+Apache Maven 3.10.0
+Linux 7.2.9-zen1-1-zen x86_64
+Kafka client 3.9.0
+Broker image apache/kafka:3.9.0 (single-node KRaft)
+```
+
+The repository did not have an `infra-lite` profile or Kafka service before
+Day 5. A separate Compose profile `kafka` was added; it starts only the broker.
+The broker is loopback-only, has 768 MiB / 1 CPU, a 512 MiB heap, 24-hour /
+512 MiB log retention, and a named volume. The topic used for verification was
+`events.raw.v1` with 3 partitions and replication factor 1.
+
+### Build and tests
+
+```bash
+mvn clean verify
+```
+
+Result:
+
+```text
+Tests run: 124, Failures: 0, Errors: 0, Skipped: 17
+BUILD SUCCESS
+```
+
+The 17 skips are the existing MySQL/Redis integration classes gated by
+`-Dday3.it=true`. The Day 5 producer tests require no live broker. Focused tests:
+
+```bash
+mvn -pl services/ingestion-service \
+  -Dtest=KafkaProducerWrapperTest,KafkaEventProcessorTest,KafkaConfigTest,CompositeEventProcessorTest \
+  test
+```
+
+They verify the exact producer properties (`acks=all`, idempotence,
+`max.in.flight=5`, `batch.size=32768`, `linger.ms=20`, LZ4, String serializers),
+topic/key/value serialization, callback success/failure, bounded idempotent
+close, use-after-close rejection, worker handoff, failed-async accounting, and
+processor ordering.
+
+The Day 3/4 MySQL and Redis regression was **NOT RUN** for Day 5 because the
+task scope explicitly limited live dependencies to Kafka. The Day 4 results below
+are historical, not Day 5 evidence.
+
+### Live Kafka smoke
+
+Only Kafka was started; MySQL and Redis were not started. `.env` was copied from
+`.env.example` because Compose interpolates the MySQL variables even when the
+`db` profile is inactive.
+
+```bash
+cp .env.example .env
+docker compose --profile kafka up -d --wait kafka
+docker exec capstone-kafka /opt/kafka/bin/kafka-topics.sh \
+  --bootstrap-server 127.0.0.1:9092 \
+  --create --if-not-exists --topic events.raw.v1 \
+  --partitions 3 --replication-factor 1
+mvn -DskipTests package
+INGESTION_PERSISTENCE_ENABLED=false \
+INGESTION_RATE_LIMIT_ENABLED=false \
+java -jar services/ingestion-service/target/ingestion-service.jar
+```
+
+Three fixed events were posted. Each returned HTTP `202` with
+`{"status":"QUEUED"}`. After the worker acknowledged all three, `/healthz`
+reported `offeredCount=3`, `acceptedCount=3`, `processedCount=3`,
+`failedCount=0`.
+
+Topic description:
+
+```text
+Topic: events.raw.v1  TopicId: vIOQxOyOR4SxuSL_MQuRTQ
+PartitionCount: 3  ReplicationFactor: 1
+Partition: 0  Leader: 1  Replicas: 1  Isr: 1
+Partition: 1  Leader: 1  Replicas: 1  Isr: 1
+Partition: 2  Leader: 1  Replicas: 1  Isr: 1
+```
+
+Console consumer output:
+
+```text
+Partition:2  Offset:3  checkout-api  {"eventId":"evt-kafka-final-1", ...}
+Partition:2  Offset:4  checkout-api  {"eventId":"evt-kafka-final-2", ...}
+Partition:2  Offset:5  checkout-api  {"eventId":"evt-kafka-final-3", ...}
+Processed a total of 3 messages
+```
+
+Broker log dump showed `compresscodec: lz4` for all three batches, with key
+`checkout-api` and producer sequences 0, 1, and 2.
+
+SIGTERM shutdown evidence: the final process exited in **215 ms**. The worker drain
+reported `drained=true`, `remaining=0`, `processed=3`, `failed=0`; the Kafka
+producer logged `Closing the Kafka producer with timeoutMillis = 5000 ms` and
+closed successfully.
+
+### Day 5 limitations
+
+- `202` remains queue admission only; it is not a Kafka acknowledgement or a
+  crash-durability claim.
+- MySQL and Kafka are not atomic. There is no outbox, Kafka transaction,
+  cross-system exactly-once claim, application retry, or DLQ.
+- Kafka idempotence deduplicates supported producer retries, not repeated
+  business events.
+- Ordering is per source/partition, not global. The local broker has one node and
+  replication factor 1; that is not HA.
+- The worker waits for each acknowledgement; no throughput or p99 benchmark was
+  run. No sustained-load, crash-recovery, network-partition, or multi-node test
+  was run.
+- `/healthz` is not a Kafka readiness probe. A Kafka failure increments
+  `failedCount` but does not change health status.
+- The producer is process-local and its idempotent session state is lost on
+  restart.
+
+### Day 5 cleanup
+
+`docker compose --profile kafka down` removed the broker container and network
+and intentionally retained the named Kafka volume. No `down -v` or destructive
+volume cleanup was run. No MySQL or Redis containers were started for Day 5.
+
+## Historical Day 4 snapshot (2026-11-27)
+
+The remainder of this file documents the Day 4 verification. It is retained as
+history and is not Day 5 evidence.
+
+## 1. Verified on Day 4
 
 Environment:
 

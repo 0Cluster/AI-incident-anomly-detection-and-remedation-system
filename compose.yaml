@@ -1,7 +1,8 @@
 name: capstone
 
-# Day 3 local dependencies. Only the "db" profile is used by the ingestion
-# service. Credentials come from an untracked .env file; see .env.example.
+# Local dependencies. The "db" profile is used by the Day 3 database/rate-limit
+# path; the separate "kafka" profile is a single-node KRaft broker for Day 5.
+# Credentials come from an untracked .env file; see .env.example.
 services:
   mysql:
     image: mysql:8.0.40
@@ -59,5 +60,44 @@ services:
     mem_limit: 128m
     cpus: 0.5
 
+  kafka:
+    image: apache/kafka:3.9.0
+    profiles: ["kafka"]
+    container_name: capstone-kafka
+    restart: "no"
+    environment:
+      CLUSTER_ID: 5L6g3nShT-eMCtK--X86sw
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_LISTENERS: PLAINTEXT://:9092,CONTROLLER://:9093
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://127.0.0.1:9092
+      KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@127.0.0.1:9093
+      KAFKA_LOG_DIRS: /var/lib/kafka/data
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "true"
+      KAFKA_NUM_PARTITIONS: 3
+      KAFKA_DEFAULT_REPLICATION_FACTOR: 1
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_LOG_RETENTION_HOURS: 24
+      KAFKA_LOG_RETENTION_BYTES: 536870912
+      KAFKA_HEAP_OPTS: "-Xms256m -Xmx512m"
+    ports:
+      - "127.0.0.1:9092:9092"
+    volumes:
+      - capstone-kafka-data:/var/lib/kafka/data
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server 127.0.0.1:9092 >/dev/null 2>&1"]
+      interval: 10s
+      timeout: 15s
+      retries: 20
+      start_period: 30s
+    mem_limit: 768m
+    cpus: 1.0
+
 volumes:
   capstone-mysql-data:
+  capstone-kafka-data:

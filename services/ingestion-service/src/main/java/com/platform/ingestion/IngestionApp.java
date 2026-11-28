@@ -4,6 +4,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.platform.ingestion.config.Day3Config;
 import com.platform.ingestion.config.IngestionConfig;
 import com.platform.ingestion.config.JsonSupport;
+import com.platform.ingestion.config.KafkaConfig;
 import com.platform.ingestion.worker.LoggingEventProcessor;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -25,9 +26,11 @@ public final class IngestionApp {
     public static void main(String[] args) {
         IngestionConfig config;
         Day3Config day3Config;
+        KafkaConfig kafkaConfig;
         try {
             config = IngestionConfig.fromEnvironment();
             day3Config = Day3Config.fromEnvironment();
+            kafkaConfig = KafkaConfig.fromEnvironment();
         } catch (RuntimeException ex) {
             System.err.println("Invalid ingestion configuration: " + ex.getMessage());
             System.exit(2);
@@ -38,10 +41,10 @@ public final class IngestionApp {
         Day3Resources resources;
         try {
             resources = Day3Resources.open(
-                    day3Config, mapper,
+                    day3Config, kafkaConfig, mapper,
                     new LoggingEventProcessor(Duration.ofMillis(config.processingDelayMs())));
         } catch (RuntimeException ex) {
-            LOG.error("could not initialize Day 3 dependencies", ex);
+            LOG.error("could not initialize ingestion dependencies", ex);
             System.exit(1);
             return;
         }

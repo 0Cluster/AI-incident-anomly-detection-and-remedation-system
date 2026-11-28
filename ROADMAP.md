@@ -18,46 +18,46 @@ This is a scope-control plan, not a promise that every stretch item will fit. Co
 | 2 | Bounded ingestion | Java 21 HTTP service, validated events, bounded queue, workers, metrics, overload behavior, graceful shutdown, benchmark | **Done** |
 | 3 | Durable state and admission limits | MySQL event/incident persistence, Flyway schema, optimistic incident versions, Redis sliding-window limiter | **Done** |
 | 4 | Downstream resilience and fencing | Database-enforced epoch fencing, fenced optimistic incident updates, transactional audit rollback, Resilience4j circuit breaker, real-MySQL concurrency tests | **Done** |
-| 5 | Lakehouse baseline | Iceberg tables for events/incidents; schema and partition choices; Paimon only as a stretch comparison | Planned |
-| 6 | Query and evidence | Trino queries over the lakehouse; dimension/fact access patterns; evidence query API or CLI | Planned |
-| 7 | Incident correlation | Correlate events into incident candidates with explainable rules and timestamps | Planned |
-| 8 | AI investigation | Groq-backed investigation path plus mandatory offline mock fallback; prompt/evidence boundaries | Planned |
-| 9 | Retrieval | Qdrant-backed evidence retrieval; grounding and citation of retrieved artifacts | Planned |
-| 10 | Rust LSM engine I | Memtable, WAL, basic put/get/delete, recovery tests | Planned |
-| 11 | Rust LSM engine II | SSTable flush, read path, compaction and benchmark harness | Planned |
-| 12 | Hardening | Metrics/tracing, request IDs, auth/TLS decision, load and failure tests | Planned |
-| 13 | Performance and reports | Service load test; guarded vs fast AI report modes measured separately; documented trade-offs | Planned |
-| 14 | Integration | End-to-end demo: ingestion to incident to investigation; failure-mode walkthrough | Planned |
-| 15 | Final review | Reproducible setup, docs, benchmark evidence, limitations, interview narrative | Planned |
+| 5 | Durable transport boundary | Idempotent Kafka producer, bounded worker acknowledgement handling, local KRaft smoke verification; `202` remains queue admission | **Done** |
+| 6 | Lakehouse baseline (deferred follow-on) | Iceberg tables for events/incidents; schema and partition choices; Paimon only as a stretch comparison | Planned follow-on |
+| 7 | Query and evidence (deferred follow-on) | Trino queries over the lakehouse; dimension/fact access patterns; evidence query API or CLI | Planned follow-on |
+| 8 | Incident correlation | Correlate events into incident candidates with explainable rules and timestamps | Planned |
+| 9 | AI investigation | Groq-backed investigation path plus mandatory offline mock fallback; prompt/evidence boundaries | Planned |
+| 10 | Retrieval | Qdrant-backed evidence retrieval; grounding and citation of retrieved artifacts | Planned |
+| 11 | Rust LSM engine I | Memtable, WAL, basic put/get/delete, recovery tests | Planned |
+| 12 | Rust LSM engine II | SSTable flush, read path, compaction and benchmark harness | Planned |
+| 13 | Hardening | Metrics/tracing, request IDs, auth/TLS decision, load and failure tests | Planned |
+| 14 | Performance and reports | Service load test; guarded vs fast AI report modes measured separately; documented trade-offs | Planned |
+| 15 | Integration and final review | End-to-end demo: ingestion to incident to investigation; reproducible setup, benchmark evidence, limitations, interview narrative | Planned |
 
-## Current increment: Day 4 (Done)
+## Current increment: Day 5 (Done)
 
-Day 4 execution was redirected from the original durable-transport plan to
-downstream incident correctness and resilience. Durable transport remains a
-planned, unnumbered follow-up; `202` is still not durable.
+Day 5 adds a single long-lived, idempotent Kafka producer to the existing
+bounded worker path. `202` remains queue admission only; the worker waits for
+Kafka acknowledgement after the response. MySQL persistence remains in front of
+the Kafka publish when both are enabled.
 
 Evidence:
 
-- Flyway `V2` adds `incidents.epoch`, `incidents.title`, and a transactional
-  `incident_audit_logs` table on MySQL 8.0.40/InnoDB.
-- Epoch registration is forward-only; equal epochs are idempotent and lower
-  epochs are rejected.
-- Protected updates require `WHERE incident_id=? AND epoch=? AND version=?`; a
-  zero-row result throws a domain exception and never reports success.
-- Two real MySQL sessions with a synchronization barrier produce exactly one
-  winner, one `OptimisticConcurrencyException`, and one audit row.
-- A stale update leaves no audit row; a forced audit failure rolls the incident
-  update back, proving the shared transaction boundary.
-- Resilience4j 2.4.0 uses 50% failure rate, 200 ms slow-call threshold, 50%
-  slow-call rate, 10-call window, 5 minimum calls, 5 s OPEN wait, and 3
-  HALF_OPEN trials. Business exceptions are excluded.
-- The trusted epoch-provider seam is defined as `TrustedIncidentEpochProvider`;
-  no lease-backed implementation is shipped.
-- `/healthz` exposes the process-local breaker snapshot.
-- 108 tests with real MySQL/Redis, 0 skipped.
+- `kafka-clients` 3.9.0 is the only new runtime dependency.
+- The producer uses `acks=all`, `enable.idempotence=true`,
+  `max.in.flight.requests.per.connection=5`, `batch.size=32768`, `linger.ms=20`,
+  and `compression.type=lz4`.
+- The record key is the validated event `source`; the value is the existing
+  `EventPayload` JSON. String serializers are used.
+- The `kafka` Compose profile runs `apache/kafka:3.9.0` in single-node KRaft
+  mode, with a 768 MiB container limit and 512 MiB heap.
+- A live smoke published 3 records to `events.raw.v1` (3 partitions, RF1). All
+  used key `checkout-api`, landed on partition 2 in order, and were dumped with
+  `compresscodec: lz4`.
+- The app shut down in 107 ms after SIGTERM; worker drain and bounded producer
+  close completed.
+- 124 default tests, 0 failures, 17 skipped. The MySQL/Redis regression was not
+  rerun for this task because only Kafka was in scope.
 
-Day 3 remains verified: MySQL event persistence, duplicate-ID idempotency,
-Redis Lua admission limiting, and bounded shared dependencies. See
+Day 4 remains verified: MySQL event persistence, epoch fencing, transactional
+audit rollback, and the Resilience4j breaker. See
+[docs/architecture/day-05-kafka-producer.md](docs/architecture/day-05-kafka-producer.md),
 [docs/architecture/day-04-resilience-epoch-fencing.md](docs/architecture/day-04-resilience-epoch-fencing.md),
 [docs/architecture/day-03-persistence-rate-limit.md](docs/architecture/day-03-persistence-rate-limit.md),
 and [docs/project-status.md](docs/project-status.md).
@@ -67,7 +67,7 @@ and [docs/project-status.md](docs/project-status.md).
 - **Lakehouse baseline:** Iceberg + Trino. Paimon is a stretch comparison, not a dependency the core demo relies on.
 - **AI provider:** Groq when configured; an offline deterministic mock is always available. The demo must not require network access.
 - **Report modes:** guarded mode and fast mode are measured and reported separately; do not collapse them into one headline number.
-- **Transport:** Kafka is still the intended durable stream boundary after the bounded queue. Day 3 MySQL persistence is worker-side and does not make `202` durable; 202 remains explicitly non-durable.
+- **Transport:** The Kafka producer boundary now exists, but the consumer, durable retry, outbox, and queue-survival semantics do not. Day 3 MySQL persistence and Day 5 Kafka publishing are worker-side and do not make `202` durable; 202 remains explicitly non-durable.
 - **Rust engine:** separate module/project with its own tests and benchmarks; do not claim LSM behavior until it exists.
 
 ## Exit criteria for the capstone
@@ -89,12 +89,13 @@ The final repository should make these statements true and verifiable:
 - Training a foundation model.
 - A complete query optimizer or storage engine beyond the documented LSM scope.
 
-## Next action after Day 4
+## Next action after Day 5
 
-Choose the durable transport contract before adding Kafka: event key, partition
-strategy, retry/idempotency policy, and what a `202` will mean once the queue can
-survive a process restart. Keep the current `202` wording until that durability
-mechanism exists. MySQL persists committed worker output; it does not make queue
+Define the consumer/durable-delivery contract before claiming Kafka makes
+admission durable: consumer group, commit policy, replay, failure handling, and
+whether an outbox replaces the current direct MySQL write. Keep the current `202`
+wording until the queue can survive a process restart. MySQL persists committed
+worker output and Kafka may hold published records, but neither makes queue
 admission durable. Before any multi-node incident writer, define the actual
 epoch issuer/lease authority; the current epoch column only enforces the token,
 it does not issue one.
