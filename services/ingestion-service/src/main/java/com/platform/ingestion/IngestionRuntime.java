@@ -4,6 +4,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.platform.ingestion.api.HttpApi;
 import com.platform.ingestion.config.IngestionConfig;
 import com.platform.ingestion.config.JsonSupport;
+import com.platform.ingestion.consumer.ConsumerMetricsSnapshot;
 import com.platform.ingestion.lifecycle.IngestionLifecycle;
 import com.platform.ingestion.metrics.MetricsCollector;
 import com.platform.ingestion.persistence.IncidentCircuitBreakerSnapshot;
@@ -60,6 +61,7 @@ public final class IngestionRuntime {
     private final HttpApi httpApi;
     private final AutoCloseable ownedResources;
     private final Supplier<IncidentCircuitBreakerSnapshot> incidentCircuitBreaker;
+    private final Supplier<ConsumerMetricsSnapshot> consumerMetrics;
     private final CountDownLatch shutdownComplete = new CountDownLatch(1);
 
     private final AtomicBoolean started = new AtomicBoolean(false);
@@ -97,10 +99,26 @@ public final class IngestionRuntime {
             RateLimiter rateLimiter,
             AutoCloseable ownedResources,
             Supplier<IncidentCircuitBreakerSnapshot> incidentCircuitBreaker) {
+        this(config, processor, rateLimiter, ownedResources, incidentCircuitBreaker, null);
+    }
+
+    /**
+     * Full Day 3/Day 4/Day 6 wiring. The optional consumer supplier exposes
+     * cached process-local consumer metrics through {@code /healthz}; it never
+     * calls a KafkaConsumer API from the HTTP thread.
+     */
+    public IngestionRuntime(
+            IngestionConfig config,
+            EventProcessor processor,
+            RateLimiter rateLimiter,
+            AutoCloseable ownedResources,
+            Supplier<IncidentCircuitBreakerSnapshot> incidentCircuitBreaker,
+            Supplier<ConsumerMetricsSnapshot> consumerMetrics) {
         this.config = Objects.requireNonNull(config, "config must not be null");
         Objects.requireNonNull(processor, "processor must not be null");
         this.ownedResources = ownedResources;
         this.incidentCircuitBreaker = incidentCircuitBreaker;
+        this.consumerMetrics = consumerMetrics;
 
         ObjectMapper mapper = JsonSupport.createObjectMapper();
         this.lifecycle = new IngestionLifecycle();
@@ -113,7 +131,7 @@ public final class IngestionRuntime {
                 queue, processor, config.workerCount(), config.pollTimeoutMs(), lifecycle);
         this.httpApi = new HttpApi(mapper, lifecycle, queue, validator, admission,
                 Objects.requireNonNull(rateLimiter, "rateLimiter must not be null"),
-                config, metrics, incidentCircuitBreaker);
+                config, metrics, incidentCircuitBreaker, consumerMetrics);
     }
 
     public void start() {

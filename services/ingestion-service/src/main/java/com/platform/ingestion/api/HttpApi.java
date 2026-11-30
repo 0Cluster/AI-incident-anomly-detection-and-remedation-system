@@ -4,6 +4,7 @@ import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.platform.ingestion.config.IngestionConfig;
+import com.platform.ingestion.consumer.ConsumerMetricsSnapshot;
 import com.platform.ingestion.lifecycle.IngestionLifecycle;
 import com.platform.ingestion.lifecycle.IngestionState;
 import com.platform.ingestion.metrics.MetricsCollector;
@@ -72,6 +73,7 @@ public final class HttpApi {
     private final IngestionConfig config;
     private final MetricsCollector metrics;
     private final Supplier<IncidentCircuitBreakerSnapshot> incidentCircuitBreaker;
+    private final Supplier<ConsumerMetricsSnapshot> consumerMetrics;
 
     public HttpApi(
             ObjectMapper mapper,
@@ -82,7 +84,8 @@ public final class HttpApi {
             RateLimiter rateLimiter,
             IngestionConfig config,
             MetricsCollector metrics) {
-        this(mapper, lifecycle, queue, validator, admission, rateLimiter, config, metrics, null);
+        this(mapper, lifecycle, queue, validator, admission, rateLimiter, config, metrics,
+                null, null);
     }
 
     public HttpApi(
@@ -95,6 +98,21 @@ public final class HttpApi {
             IngestionConfig config,
             MetricsCollector metrics,
             Supplier<IncidentCircuitBreakerSnapshot> incidentCircuitBreaker) {
+        this(mapper, lifecycle, queue, validator, admission, rateLimiter, config, metrics,
+                incidentCircuitBreaker, null);
+    }
+
+    public HttpApi(
+            ObjectMapper mapper,
+            IngestionLifecycle lifecycle,
+            EventQueue queue,
+            EventValidator validator,
+            EventAdmissionService admission,
+            RateLimiter rateLimiter,
+            IngestionConfig config,
+            MetricsCollector metrics,
+            Supplier<IncidentCircuitBreakerSnapshot> incidentCircuitBreaker,
+            Supplier<ConsumerMetricsSnapshot> consumerMetrics) {
         this.mapper = Objects.requireNonNull(mapper);
         this.lifecycle = Objects.requireNonNull(lifecycle);
         this.queue = Objects.requireNonNull(queue);
@@ -104,6 +122,7 @@ public final class HttpApi {
         this.config = Objects.requireNonNull(config);
         this.metrics = Objects.requireNonNull(metrics);
         this.incidentCircuitBreaker = incidentCircuitBreaker;
+        this.consumerMetrics = consumerMetrics;
     }
 
     public void handle(HttpExchange exchange) throws IOException {
@@ -246,8 +265,21 @@ public final class HttpApi {
                 snapshot.failedCount(),
                 snapshot.shutdownRejectedCount(),
                 metrics.snapshot(),
-                circuitBreakerSnapshot());
+                circuitBreakerSnapshot(),
+                consumerMetricsSnapshot());
         HttpResponses.sendJson(exchange, mapper, status, health, HttpResponses.JSON_CONTENT_TYPE);
+    }
+
+    private ConsumerMetricsSnapshot consumerMetricsSnapshot() {
+        if (consumerMetrics == null) {
+            return null;
+        }
+        try {
+            return consumerMetrics.get();
+        } catch (RuntimeException ex) {
+            LOG.warn("Could not read consumer metrics: {}", ex.toString());
+            return null;
+        }
     }
 
     private IncidentCircuitBreakerSnapshot circuitBreakerSnapshot() {

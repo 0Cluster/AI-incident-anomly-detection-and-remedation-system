@@ -1,12 +1,169 @@
 # Project Status
 
-**Snapshot date:** 2026-11-28
-**Current increment:** Day 5 — idempotent Kafka producer boundary for validated events
-**Overall status:** Day 5 is implemented and verified against a real single-node Kafka 3.9.0 KRaft broker. Day 4 MySQL/InnoDB fencing and Resilience4j evidence remains historical and unchanged below. Kafka consumers, stream/lakehouse/AI, and the Rust engine remain planned.
+**Snapshot date:** 2026-11-30
+**Current increment:** Day 6 — bounded, resilient Kafka consumer and retry/DLQ handoff
+**Overall status:** Day 6 is implemented and verified with a real single-node Kafka 3.9.0 KRaft broker and an ephemeral MySQL 8.0.40 container. Day 5 producer and Day 4 MySQL/InnoDB evidence remains historical and unchanged below. Retry re-drive, stream/lakehouse/AI, and the Rust engine remain planned.
 
-This file separates what was actually verified from what is planned or unverified. Do not read a planned feature as implemented.
+This file separates what was actually verified from what is planned or unverified. Do not read a planned feature as implemented. The live smoke below was run on 2026-11-29; the final 168-test suite was rerun on 2026-11-30 after the last consumer assignment-resume and shutdown-bound edits.
 
-## Day 5 (current)
+## Day 6 (current)
+
+Environment:
+
+```text
+openjdk version "21.0.12.1" 2026-08-18
+Apache Maven 3.10.0
+Linux 7.2.9-zen1-1-zen x86_64
+Kafka client 3.9.0
+Broker image apache/kafka:3.9.0 (single-node KRaft)
+MySQL 8.0.40 (ephemeral container, no named volume)
+Redis disabled for this smoke
+```
+
+The consumer uses `group.protocol=classic` plus `CooperativeStickyAssignor`,
+`enable.auto.commit=false`, `auto.offset.reset=earliest`,
+`ByteArrayDeserializer`, and 1 MiB fetch limits. It starts only when
+`INGESTION_CONSUMER_ENABLED=true`, persistence is enabled, and Kafka is enabled.
+The retry/DLQ contract is one `events.retry.v1` topic and one `events.dlq.v1`
+topic; there are no delay-tier retry families in this increment.
+
+### Build and tests
+
+```bash
+mvn clean verify
+```
+
+Result:
+
+```text
+Tests run: 168, Failures: 0, Errors: 0, Skipped: 17
+BUILD SUCCESS
+```
+
+The 17 skips are the existing MySQL/Redis integration classes gated by
+`-Dday3.it=true`. The focused consumer suite is **43 tests, 0 failures, 0
+errors**:
+
+```bash
+mvn -pl services/ingestion-service \
+  -Dtest='com.platform.ingestion.consumer.*Test' test
+```
+
+The 12 requested acceptance areas map to implemented tests:
+
+| Area | Test evidence |
+|---|---|
+| Valid event persisted idempotently | `ConsumerRecordProcessorTest`, `KafkaConsumerLoopTest` |
+| DB success then commit failure replay | `KafkaConsumerLoopTest.databaseSuccessThenCommitFailureReplaysWithoutDuplicateBusinessEffect` |
+| Malformed payload to DLQ | `EventDecoderTest`, `ConsumerRecordProcessorTest`, `KafkaConsumerLoopTest` |
+| Transient dependency failure to retry | `ConsumerRecordProcessorTest`, `KafkaConsumerLoopTest` |
+| Handoff failure/timeout never commits | `ConsumerRecordProcessorTest`, `KafkaConsumerLoopTest` |
+| Stable handoff identity | `HandoffRecordFactoryTest`, `ConsumerRecordProcessorTest`, `KafkaConsumerLoopTest` |
+| Contiguous frontier with out-of-order completion | `PartitionOffsetFrontierTest` |
+| Same-partition ordering | `KafkaConsumerLoopTest.samePartitionProcessesInOffsetOrder` |
+| Independent partition progress | `KafkaConsumerLoopTest.differentPartitionsCanBeDispatchedConcurrently` |
+| Bounded pause/resume | `KafkaConsumerLoopTest.boundedQueuePausesAndThenResumesPartitions` |
+| Revoke/lost fencing | `KafkaConsumerLoopTest.revokeDrainsWithinDeadlineAndCommitsOnlySafeOffsets`, `KafkaConsumerLoopTest.lostPartitionIsNeverCommittedAndLateCompletionIsFenced` |
+| Bounded wakeup shutdown | `KafkaConsumerLoopTest.shutdownWakesOwnerAndClosesConsumer` |
+
+### Live Kafka + MySQL smoke
+
+The smoke used isolated topics and a new consumer group so it did not consume
+existing `events.raw.v1` data:
+
+```text
+events.raw.smoke.v1
+events.retry.smoke.v1
+events.dlq.smoke.v1
+group: ingestion-day6-smoke
+client: ingestion-day6-smoke-consumer
+```
+
+Kafka used the existing Compose `kafka` profile and retained named volume.
+MySQL was a one-off `docker run --rm` container on `127.0.0.1:13306` with no
+named volume. The app ran on `127.0.0.1:18086` with rate limiting disabled.
+
+Three valid HTTP events returned `202 QUEUED`. The HTTP worker inserted all three
+rows; the consumer then read the same three records and logged
+`event persistence duplicate` for each. `/healthz` reported:
+
+```text
+recordsConsumed=3
+recordsProcessed=3
+permanentFailures=0
+processingFailures=0
+retryPublished=0
+dlqPublished=0
+```
+
+The group committed next offset `3` on partition 2 with lag `0`; the `events`
+table had exactly three rows. This exercised the real replay/idempotency path,
+not just a mock.
+
+A `not-json` record was produced directly to `events.raw.smoke.v1` at partition
+2, offset 3. The consumer reported `permanentFailures=1`, `dlqPublished=1`, and
+committed next offset `4`. The DLQ message had:
+
+```text
+x-handoff-kind:dlq
+x-handoff-id:events.raw.smoke.v1:2:3:0
+x-error-class:PermanentEventException
+x-error-reason:malformed JSON
+key: checkout-api
+originalValueBase64: bm90LWpzb24=   # "not-json"
+```
+
+MySQL was then stopped, and a valid record was produced directly to
+`events.raw.smoke.v1` at partition 2, offset 4. The consumer logged
+`SQLException[SQLState=08S01]`, reported `processingFailures=1` and
+`retryPublished=1`, and committed next offset `5` only after the retry handoff
+was acknowledged. The retry message preserved the original JSON bytes and had:
+
+```text
+x-handoff-kind:retry
+x-handoff-id:events.raw.smoke.v1:2:4:1
+x-event-id:evt-day6-retry-1
+x-retry-count:1
+x-retry-max-attempts:3
+x-error-class:SQLTransientConnectionException
+x-error-reason:SQLException[SQLState=08S01]
+```
+
+SIGTERM shutdown completed in **2920 ms** while MySQL was already stopped.
+Consumer wakeup, owner join, handoff producer close, raw producer close, and DB
+close all completed within their bounds; Hikari waited about 2 seconds for its
+connection pool. No live commit-failure injection was performed; that case is
+covered by deterministic unit tests.
+
+### Day 6 limitations
+
+- No retry re-drive consumer, delay scheduler, tiered retry family, or automatic
+  recovery. `events.retry.v1` is a durable handoff only.
+- No outbox, Kafka transaction, cross-system exactly-once claim, or crash
+  survival of accepted-but-unqueued HTTP events. `202` remains queue admission.
+- No production-readiness, HA, multi-node, broker-failover, TLS, authentication,
+  or replication claim. The local broker is one KRaft node with RF1.
+- No sustained-load, p99, network-partition, broker-crash, or multi-instance
+  rebalance test. The live smoke was bounded to a handful of records.
+- The Day 3/4 MySQL/Redis regression was not rerun. The live check used MySQL
+  only and disabled Redis.
+- Handoff producer idempotence is process-local; stable `x-handoff-id` is the
+  application-level identity for a future re-drive dedupe.
+- A worker that ignores interruption can outlive the shutdown deadline; Java
+  cannot safely kill it.
+
+### Day 6 cleanup
+
+```bash
+docker compose --profile kafka down
+docker stop capstone-day6-mysql   # --rm removes the ephemeral container
+```
+
+No `down -v` or destructive volume cleanup was run. The retained Kafka volume
+still contains the smoke topics; they were intentionally not deleted. The
+ephemeral MySQL container had no named volume.
+
+## Historical Day 5 snapshot (2026-11-28)
 
 Environment:
 
@@ -134,7 +291,7 @@ volume cleanup was run. No MySQL or Redis containers were started for Day 5.
 ## Historical Day 4 snapshot (2026-11-27)
 
 The remainder of this file documents the Day 4 verification. It is retained as
-history and is not Day 5 evidence.
+history and is not Day 5 or Day 6 evidence.
 
 ## 1. Verified on Day 4
 
@@ -398,8 +555,8 @@ remains a correctness observation, not a throughput claim.
 | Public incident API | Not implemented | Internal writer/repository only |
 | Incident-event relationship | Not implemented | `incident_events` absent |
 | Incident retry/outbox/DLQ | Not implemented | Breaker does not retry |
-| Kafka / durable transport | Not implemented | Queue remains process-local |
-| Outbox / durable event retry / DLQ | Not implemented | Worker has bounded retry only |
+| Kafka / durable transport | Not implemented on Day 4 | Day 5/6 later added the producer and bounded consumer; see current sections |
+| Outbox / durable event retry / DLQ | Not implemented on Day 4 | Day 6 later added consumer retry/DLQ handoff; no outbox |
 | Stream processing / Flink | Not implemented | Planned |
 | Iceberg/Paimon lakehouse | Not implemented | Planned |
 | Trino queries | Not implemented | Planned |

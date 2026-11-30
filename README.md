@@ -5,11 +5,13 @@ A 15-day capstone monorepo with two resume projects:
 1. **Distributed AI incident platform**: event ingestion, incident persistence, lakehouse analytics, and an AI-assisted investigation workflow.
 2. **Rust LSM-tree key-value engine**: a storage engine written from first principles.
 
-The repository is built in small, verifiable increments. The current increment is **Day 5: a long-lived, idempotent Kafka producer boundary that publishes validated events to `events.raw.v1`**.
+The repository is built in small, verifiable increments. The current increment is **Day 6: a bounded, resilient Kafka consumer for `events.raw.v1`, with idempotent MySQL replay, explicit offset commits, and durable retry/DLQ handoff**.
 
 > **202 still means queued only.** A worker may persist accepted events to MySQL and publish them to Kafka after the response, but `202` does not wait for either the database commit or a broker acknowledgement. A crash can still lose an accepted-but-unprocessed event. There is no outbox or exactly-once claim.
 >
 > **Kafka idempotence is not business exactly-once.** `enable.idempotence=true` deduplicates Kafka's supported producer retries within its producer-session semantics. It does not deduplicate arbitrary repeated business events and cannot atomically include the MySQL insert.
+>
+> **The Day 6 consumer is at-least-once.** A database success followed by a commit failure replays; `events.event_id` makes the second insert an idempotent duplicate. An acknowledged retry/DLQ handoff followed by a commit failure can duplicate the handoff; `x-handoff-id` is the stable application-level identity. There is no outbox, Kafka transaction, exactly-once claim, retry re-drive consumer, or delay scheduler in this increment.
 >
 > **429 means the Redis admission quota rejected the request.** It is not a durable database or Kafka rejection. The default quota is 100 validated requests per event `source` per rolling 1-second window, using Redis server time.
 >
@@ -17,15 +19,40 @@ The repository is built in small, verifiable increments. The current increment i
 
 ## Current status
 
-Verified on 2026-11-28 with Java 21.0.12.1, Kafka client 3.9.0, and the `apache/kafka:3.9.0` single-node KRaft broker:
+Build/test evidence was refreshed on 2026-11-30; the bounded live smoke was run
+on 2026-11-29 with Java 21.0.12.1, Kafka client 3.9.0, the
+`apache/kafka:3.9.0` single-node KRaft broker, and an ephemeral MySQL 8.0.40
+container:
 
-- `mvn clean verify`: **124 tests discovered, 107 executed, 17 skipped** (integration classes are gated). `BUILD SUCCESS`.
-- Kafka producer unit tests cover the exact producer properties, topic/key/value serialization, callback success/failure, bounded idempotent close, and worker accounting of failed asynchronous publishes.
-- A bounded live smoke published 3 events to `events.raw.v1`. The broker topic had 3 partitions and replication factor 1; all 3 records used key `checkout-api`, landed on partition 2, and were consumed in order. The broker log dump showed `compresscodec: lz4`.
-- The final app exited in 215 ms after SIGTERM; worker drain and Kafka close both completed within their configured bounds.
-- The Day 3/4 MySQL and Redis integration regression was **not rerun for Day 5** because this task's scope explicitly limited live dependencies to Kafka. Day 4's verified results remain in [docs/project-status.md](docs/project-status.md).
-- Flyway, epoch fencing, optimistic incident writes, transactional audit rollback, and the Resilience4j `incident-db-write` breaker remain implemented as verified on Day 4.
-- Full Day 5 details and limitations are in [docs/architecture/day-05-kafka-producer.md](docs/architecture/day-05-kafka-producer.md).
+- `mvn clean verify`: **168 tests, 0 failures, 0 errors, 17 skipped**
+  (the existing MySQL/Redis integration classes are gated). `BUILD SUCCESS`.
+- 43 focused Day 6 consumer tests cover configuration, raw decoding, handoff
+  records, producer acknowledgement, the contiguous offset frontier, valid/DB/
+  commit-failure replay, malformed-to-DLQ, transient-to-retry, handoff failure,
+  stable duplicate identity, ordering, backpressure, revoke/lost fencing, and
+  bounded wakeup shutdown.
+- A bounded Kafka + MySQL smoke used the isolated topics
+  `events.raw.smoke.v1`, `events.retry.smoke.v1`, and `events.dlq.smoke.v1`.
+  Three HTTP `202` events were consumed again by the consumer; all three were
+  idempotent MySQL duplicates, the group committed next offset `3` on partition
+  2 with lag `0`, and `/healthz` reported `recordsConsumed=3`,
+  `recordsProcessed=3`.
+- A malformed raw record produced one DLQ envelope with
+  `x-error-reason=malformed JSON` and Base64 original bytes; the group committed
+  next offset `4`. With MySQL stopped, a valid raw record produced one retry
+  handoff with `x-error-reason=SQLException[SQLState=08S01]`; the group committed
+  next offset `5` only after the handoff acknowledgement.
+- SIGTERM shutdown completed in **2920 ms** in that smoke. Hikari waited about
+  2 seconds because MySQL was already stopped; consumer wakeup, owner join,
+  handoff producer close, raw producer close, and DB close all completed within
+  their bounds.
+- The Day 3/4 MySQL and Redis integration regression was **not rerun for Day 6**;
+  the live check used MySQL only and disabled Redis. Day 4's verified results
+  remain in [docs/project-status.md](docs/project-status.md).
+- Full Day 6 details and limitations are in
+  [docs/architecture/day-06-kafka-consumer.md](docs/architecture/day-06-kafka-consumer.md).
+  Day 5 producer details remain in
+  [docs/architecture/day-05-kafka-producer.md](docs/architecture/day-05-kafka-producer.md).
 
 ## Quick start
 
@@ -104,6 +131,75 @@ docker compose --profile kafka down
 Use `docker compose --profile kafka down -v` only when intentionally discarding
 the local Kafka log volume.
 
+### Day 6 consumer smoke with MySQL
+
+The consumer starts only when persistence and Kafka are both enabled. The
+Kafka-only Day 5 smoke above intentionally disables persistence, so it does not
+start the consumer. For a bounded consumer check:
+
+```bash
+cp .env.example .env
+# Edit local passwords; INGESTION_DB_PASSWORD must match MYSQL_PASSWORD.
+set -a
+. ./.env
+set +a
+
+docker compose --profile db up -d mysql
+docker compose --profile kafka up -d --wait kafka
+
+for topic in events.raw.v1 events.retry.v1 events.dlq.v1; do
+  docker exec capstone-kafka /opt/kafka/bin/kafka-topics.sh \
+    --bootstrap-server 127.0.0.1:9092 \
+    --create --if-not-exists --topic "$topic" \
+    --partitions 3 --replication-factor 1
+done
+
+mvn -DskipTests package
+INGESTION_RATE_LIMIT_ENABLED=false \
+  java -jar services/ingestion-service/target/ingestion-service.jar
+```
+
+Post a valid event, then inspect the consumer counters:
+
+```bash
+curl -s http://127.0.0.1:8080/healthz | python3 -m json.tool
+```
+
+`consumerMetrics.recordsProcessed` should increase after the HTTP worker's MySQL
+insert and the consumer's idempotent duplicate both complete. The same event may
+appear once in the queue metrics and once in the consumer metrics; that is two
+different processing paths, not two database rows.
+
+Produce a malformed raw record and read the DLQ:
+
+```bash
+printf 'checkout-api:not-json\n' |
+  docker exec -i capstone-kafka /opt/kafka/bin/kafka-console-producer.sh \
+    --bootstrap-server 127.0.0.1:9092 \
+    --topic events.raw.v1 \
+    --property parse.key=true --property key.separator=:
+
+docker exec capstone-kafka /opt/kafka/bin/kafka-console-consumer.sh \
+  --bootstrap-server 127.0.0.1:9092 \
+  --topic events.dlq.v1 --from-beginning --max-messages 1 \
+  --property print.key=true --property print.partition=true \
+  --property print.offset=true --property print.headers=true
+```
+
+Expected: a DLQ envelope with `x-handoff-kind=dlq`, a stable handoff id, a
+bounded error reason, and Base64 original key/value bytes. A transient database
+failure routes the original bytes to `events.retry.v1`; it is a durable handoff,
+not an automatic re-drive in this increment. See
+[docs/architecture/day-06-kafka-consumer.md](docs/architecture/day-06-kafka-consumer.md)
+for the full contract.
+
+Stop the profiles without deleting the named volumes:
+
+```bash
+docker compose --profile kafka down
+docker compose --profile db down
+```
+
 ### Full stack with MySQL and Redis
 
 ```bash
@@ -145,7 +241,7 @@ Redis has no volume and is intentionally disposable; losing it loses current lim
 
 ## Configuration
 
-All runtime configuration is environment-driven; `IngestionConfig`, `Day3Config`, and `KafkaConfig` are the readers. The Day 4 breaker and the Kafka durability settings below are fixed production values with no environment override.
+All runtime configuration is environment-driven; `IngestionConfig`, `Day3Config`, `KafkaConfig`, and `KafkaConsumerConfig` are the readers. The Day 4 breaker and the Kafka durability settings below are fixed production values with no environment override.
 
 | Environment variable | Default | Meaning |
 |---|---:|---|
@@ -185,6 +281,23 @@ All runtime configuration is environment-driven; `IngestionConfig`, `Day3Config`
 | `INGESTION_KAFKA_PUBLISH_TIMEOUT_MS` | `5000` | Delivery timeout and worker acknowledgement wait |
 | `INGESTION_KAFKA_REQUEST_TIMEOUT_MS` | `3000` | Per-request timeout; must fit inside the delivery timeout |
 | `INGESTION_KAFKA_CLOSE_TIMEOUT_MS` | `5000` | Bounded producer close/flush on shutdown |
+| `INGESTION_CONSUMER_ENABLED` | `true` | Enable the Day 6 consumer; also requires persistence and Kafka |
+| `INGESTION_CONSUMER_GROUP_ID` | `ingestion-service-consumer` | Consumer group id |
+| `INGESTION_CONSUMER_CLIENT_ID` | `ingestion-consumer` | Consumer client id |
+| `INGESTION_CONSUMER_RAW_TOPIC` | `INGESTION_KAFKA_TOPIC` | Raw source topic; defaults to `events.raw.v1` |
+| `INGESTION_CONSUMER_RETRY_TOPIC` | `events.retry.v1` | Durable transient-failure handoff topic |
+| `INGESTION_CONSUMER_DLQ_TOPIC` | `events.dlq.v1` | Permanent-failure envelope topic |
+| `INGESTION_CONSUMER_MAX_POLL_RECORDS` | `25` | Records per poll; 1–100 |
+| `INGESTION_CONSUMER_MAX_POLL_INTERVAL_MS` | `120000` | Max poll interval; 1,000–600,000 ms |
+| `INGESTION_CONSUMER_WORKER_COUNT` | `4` | Fixed consumer workers; 1–32 |
+| `INGESTION_CONSUMER_DISPATCH_QUEUE_CAPACITY` | `8` | Bounded worker dispatch queue |
+| `INGESTION_CONSUMER_PENDING_PER_PARTITION` | `50` | Bounded per-partition pending queue |
+| `INGESTION_CONSUMER_POLL_TIMEOUT_MS` | `500` | Poll timeout; 10–5,000 ms |
+| `INGESTION_CONSUMER_COMMIT_TIMEOUT_MS` | `5000` | Explicit commit timeout |
+| `INGESTION_CONSUMER_REBALANCE_DRAIN_TIMEOUT_MS` | `5000` | Revoke drain deadline |
+| `INGESTION_CONSUMER_SHUTDOWN_TIMEOUT_MS` | `10000` | Owner drain and dispatcher shutdown deadline |
+| `INGESTION_CONSUMER_MAX_RECORD_BYTES` | `65536` | Raw value ceiling before DLQ |
+| `INGESTION_CONSUMER_RETRY_MAX_ATTEMPTS` | `3` | Attempts before retry exhaustion routes to DLQ |
 
 The local MySQL, Redis, and Kafka dependencies have resource bounds in `compose.yaml`: MySQL 512 MiB / 1 CPU with a 128 MiB InnoDB buffer pool, Redis 128 MiB / 0.5 CPU with no disk persistence, and Kafka 768 MiB / 1 CPU with a 512 MiB heap and 24-hour / 512 MiB log retention. These are local-development bounds, not production sizing.
 
@@ -210,8 +323,9 @@ When persistence and Kafka are both enabled, the worker writes MySQL first and
 then publishes Kafka; these are two separate operations, not one transaction. A
 database success followed by a Kafka failure is counted as a failed worker
 operation even though the MySQL row exists. A database failure prevents the
-Kafka publish. There is no outbox, durable retry queue, dead-letter queue, or
-exactly-once DB+Kafka claim.
+Kafka publish. The producer path itself has no outbox or exactly-once DB+Kafka
+claim. Day 6 adds a separate consumer-side retry/DLQ handoff, but it is not a
+replacement for an outbox and does not make `202` durable.
 
 Kafka's producer retries and idempotence deduplicate supported producer retries;
 they do not deduplicate repeated business events. Records for one `source`
@@ -224,6 +338,67 @@ If Kafka is disabled, the worker falls back to MySQL-only or logging behavior.
 If persistence is disabled, Kafka can be exercised without MySQL or Redis. A
 failed or timed-out publish throws out of the worker processor, increments the
 queue `failedCount`, and is logged with event id/source but not the payload.
+
+### Kafka consumer boundary
+
+`KafkaConsumerLoop` owns exactly one `KafkaConsumer<byte[], byte[]>`. Only its
+owner thread calls `subscribe`, `poll`, `pause`, `resume`, `seek`, `commit`, or
+`close`. A fixed worker pool processes records and returns an immutable outcome;
+workers never call the consumer. Auto-commit is disabled, and the owner commits
+an explicit next-offset map only after the database write or retry/DLQ handoff
+has been acknowledged.
+
+The consumer group uses `group.protocol=classic` with
+`CooperativeStickyAssignor`, `auto.offset.reset=earliest`, and
+`ByteArrayDeserializer`. JSON decoding and validation happen in application code
+so malformed bytes remain available for the DLQ.
+
+Each partition has a bounded pending queue and at most one in-flight record. A
+contiguous `PartitionOffsetFrontier` tracks the next safe offset. A higher
+completion cannot move the commit point past an unfinished lower offset. The
+per-partition serial lane preserves ordering; different partitions can proceed
+in parallel within the bounded worker queue. If the dispatcher or pending queue
+is full, the owner pauses partitions and keeps polling for heartbeats and
+completions.
+
+| Failure | Route |
+|---|---|
+| Empty/oversized/malformed JSON, invalid UTF-8, schema/field validation | `events.dlq.v1` |
+| Transient database/dependency failure after bounded JDBC retries | `events.retry.v1` |
+| Retry attempt exceeds the configured maximum | `events.dlq.v1` |
+| Retry/DLQ publish failure or acknowledgement timeout | No source commit; partition blocked |
+| Unexpected worker failure or interruption | No source commit |
+
+Retry records preserve the original key/value bytes. DLQ records use a JSON
+envelope with Base64 original key/value plus bounded metadata. Both carry
+`x-handoff-id` = `originTopic:partition:offset:attempt`; this is the stable
+application-level identity if a commit failure duplicates the handoff. Headers
+are bounded and contain no stack traces, SQL statements, secrets, or payload
+contents. See [the Day 6 architecture note](docs/architecture/day-06-kafka-consumer.md)
+for the full schema.
+
+Replay safety is at-least-once, not exactly-once:
+
+- DB success then commit failure -> replay; `events.event_id` primary key
+  returns `DUPLICATE` and keeps one row.
+- Handoff acknowledgement then commit failure -> handoff may duplicate; the
+  stable `x-handoff-id` lets a future re-drive deduplicate.
+- Handoff publish failure -> the partition is paused/blocked; the owner never
+  commits past the unfinished record.
+
+On cooperative revoke, the consumer pauses the revoked partitions, drains
+in-flight work within `INGESTION_CONSUMER_REBALANCE_DRAIN_TIMEOUT_MS`, commits
+safe offsets while still owned, and removes the state. On lost partitions it
+commits nothing; late completions are fenced by the assignment epoch. Shutdown
+uses `wakeup()`, drains within `INGESTION_CONSUMER_SHUTDOWN_TIMEOUT_MS`, commits
+safe offsets, closes the dispatcher, and closes the consumer. There is no
+`Thread.sleep()` in the poll thread and no unbounded flush.
+
+The retry topic is a **durable handoff only** in this increment. There is no
+retry re-drive consumer, delay scheduler, tiered backoff family, or outbox. A
+future re-drive must republish the original bytes to the raw topic and increment
+`x-retry-count`. The consumer is disabled when persistence or Kafka is disabled,
+because its durable replay path requires MySQL.
 
 ### Incident write circuit breaker
 
@@ -247,7 +422,7 @@ failures. Stale epoch, optimistic conflict, not found, and invalid input are
 ignored. OPEN rejects with `IncidentCircuitOpenException` and never invokes
 JDBC; there is no fallback or retry.
 
-The bounded shutdown path is: stop HTTP, stop the HTTP executor, drain workers within the deadline, then close the Redis pool, Kafka producer, and Hikari pool. Kafka close uses `INGESTION_KAFKA_CLOSE_TIMEOUT_MS`; there is no unbounded `flush()`. A worker that ignores interruption can still outlive the deadline; Java cannot safely kill it.
+The bounded shutdown path is: stop HTTP, stop the HTTP executor, drain workers within the deadline, then close the Kafka consumer, Redis pool, Kafka handoff producer, raw producer, and Hikari pool. The consumer owner is woken with `wakeup()`, drains in-flight records, commits safe offsets, and closes within its configured bounds. Kafka close uses `INGESTION_KAFKA_CLOSE_TIMEOUT_MS`; there is no unbounded `flush()`. A worker that ignores interruption can still outlive the deadline; Java cannot safely kill it.
 
 ## HTTP contract
 
@@ -264,7 +439,7 @@ The bounded shutdown path is: stop HTTP, stop the HTTP executor, drain workers w
 | `500` | Unexpected internal failure | RFC 7807 `problem+json` |
 | `503` | Queue full (`Retry-After: 1`), limiter unavailable under fail-closed (`Retry-After: 1`), or stopping (`Retry-After: 5`) | RFC 7807 `problem+json` |
 
-`GET /healthz` returns `200` while `RUNNING` and `503` while `STOPPING`, with queue counters and `requestMetrics`. When persistence is enabled it also includes the process-local `incidentCircuitBreaker` snapshot (`CLOSED`/`OPEN`/`HALF_OPEN`, rates, buffered/failed/slow/not-permitted counts). It reports process state only; it is not a MySQL, Redis, or Kafka readiness probe. A Kafka failure increments `failedCount` but does not change the health status.
+`GET /healthz` returns `200` while `RUNNING` and `503` while `STOPPING`, with queue counters and `requestMetrics`. When persistence is enabled it also includes the process-local `incidentCircuitBreaker` snapshot (`CLOSED`/`OPEN`/`HALF_OPEN`, rates, buffered/failed/slow/not-permitted counts). When the consumer is enabled it includes `consumerMetrics`: records consumed/processed, permanent and transient failures, retry/DLQ handoffs, handoff failures, no-commit and stale outcomes, commits, poll gaps, assigned/revoked/lost partitions, pause behavior, worker depth, and per-partition lag. The health request only reads cached counters; it never calls Kafka. `/healthz` reports process state only; it is not a MySQL, Redis, or Kafka readiness probe. A Kafka failure increments `failedCount` but does not change the health status.
 
 The event `source` is used as the limiter tenant key because the existing event schema has no authenticated tenant field. A client controls `source`; this is not a security boundary and can be evaded by changing it. Authentication/authorization remain future work.
 
@@ -288,7 +463,7 @@ Latency is recorded in **microseconds** with inclusive fixed bounds: `100, 250, 
 
 ## Durable schema
 
-When persistence is enabled, Flyway applies [V1__create_events_and_incidents.sql](services/ingestion-service/src/main/resources/db/migration/V1__create_events_and_incidents.sql) and [V2__add_incident_epoch_and_audit.sql](services/ingestion-service/src/main/resources/db/migration/V2__add_incident_epoch_and_audit.sql) before the listener starts. Kafka has no database schema in this increment; the topic is created by the runbook or by broker auto-creation.
+When persistence is enabled, Flyway applies [V1__create_events_and_incidents.sql](services/ingestion-service/src/main/resources/db/migration/V1__create_events_and_incidents.sql) and [V2__add_incident_epoch_and_audit.sql](services/ingestion-service/src/main/resources/db/migration/V2__add_incident_epoch_and_audit.sql) before the listener starts. Kafka has no database schema in this increment; `events.raw.v1`, `events.retry.v1`, and `events.dlq.v1` are created by the runbook or by broker auto-creation. The retry/DLQ topics are transport contracts, not database tables.
 
 ### `events`
 
@@ -334,7 +509,7 @@ The version increment and the epoch are deliberately separate. A new version doe
 ├── tools/virtual-thread-benchmark/ # Standalone thread microbenchmark
 ├── tools/http-ingestion-benchmark/ # Bounded host-only Day 2 HTTP check
 ├── docs/
-│   ├── architecture/               # Day 2 through Day 5 design notes
+│   ├── architecture/               # Day 2 through Day 6 design notes
 │   ├── learning/                   # Walkthroughs and measurements
 │   ├── day-01-readiness.md
 │   └── project-status.md
@@ -351,13 +526,17 @@ The original Day 2 brief mentioned Spring Boot/MVC/Tomcat. The project deliberat
 - It avoids bringing a framework lifecycle into a project whose main learning goal is admission control, backpressure, and shutdown ordering.
 - It still uses virtual threads for HTTP request handling and platform threads for bounded processing.
 
-The Day 3 additions are deliberately explicit libraries (HikariCP, Flyway, MySQL Connector/J, Jedis), not a framework. Day 4 adds only the Resilience4j circuit-breaker module, and Day 5 adds only `kafka-clients`; there is still no Spring or application container.
+The Day 3 additions are deliberately explicit libraries (HikariCP, Flyway, MySQL Connector/J, Jedis), not a framework. Day 4 adds only the Resilience4j circuit-breaker module, Day 5 adds only `kafka-clients`, and Day 6 adds no new runtime dependency; there is still no Spring or application container.
 
 ## Testing
 
 ```bash
 # Unit/default suite; MySQL/Redis integration classes report as skipped.
 mvn clean verify
+
+# Focused Day 6 consumer tests; no live broker or MySQL is required.
+mvn -pl services/ingestion-service \
+  -Dtest='com.platform.ingestion.consumer.*Test' test
 
 # Focused Day 5 producer/worker tests; no live broker is required.
 mvn -pl services/ingestion-service \
@@ -380,24 +559,28 @@ mvn -Dday3.it=true verify
 ./tools/virtual-thread-benchmark/run.sh
 ```
 
+The Day 6 default suite was **168 tests, 0 failures, 0 errors, 17 skipped**.
 The Day 5 default suite was **124 tests, 0 failures, 0 errors, 17 skipped**.
 The Day 4 default suite was **108 tests, 0 failures, 0 errors, 17 skipped**; with
 MySQL and Redis running it was **108 tests, 0 failures, 0 errors, 0 skipped**.
-The Day 3/4 MySQL/Redis regression was not rerun for Day 5 because the task
-scope limited live dependencies to Kafka; those results remain historical, not
-Day 5 evidence.
+The Day 3/4 MySQL/Redis regression was not rerun for Day 6; the live check used
+MySQL only and disabled Redis. Those results remain historical, not Day 6
+evidence.
 
 Integration tests create uniquely named disposable MySQL databases and drop them afterward. Redis tests use database 15 and unique key prefixes; they do not flush the server. The 150/100 Day 3 test measured **186 ms** on the earlier host run, so it stayed inside the configured 1-second window. Concurrent distinct requests still admitted exactly 100 of 150.
 
-The Day 2 benchmark is not a Day 4/5 DB, Redis, or Kafka benchmark. The earlier run sent 300 measured HTTP requests at concurrency 16, all `202`, with 50 warmup requests; client p50 `8.854 ms`, p95 `17.644 ms`, p99 `21.841 ms`; service histogram p50 `5,000 µs`, p95 `10,000 µs`, p99 `50,000 µs`. The reported 297.5 req/s was curl process-startup dominated. Those are historical in-memory measurements, not MySQL/Redis/Kafka capacity claims.
+The Day 2 benchmark is not a Day 4/5/6 DB, Redis, or Kafka benchmark. The earlier run sent 300 measured HTTP requests at concurrency 16, all `202`, with 50 warmup requests; client p50 `8.854 ms`, p95 `17.644 ms`, p99 `21.841 ms`; service histogram p50 `5,000 µs`, p95 `10,000 µs`, p99 `50,000 µs`. The reported 297.5 req/s was curl process-startup dominated. Those are historical in-memory measurements, not MySQL/Redis/Kafka capacity claims.
 
-The Day 5 live smoke was bounded to 3 records. It did not measure throughput,
-p99 latency, compression ratio, broker failover, or multi-node behavior. No
-service load test, sustained test, crash/recovery test, network-partition test,
-or HA test was run for Day 5.
+The Day 6 live smoke was bounded to three valid HTTP events, one malformed raw
+record, and one transient-database-failure raw record. It did not measure
+throughput, p99 latency, retry re-drive, broker failover, or multi-node behavior.
+No service load test, sustained test, crash/recovery test, network-partition
+test, or HA test was run for Day 6. The Day 5 live smoke was separately bounded
+to 3 records.
 
 ## Documentation
 
+- [Architecture: Day 6 bounded Kafka consumer](docs/architecture/day-06-kafka-consumer.md)
 - [Architecture: Day 5 Kafka producer boundary](docs/architecture/day-05-kafka-producer.md)
 - [Architecture: Day 4 epoch fencing and circuit breaker](docs/architecture/day-04-resilience-epoch-fencing.md)
 - [Learning: Day 4](docs/learning/day-04.md)
@@ -412,4 +595,4 @@ or HA test was run for Day 5.
 
 ## What is intentionally absent
 
-Kafka **consumer groups**, Flink, Iceberg/Paimon, Trino, Qdrant, MongoDB, Cassandra, Kubernetes, a frontend, and LLM calls remain future work. The producer boundary exists, but there is no consumer, outbox, Kafka transaction, dead-letter queue, durable retry queue, or cross-system exactly-once claim. No app container, multi-instance deployment, replication, failover, HA, TLS, authentication, per-tenant authorization, or Prometheus/tracing is implemented. MySQL, Redis, and Kafka are single local containers on loopback. Event persistence and Kafka publishing are asynchronous behind the bounded queue; `202` is still only queue admission. Kafka idempotence covers producer retries, not repeated business events. Epoch fencing is database-enforced, but no distributed epoch issuer, leader election, or lease service exists. The incident write circuit breaker and Kafka producer are process-local.
+The Day 6 consumer group exists, but the following remain future work: a retry **re-drive consumer**, delay scheduler, tiered retry families, outbox, Kafka transaction, and cross-system exactly-once claim. Flink, Iceberg/Paimon, Trino, Qdrant, MongoDB, Cassandra, Kubernetes, a frontend, and LLM calls also remain future work. No app container, multi-instance deployment, replication, failover, HA, TLS, authentication, per-tenant authorization, or Prometheus/tracing is implemented. MySQL, Redis, and Kafka are single local containers on loopback. Event persistence and Kafka publishing are asynchronous behind the bounded queue; `202` is still only queue admission. Kafka idempotence covers producer retries, not repeated business events. Epoch fencing is database-enforced, but no distributed epoch issuer, leader election, or lease service exists. The incident write circuit breaker, Kafka producer, and consumer are process-local.

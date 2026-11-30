@@ -9,7 +9,7 @@ events -> bounded ingestion -> durable stream -> processing/correlation
        -> lakehouse tables -> SQL/analytics -> incident context -> AI investigation
 ```
 
-A second resume project, a Rust LSM-tree key-value engine, lives in the same 15-day capstone but is built in later increments. Day 2 built bounded, observable ingestion. Day 3 added asynchronous MySQL persistence, internal incident versioning, and a Redis admission limiter. Day 4 added database-enforced epoch fencing, transactional incident audit rollback, and a Resilience4j circuit breaker around incident writes.
+A second resume project, a Rust LSM-tree key-value engine, lives in the same 15-day capstone but is built in later increments. Day 2 built bounded, observable ingestion. Day 3 added asynchronous MySQL persistence, internal incident versioning, and a Redis admission limiter. Day 4 added database-enforced epoch fencing, transactional incident audit rollback, and a Resilience4j circuit breaker around incident writes. Day 5 added an idempotent Kafka producer. Day 6 added a bounded, resilient consumer with manual offsets, idempotent MySQL replay, and retry/DLQ handoff.
 
 ## What the platform is for
 
@@ -31,50 +31,53 @@ Planned capabilities, in order:
 1. **Bounded ingestion** (implemented Day 2): validate and admit events without allowing overload to become unbounded memory growth.
 2. **Durable state** (implemented Day 3): workers persist events to MySQL; incidents have an optimistic version; Redis enforces a per-source sliding-window quota.
 3. **Fenced incident writes and resilience** (implemented Day 4): epoch registration is forward-only, protected updates require epoch + version, audit rows share the transaction, and Resilience4j guards the write path.
-4. **Kafka producer boundary** (implemented Day 5): validated events are published asynchronously to `events.raw.v1` by one shared idempotent producer. A consumer, durable retry/outbox, and stream processing remain planned; Day 3 persistence and Day 5 publishing do not make queue admission durable.
-5. **Lakehouse analytics** (planned): Iceberg-based tables queried through Trino; Paimon is a stretch option, not the baseline.
-6. **Incident correlation and detection** (planned): normalize signals into incident candidates with evidence; the Day 3 incident table/version is the foundation, not the public workflow.
-7. **AI investigation** (planned): Groq-backed generation with a mandatory offline mock fallback; retrieval and report generation with guarded and fast modes measured separately.
-8. **Operational hardening** (planned): observability, security boundaries, load tests, failure drills.
+4. **Kafka producer boundary** (implemented Day 5): validated events are published asynchronously to `events.raw.v1` by one shared idempotent producer. Day 3 persistence and Day 5 publishing do not make queue admission durable.
+5. **Kafka consumer and handoff boundary** (implemented Day 6): one bounded consumer, explicit next-offset commits, idempotent MySQL replay, malformed-to-DLQ, transient-to-retry handoff, cooperative rebalances, and bounded shutdown. Retry re-drive, delay scheduling, outbox, and exactly-once remain planned.
+6. **Lakehouse analytics** (planned follow-on): Iceberg-based tables queried through Trino; Paimon is a stretch option, not the baseline.
+7. **Incident correlation and detection** (planned): normalize signals into incident candidates with evidence; the Day 3 incident table/version is the foundation, not the public workflow.
+8. **AI investigation** (planned): Groq-backed generation with a mandatory offline mock fallback; retrieval and report generation with guarded and fast modes measured separately.
+9. **Operational hardening** (planned): observability, security boundaries, load tests, failure drills.
 
 ### Project B: Rust LSM-tree key-value engine
 
 Planned later: memtable, WAL, SSTable, compaction, bloom filters, snapshots, recovery, and benchmarks. It is intentionally not mixed into the Java ingestion service.
 
-## Day 3/Day 4/Day 5 architecture model
+## Day 3 through Day 6 architecture model
 
 ```text
-                       +------------------------------------------+
-                       |            IngestionRuntime              |
-                       |                                          |
-HTTP request  -------> | HttpApi (JDK HttpServer)                 |
-                       |   +--> body/Content-Type/timestamp checks |
-                       |   +--> EventValidator (422/400)            |
-                       |   +--> EventPayload (deep copy)            |
-                       |   +--> Redis Lua limiter                   |
-                       |          allowed | 429 | 503 fail-closed  |
-                       |   +--> EventAdmissionService               |
-                       |             |                            |
-                       |   IngestionLifecycle read lock             |
-                       |             |                            |
-                       |   BoundedEventQueue (non-blocking offer)   |
-                       |             |                            |
-                       |             v                            |
-                       |   fixed platform worker pool               |
-                       |       CompositeEventProcessor              |
-                       |       +--> JdbcEventProcessor              |
-                       |       |      +--> HikariCP --> MySQL events |
-                       |       |      +--> bounded transient retry   |
-                       |       +--> KafkaEventProcessor             |
-                       |              +--> KafkaProducerWrapper     |
-                       |                     +--> Kafka broker      |
-                       |                                          |
-                       | shutdown: HTTP -> executor -> drain ->     |
-                       |           close Redis -> Kafka -> Hikari   |
-                       +------------------------------------------+
+                       +-------------------------------------------+
+                       |             IngestionRuntime               |
+                       |                                           |
+HTTP request  -------> | HttpApi (JDK HttpServer)                  |
+                       |   +--> body/Content-Type/timestamp checks  |
+                       |   +--> EventValidator (422/400)             |
+                       |   +--> EventPayload (deep copy)             |
+                       |   +--> Redis Lua limiter                    |
+                       |          allowed | 429 | 503 fail-closed   |
+                       |   +--> EventAdmissionService                |
+                       |             |                             |
+                       |   BoundedEventQueue (non-blocking offer)    |
+                       |             |                             |
+                       |             v                             |
+                       |   fixed platform worker pool                |
+                       |       CompositeEventProcessor               |
+                       |       +--> JdbcEventProcessor --> MySQL     |
+                       |       +--> KafkaEventProcessor --> raw topic|
+                       |                                           |
+                       |   KafkaConsumerLoop (sole owner thread)     |
+                       |       +--> poll/pause/resume/seek/commit    |
+                       |       +--> BoundedWorkerDispatcher          |
+                       |              +--> ConsumerRecordProcessor   |
+                       |                   +--> JdbcEventProcessor   |
+                       |                   +--> retry/DLQ producer   |
+                       |                                           |
+                       | shutdown: HTTP -> executor -> drain ->      |
+                       |   consumer wakeup/drain/commit -> dispatcher|
+                       |   -> handoff producer -> raw producer -> DB |
+                       +-------------------------------------------+
 ```
 
-Day 3/4/5 components:
+Day 3 through Day 6 components:
 
 - `HttpApi`: existing routes/statuses plus `429` rate-limited and `503` limiter-unavailable mapping.
 - `RedisSlidingWindowRateLimiter`: one Lua script; Redis `TIME` is the clock; one sorted-set key per event `source`.
@@ -90,8 +93,16 @@ Day 3/4/5 components:
 - `KafkaEventProcessor`: waits for the producer future on the worker thread; failure/timeout becomes a worker failure, never success.
 - `CompositeEventProcessor`: MySQL write first, Kafka publish second when both are enabled; the two operations are not atomic.
 - `KafkaConfig`: environment-driven bootstrap servers, topic, client id, and bounded publish/close timeouts.
-- `Day3Resources`: lifecycle owner for the pool, Redis client, and Kafka producer; closed only after workers drain.
-- `IngestionRuntime`: unchanged bounded shutdown ordering plus dependency close at the end; `/healthz` includes the breaker snapshot but is not a Kafka readiness probe.
+- `KafkaConsumerConfig`: environment-driven consumer group, raw/retry/DLQ topics, poll/commit/rebalance/shutdown bounds, and topic-separation validation.
+- `KafkaConsumerLoop`: sole owner thread for `subscribe`, `poll`, `pause`, `resume`, `seek`, `commit`, and `close`; commits explicit next offsets only after a safe completion.
+- `BoundedWorkerDispatcher`: fixed consumer workers behind a bounded dispatch queue; workers never touch the consumer.
+- `ConsumerRecordProcessor`: worker-side decode/persist/handoff policy; waits for retry/DLQ broker acknowledgement before declaring a record safe.
+- `EventDecoder`: byte-size ceiling, raw JSON decode, existing schema validation, and permanent-vs-transient classification.
+- `KafkaHandoffPublisher` / `HandoffRecordFactory`: separate raw-byte retry/DLQ producer, stable `x-handoff-id`, bounded sanitized headers, and Base64 DLQ envelope.
+- `PartitionOffsetFrontier`: per-partition contiguous next-offset accounting, including out-of-order completion tests.
+- `ConsumerMetrics` / `ConsumerMetricsSnapshot`: process-local consumer counters and gauges exposed through `/healthz`.
+- `Day3Resources`: lifecycle owner for the pool, Redis client, raw producer, handoff producer, and consumer; closed only after workers drain and the consumer owner stops.
+- `IngestionRuntime`: unchanged bounded shutdown ordering plus dependency close at the end; `/healthz` includes the breaker and consumer snapshots but is not a Kafka readiness probe.
 
 Day 4 incident write path (internal; no public incident route):
 
@@ -136,10 +147,18 @@ The Day 2 in-memory request path remains documented in [docs/architecture/day-02
 18. **Limiter atomicity**: prune/count/duplicate-check/add/expire is one Lua script. Concurrent instances sharing the same key cannot exceed quota, and application host time is not used.
 19. **Dependency failure is explicit**: Redis failure is fail-closed by default; fail-open is opt-in, logged, and counted in `rateLimiterDegraded`. MySQL event failure is counted as a worker failure after bounded retries, not returned as a successful durable write. Kafka send failure or acknowledgement timeout is also counted as a worker failure, not success.
 20. **Kafka idempotence is scoped**: `enable.idempotence=true` covers supported producer retries within the producer session. It does not deduplicate repeated business events, and it does not make the MySQL insert and Kafka publish atomic.
+21. **Consumer ownership is single-threaded**: only the owner thread calls the Kafka consumer. Workers return outcomes; they never poll, seek, pause, resume, commit, or close.
+22. **Consumer commits are explicit and contiguous**: auto-commit is disabled. The owner commits the next offset only after a database success or an acknowledged retry/DLQ handoff, and a higher completion cannot advance past an unfinished lower offset.
+23. **Consumer replay is idempotent at the database**: DB success followed by commit failure replays; `events.event_id` returns `DUPLICATE` and keeps one row.
+24. **Handoff identity is stable**: `x-handoff-id` is `originTopic:partition:offset:attempt`. An acknowledged handoff followed by a commit failure may duplicate the handoff, but the identity is stable for a future deduplicating re-drive.
+25. **Handoff precedes commit**: a retry/DLQ publish failure or acknowledgement timeout never commits the source offset. The affected partition is paused/blocked until restart or rebalance.
+26. **Permanent and transient failures are separated**: malformed/validation failures go to the DLQ; dependency failures go to the retry handoff; retry exhaustion goes to the DLQ.
+27. **Consumer shutdown is bounded**: `wakeup()` wakes the owner; drain, commit, dispatcher close, and consumer close have configured deadlines. Late worker completions are fenced by assignment epoch and cannot advance a new assignment.
+28. **Consumer replay is not exactly-once**: the consumer provides at-least-once processing. There is no outbox, Kafka transaction, or cross-system atomic commit.
 
 ## Technology decisions
 
-| Area | Day 2 decision | Status | Reason |
+| Area | Decision | Status | Reason |
 |---|---|---|---|
 | Language/runtime | Java 21 | Implemented | Records, pattern switches, virtual threads, modern HTTP client in tests |
 | Build | Maven multi-module | Implemented | Standard, reproducible, simple CI story |
@@ -155,7 +174,7 @@ The Day 2 in-memory request path remains documented in [docs/architecture/day-02
 | Connection pool | HikariCP | Implemented Day 3 | Bounded, configurable JDBC pool owned by the runtime |
 | Incident resilience | Resilience4j 2.4 circuit breaker | Implemented Day 4 | Count-based failures/slow calls; no Spring or framework migration |
 | Admission limiter | Redis 7 + Lua | Implemented Day 3 | Atomic sliding window for the existing `/events` path |
-| Durable stream | Kafka producer 3.9.0 | Implemented Day 5 | Idempotent publishing to `events.raw.v1`; consumer/outbox/queue survival remain planned |
+| Durable stream | Kafka producer/consumer 3.9.0 | Implemented Day 5/6 | Idempotent publishing to `events.raw.v1`; bounded consumer with manual next-offset commits and retry/DLQ handoff. Retry re-drive, outbox, and queue survival remain planned |
 | Processing | Flink or equivalent | Planned | Stream correlation/windowing is future work |
 | Lakehouse | Iceberg + Trino (Paimon stretch) | Planned | Queryable analytical history |
 | Retrieval | Qdrant | Planned | Evidence retrieval for AI investigation |
@@ -175,15 +194,15 @@ The decision should remain visible in review. If the platform later needs a hard
 
 ## Scope discipline
 
-Day 3/4/5 intentionally do **not** include:
+Day 3 through Day 6 intentionally do **not** include:
 
-- Kafka consumers, consumer groups, Kafka transactions, or an outbox. The Day 5 producer is a one-way boundary only.
+- Kafka transactions, an outbox, a retry re-drive consumer, a delay scheduler, tiered retry topics, or exactly-once delivery. The Day 6 consumer writes a durable retry/DLQ handoff; it does not automatically re-drive it.
 - Flink, Iceberg, Paimon, Trino, Qdrant, MongoDB, Cassandra, Kubernetes, or a frontend.
-- A durable queue, replication, failover, exactly-once delivery, or replay.
+- A durable admission queue, replication, failover, or crash-survival of accepted HTTP events. Broker-record replay is implemented; queue admission is still process-local.
 - A public incident API or incident-event relationship.
 - Raft, leader election, a distributed lock, or a production distributed epoch issuer.
 - Authentication, authorization, TLS, or authenticated tenant identity. The limiter uses the client-supplied event `source`; it is not a security boundary.
-- Redis deduplication as an authoritative persistence gate, cross-system atomicity, or an outbox.
+- Redis deduplication as an authoritative persistence gate or cross-system atomicity.
 - LLM calls, MCP tools, or a production-grade metrics/tracing stack.
 
 `incident_audit_logs` now exists because Day 4 requires a transactional side
@@ -223,15 +242,15 @@ Rules:
 - `eventId`, `eventType`, and `source` are non-blank strings up to 128 characters.
 - `timestamp` must be an ISO-8601 instant.
 - `payload` may be any JSON value except JSON `null`; it is bounded by serialized bytes and nesting depth.
-- Duplicate JSON keys are not detected; Jackson's last value wins. HTTP admission does not deduplicate; MySQL worker inserts are idempotent by `eventId` through the primary key. Kafka publishing does not add business-event deduplication; repeated HTTP events can produce repeated Kafka records.
+- Duplicate JSON keys are not detected; Jackson's last value wins. HTTP admission does not deduplicate; MySQL worker inserts are idempotent by `eventId` through the primary key. Kafka publishing does not add business-event deduplication; repeated HTTP events can produce repeated Kafka records. The Day 6 consumer deduplicates at the same MySQL `eventId` boundary, but a repeated HTTP event can still produce a repeated Kafka record and a duplicate DB outcome.
 
-This contract is intentionally strict and preserved from Day 2. Schema evolution and transport-level replay/dedupe semantics remain future work; the MySQL event ID is only the durable worker-side guard. Kafka's idempotent producer is not a business dedupe layer.
+This contract is intentionally strict and preserved from Day 2. Schema evolution, retry re-drive, and handoff dedupe semantics remain future work; the MySQL event ID is the durable consumer-side guard. Kafka's idempotent producer is not a business dedupe layer.
 
 ## Next model steps
 
-1. Define the Kafka consumer/durable-delivery contract and decide whether an outbox replaces the direct MySQL write; keep `202` as queue admission until the queue itself can survive a process restart.
-2. Add replay/retry/dead-letter semantics before claiming reliable delivery. The Day 3 bounded retry, Day 4 circuit breaker, and Day 5 producer retries are not durable application retries.
+1. Build the retry re-drive path: a bounded consumer for `events.retry.v1`, a documented delay policy, republish with incremented `x-retry-count`, and dedupe based on `x-handoff-id`. Do not claim automated recovery before this exists.
+2. Decide whether an outbox replaces the direct MySQL write; keep `202` as queue admission until the queue itself can survive a process restart.
 3. Decide the real epoch issuer/lease authority before any multi-node incident writer exists; the current epoch column is enforcement, not issuance.
-4. Add service-level load tests and real metrics for the DB/Redis path, including breaker-state transitions under sustained failure.
+4. Add service-level load tests and real metrics for the DB/Redis/Kafka paths, including consumer lag, pause time, and breaker-state transitions under sustained failure.
 5. Connect incident correlation and AI investigation only after the evidence path is trustworthy; add public incident APIs only with their contract.
 6. Keep the Rust LSM project a separate, clearly scoped engine rather than an unmaintained sidecar.

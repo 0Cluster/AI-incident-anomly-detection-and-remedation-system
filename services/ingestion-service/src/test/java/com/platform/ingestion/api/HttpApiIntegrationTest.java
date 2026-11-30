@@ -5,6 +5,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.platform.ingestion.IngestionRuntime;
 import com.platform.ingestion.config.IngestionConfig;
 import com.platform.ingestion.config.JsonSupport;
+import com.platform.ingestion.consumer.ConsumerMetrics;
 import com.platform.ingestion.persistence.IncidentCircuitBreakerSnapshot;
 import com.platform.ingestion.ratelimit.NoopRateLimiter;
 import com.platform.ingestion.support.BlockingProcessor;
@@ -100,6 +101,35 @@ class HttpApiIntegrationTest {
         assertThat(breaker.get("failureRate").asDouble()).isEqualTo(50.0);
         assertThat(breaker.get("failedCalls").asInt()).isEqualTo(5);
         assertThat(breaker.get("notPermittedCalls").asLong()).isEqualTo(4);
+    }
+
+    @Test
+    void healthzExposesConsumerMetricsWhenWired() throws Exception {
+        ConsumerMetrics consumerMetrics = new ConsumerMetrics();
+        consumerMetrics.recordPoll(2);
+        consumerMetrics.recordProcessed();
+        consumerMetrics.recordRetryPublished();
+        consumerMetrics.updateLag(java.util.Map.of("events.raw.v1-0", 7L));
+        runtime = new IngestionRuntime(
+                defaultConfig(10, 1),
+                new RecordingProcessor(0),
+                NoopRateLimiter.INSTANCE,
+                null,
+                null,
+                () -> consumerMetrics.snapshot(3, 1));
+        runtime.start();
+
+        JsonNode consumer = mapper.readTree(get("/healthz").body())
+                .get("consumerMetrics");
+
+        assertThat(consumer).isNotNull();
+        assertThat(consumer.get("recordsConsumed").asLong()).isEqualTo(2);
+        assertThat(consumer.get("recordsProcessed").asLong()).isEqualTo(1);
+        assertThat(consumer.get("retryPublished").asLong()).isEqualTo(1);
+        assertThat(consumer.get("workerQueueDepth").asInt()).isEqualTo(3);
+        assertThat(consumer.get("activeWorkers").asInt()).isEqualTo(1);
+        assertThat(consumer.get("lagByPartition").get("events.raw.v1-0").asLong())
+                .isEqualTo(7);
     }
 
     @Test

@@ -1,5 +1,6 @@
 package com.platform.ingestion.api;
 
+import com.platform.ingestion.consumer.ConsumerMetricsSnapshot;
 import com.platform.ingestion.metrics.MetricsSnapshot;
 import com.platform.ingestion.persistence.IncidentCircuitBreakerSnapshot;
 
@@ -21,5 +22,6 @@ public record HealthResponse(
         long failedCount,
         long shutdownRejectedCount,
         MetricsSnapshot requestMetrics,
-        IncidentCircuitBreakerSnapshot incidentCircuitBreaker) {
+        IncidentCircuitBreakerSnapshot incidentCircuitBreaker,
+        ConsumerMetricsSnapshot consumerMetrics) {
 }

@@ -19,8 +19,8 @@ This is a scope-control plan, not a promise that every stretch item will fit. Co
 | 3 | Durable state and admission limits | MySQL event/incident persistence, Flyway schema, optimistic incident versions, Redis sliding-window limiter | **Done** |
 | 4 | Downstream resilience and fencing | Database-enforced epoch fencing, fenced optimistic incident updates, transactional audit rollback, Resilience4j circuit breaker, real-MySQL concurrency tests | **Done** |
 | 5 | Durable transport boundary | Idempotent Kafka producer, bounded worker acknowledgement handling, local KRaft smoke verification; `202` remains queue admission | **Done** |
-| 6 | Lakehouse baseline (deferred follow-on) | Iceberg tables for events/incidents; schema and partition choices; Paimon only as a stretch comparison | Planned follow-on |
-| 7 | Query and evidence (deferred follow-on) | Trino queries over the lakehouse; dimension/fact access patterns; evidence query API or CLI | Planned follow-on |
+| 6 | Resilient transport consumer | Bounded Kafka consumer, manual next-offset commits, idempotent MySQL replay, retry/DLQ handoff, cooperative rebalance, bounded shutdown | **Done** |
+| 7 | Lakehouse baseline and query (deferred follow-on) | Iceberg tables for events/incidents plus Trino access patterns; Paimon only as a stretch comparison | Planned follow-on |
 | 8 | Incident correlation | Correlate events into incident candidates with explainable rules and timestamps | Planned |
 | 9 | AI investigation | Groq-backed investigation path plus mandatory offline mock fallback; prompt/evidence boundaries | Planned |
 | 10 | Retrieval | Qdrant-backed evidence retrieval; grounding and citation of retrieved artifacts | Planned |
@@ -30,33 +30,40 @@ This is a scope-control plan, not a promise that every stretch item will fit. Co
 | 14 | Performance and reports | Service load test; guarded vs fast AI report modes measured separately; documented trade-offs | Planned |
 | 15 | Integration and final review | End-to-end demo: ingestion to incident to investigation; reproducible setup, benchmark evidence, limitations, interview narrative | Planned |
 
-## Current increment: Day 5 (Done)
+## Current increment: Day 6 (Done)
 
-Day 5 adds a single long-lived, idempotent Kafka producer to the existing
-bounded worker path. `202` remains queue admission only; the worker waits for
-Kafka acknowledgement after the response. MySQL persistence remains in front of
-the Kafka publish when both are enabled.
+Day 6 adds one bounded consumer for the existing `events.raw.v1` topic. It uses
+raw byte deserialization, decodes and validates in application code, persists
+through the existing idempotent MySQL path, and commits explicit next offsets
+only after a database success or an acknowledged retry/DLQ handoff.
 
 Evidence:
 
-- `kafka-clients` 3.9.0 is the only new runtime dependency.
-- The producer uses `acks=all`, `enable.idempotence=true`,
-  `max.in.flight.requests.per.connection=5`, `batch.size=32768`, `linger.ms=20`,
-  and `compression.type=lz4`.
-- The record key is the validated event `source`; the value is the existing
-  `EventPayload` JSON. String serializers are used.
-- The `kafka` Compose profile runs `apache/kafka:3.9.0` in single-node KRaft
-  mode, with a 768 MiB container limit and 512 MiB heap.
-- A live smoke published 3 records to `events.raw.v1` (3 partitions, RF1). All
-  used key `checkout-api`, landed on partition 2 in order, and were dumped with
-  `compresscodec: lz4`.
-- The app shut down in 107 ms after SIGTERM; worker drain and bounded producer
-  close completed.
-- 124 default tests, 0 failures, 17 skipped. The MySQL/Redis regression was not
-  rerun for this task because only Kafka was in scope.
+- One owner thread performs poll/subscribe/pause/resume/seek/commit/close.
+  Fixed workers process records and never touch the consumer.
+- Auto-commit is disabled. The per-partition contiguous frontier preserves
+  ordering and prevents a higher completion from advancing past unfinished work.
+- A database success followed by a commit failure replays; the `events.event_id`
+  primary key returns `DUPLICATE`. A handoff acknowledgement followed by a
+  commit failure can duplicate the handoff; `x-handoff-id` is stable.
+- Malformed payloads go to `events.dlq.v1` as a JSON envelope with Base64
+  original bytes. Transient dependency failures go to `events.retry.v1` with
+  the original bytes and bounded headers.
+- The retry topic is a durable handoff only. No retry re-drive consumer, delay
+  scheduler, tiered retry family, outbox, or exactly-once claim is implemented.
+- Cooperative revoke drains and commits while still owned; lost partitions are
+  never committed; late completions are fenced by assignment epoch. Shutdown
+  uses `wakeup()` with bounded drain, commit, dispatcher, and consumer close.
+- 168 default tests, 0 failures, 17 skipped; 43 focused consumer tests.
+- A bounded Kafka + MySQL smoke consumed three idempotent duplicate events,
+  committed next offset 3 on partition 2 with lag 0, routed one malformed record
+  to the DLQ, and routed one transient database failure to the retry topic.
+  SIGTERM shutdown completed in 2920 ms while MySQL was already stopped.
 
-Day 4 remains verified: MySQL event persistence, epoch fencing, transactional
-audit rollback, and the Resilience4j breaker. See
+Day 5 remains verified: idempotent producer, bounded worker acknowledgement, and
+local KRaft smoke. Day 4 remains verified: MySQL event persistence, epoch
+fencing, transactional audit rollback, and the Resilience4j breaker. See
+[docs/architecture/day-06-kafka-consumer.md](docs/architecture/day-06-kafka-consumer.md),
 [docs/architecture/day-05-kafka-producer.md](docs/architecture/day-05-kafka-producer.md),
 [docs/architecture/day-04-resilience-epoch-fencing.md](docs/architecture/day-04-resilience-epoch-fencing.md),
 [docs/architecture/day-03-persistence-rate-limit.md](docs/architecture/day-03-persistence-rate-limit.md),
@@ -67,7 +74,7 @@ and [docs/project-status.md](docs/project-status.md).
 - **Lakehouse baseline:** Iceberg + Trino. Paimon is a stretch comparison, not a dependency the core demo relies on.
 - **AI provider:** Groq when configured; an offline deterministic mock is always available. The demo must not require network access.
 - **Report modes:** guarded mode and fast mode are measured and reported separately; do not collapse them into one headline number.
-- **Transport:** The Kafka producer boundary now exists, but the consumer, durable retry, outbox, and queue-survival semantics do not. Day 3 MySQL persistence and Day 5 Kafka publishing are worker-side and do not make `202` durable; 202 remains explicitly non-durable.
+- **Transport:** The Kafka producer and bounded consumer boundaries now exist, but retry re-drive, delay scheduling, an outbox, and queue-survival semantics do not. Day 3 MySQL persistence, Day 5 Kafka publishing, and Day 6 consumer replay are worker-side and do not make `202` durable; 202 remains explicitly non-durable.
 - **Rust engine:** separate module/project with its own tests and benchmarks; do not claim LSM behavior until it exists.
 
 ## Exit criteria for the capstone
@@ -89,13 +96,15 @@ The final repository should make these statements true and verifiable:
 - Training a foundation model.
 - A complete query optimizer or storage engine beyond the documented LSM scope.
 
-## Next action after Day 5
+## Next action after Day 6
 
-Define the consumer/durable-delivery contract before claiming Kafka makes
-admission durable: consumer group, commit policy, replay, failure handling, and
-whether an outbox replaces the current direct MySQL write. Keep the current `202`
-wording until the queue can survive a process restart. MySQL persists committed
-worker output and Kafka may hold published records, but neither makes queue
-admission durable. Before any multi-node incident writer, define the actual
-epoch issuer/lease authority; the current epoch column only enforces the token,
-it does not issue one.
+Build the retry re-drive path before claiming automated recovery: a bounded
+consumer for `events.retry.v1` that republishes the original bytes to the raw
+topic with an incremented `x-retry-count`, a bounded delay scheduler (or an
+explicitly documented no-delay policy), and a dedupe policy based on
+`x-handoff-id`. Keep the current `202` wording until the admission queue can
+survive a process restart; the consumer makes replay of broker records safer,
+not admission durable. Decide whether an outbox replaces the direct MySQL write
+before claiming cross-system delivery. Before any multi-node incident writer,
+define the actual epoch issuer/lease authority; the current epoch column only
+enforces the token, it does not issue one.

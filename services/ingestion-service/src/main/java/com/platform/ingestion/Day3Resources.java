@@ -2,7 +2,18 @@ package com.platform.ingestion;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.platform.ingestion.config.Day3Config;
+import com.platform.ingestion.config.IngestionConfig;
 import com.platform.ingestion.config.KafkaConfig;
+import com.platform.ingestion.config.KafkaConsumerConfig;
+import com.platform.ingestion.consumer.BoundedWorkerDispatcher;
+import com.platform.ingestion.consumer.ConsumerMetrics;
+import com.platform.ingestion.consumer.ConsumerMetricsSnapshot;
+import com.platform.ingestion.consumer.ConsumerRecordProcessor;
+import com.platform.ingestion.consumer.EventDecoder;
+import com.platform.ingestion.consumer.HandoffRecordFactory;
+import com.platform.ingestion.consumer.KafkaConsumerClient;
+import com.platform.ingestion.consumer.KafkaConsumerLoop;
+import com.platform.ingestion.consumer.KafkaHandoffPublisher;
 import com.platform.ingestion.kafka.KafkaEventProcessor;
 import com.platform.ingestion.kafka.KafkaProducerWrapper;
 import com.platform.ingestion.persistence.Database;
@@ -23,10 +34,11 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Supplier;
 
 /**
- * Owns Day 3 dependencies, the Day 4 incident breaker snapshot, and the Day 5
- * Kafka producer for one process. The ingestion runtime closes this after HTTP
- * handlers stop and workers drain, so no Hikari connection, Jedis connection,
- * or producer is closed while it can still be in use.
+ * Owns Day 3 dependencies, the Day 4 incident breaker snapshot, the Day 5 raw
+ * Kafka producer, and the Day 6 consumer/handoff producer for one process. The
+ * ingestion runtime closes this after HTTP handlers stop and workers drain, so
+ * no Hikari connection, Jedis connection, consumer, or producer is closed while
+ * it can still be in use.
  */
 public final class Day3Resources implements AutoCloseable {
 
@@ -35,6 +47,8 @@ public final class Day3Resources implements AutoCloseable {
     private final Database database;
     private final RateLimiter rateLimiter;
     private final KafkaProducerWrapper kafkaProducer;
+    private final KafkaHandoffPublisher handoffPublisher;
+    private final KafkaConsumerLoop consumerLoop;
     private final EventProcessor eventProcessor;
     private final AtomicBoolean closed = new AtomicBoolean(false);
 
@@ -42,33 +56,46 @@ public final class Day3Resources implements AutoCloseable {
             Database database,
             RateLimiter rateLimiter,
             KafkaProducerWrapper kafkaProducer,
+            KafkaHandoffPublisher handoffPublisher,
+            KafkaConsumerLoop consumerLoop,
             EventProcessor eventProcessor) {
         this.database = database;
         this.rateLimiter = rateLimiter;
         this.kafkaProducer = kafkaProducer;
+        this.handoffPublisher = handoffPublisher;
+        this.consumerLoop = consumerLoop;
         this.eventProcessor = eventProcessor;
     }
 
     public static Day3Resources open(
+            IngestionConfig ingestionConfig,
             Day3Config config,
             KafkaConfig kafkaConfig,
+            KafkaConsumerConfig consumerConfig,
             ObjectMapper mapper,
             EventProcessor fallbackProcessor) {
+        Objects.requireNonNull(ingestionConfig, "ingestionConfig must not be null");
         Objects.requireNonNull(config, "config must not be null");
         Objects.requireNonNull(kafkaConfig, "kafkaConfig must not be null");
+        Objects.requireNonNull(consumerConfig, "consumerConfig must not be null");
         Objects.requireNonNull(mapper, "mapper must not be null");
         Objects.requireNonNull(fallbackProcessor, "fallbackProcessor must not be null");
 
         Database database = null;
         RedisSlidingWindowRateLimiter redisLimiter = null;
         KafkaProducerWrapper kafkaProducer = null;
+        KafkaHandoffPublisher handoffPublisher = null;
+        KafkaConsumerLoop consumerLoop = null;
+        ConsumerMetrics consumerMetrics = null;
         try {
+            EventProcessor persistenceProcessor = fallbackProcessor;
             EventProcessor processor = fallbackProcessor;
             boolean persistenceActive = config.persistenceEnabled();
             if (persistenceActive) {
                 database = Database.connect(config, mapper);
-                processor = new JdbcEventProcessor(
+                persistenceProcessor = new JdbcEventProcessor(
                         database.events(), config.persistenceMaxAttempts());
+                processor = persistenceProcessor;
                 LOG.info("event persistence enabled: maxAttempts={}", config.persistenceMaxAttempts());
             } else {
                 LOG.warn("event persistence disabled; accepted events are not durable");
@@ -111,8 +138,80 @@ public final class Day3Resources implements AutoCloseable {
             } else {
                 LOG.warn("rate limiter disabled; no per-source Redis quota is enforced");
             }
-            return new Day3Resources(database, limiter, kafkaProducer, processor);
+
+            if (consumerConfig.enabled()) {
+                if (!persistenceActive) {
+                    LOG.warn("kafka consumer disabled because persistence is disabled");
+                } else if (!kafkaConfig.enabled()) {
+                    LOG.warn("kafka consumer disabled because Kafka is disabled");
+                } else {
+                    handoffPublisher = new KafkaHandoffPublisher(kafkaConfig);
+                    consumerMetrics = new ConsumerMetrics();
+                    EventDecoder decoder = new EventDecoder(
+                            mapper,
+                            consumerConfig.maxRecordBytes(),
+                            ingestionConfig.maxPayloadBytes(),
+                            ingestionConfig.maxPayloadDepth());
+                    HandoffRecordFactory handoffFactory = new HandoffRecordFactory(
+                            mapper, consumerConfig);
+                    ConsumerRecordProcessor recordProcessor = new ConsumerRecordProcessor(
+                            decoder,
+                            persistenceProcessor,
+                            handoffPublisher,
+                            handoffFactory,
+                            consumerMetrics,
+                            Duration.ofMillis(kafkaConfig.publishTimeoutMs()));
+                    BoundedWorkerDispatcher dispatcher = new BoundedWorkerDispatcher(
+                            consumerConfig.workerCount(),
+                            consumerConfig.dispatchQueueCapacity());
+                    KafkaConsumerClient consumerClient = new KafkaConsumerClient(
+                            kafkaConfig, consumerConfig);
+                    consumerLoop = new KafkaConsumerLoop(
+                            consumerClient,
+                            recordProcessor,
+                            dispatcher,
+                            kafkaConfig,
+                            consumerConfig,
+                            consumerMetrics);
+                    consumerLoop.start();
+                    LOG.info("kafka consumer enabled: bootstrapServers={} groupId={} rawTopic={} "
+                                    + "retryTopic={} dlqTopic={} maxPollRecords={} "
+                                    + "maxPollIntervalMs={} workers={}",
+                            kafkaConfig.bootstrapServers(),
+                            consumerConfig.groupId(),
+                            consumerConfig.rawTopic(),
+                            consumerConfig.retryTopic(),
+                            consumerConfig.dlqTopic(),
+                            consumerConfig.maxPollRecords(),
+                            consumerConfig.maxPollIntervalMs(),
+                            consumerConfig.workerCount());
+                }
+            } else {
+                LOG.warn("kafka consumer disabled");
+            }
+
+            return new Day3Resources(
+                    database,
+                    limiter,
+                    kafkaProducer,
+                    handoffPublisher,
+                    consumerLoop,
+                    processor);
         } catch (RuntimeException ex) {
+            if (consumerLoop != null) {
+                try {
+                    consumerLoop.close();
+                } catch (RuntimeException closeFailure) {
+                    ex.addSuppressed(closeFailure);
+                }
+            }
+            if (handoffPublisher != null) {
+                try {
+                    handoffPublisher.close();
+                } catch (RuntimeException closeFailure) {
+                    ex.addSuppressed(closeFailure);
+                }
+            }
             if (redisLimiter != null) {
                 redisLimiter.close();
             }
@@ -146,28 +245,54 @@ public final class Day3Resources implements AutoCloseable {
         return database == null ? null : database::incidentCircuitBreakerSnapshot;
     }
 
+    /**
+     * Null when the consumer is disabled. The supplier only reads cached
+     * process-local metrics; it never calls a KafkaConsumer API from the health
+     * request thread.
+     */
+    public Supplier<ConsumerMetricsSnapshot> consumerMetricsSupplier() {
+        return consumerLoop == null ? null : consumerLoop::snapshot;
+    }
+
     @Override
     public void close() {
         if (!closed.compareAndSet(false, true)) {
             return;
         }
         try {
-            if (rateLimiter instanceof AutoCloseable closeable) {
-                closeable.close();
-                LOG.info("rate limiter closed");
+            if (consumerLoop != null) {
+                consumerLoop.close();
+                LOG.info("kafka consumer closed");
             }
-        } catch (Exception ex) {
-            LOG.warn("rate limiter close failed: {}", ex.toString());
+        } catch (RuntimeException ex) {
+            LOG.warn("kafka consumer close failed: {}", ex.toString());
         } finally {
             try {
-                if (kafkaProducer != null) {
-                    kafkaProducer.close();
+                if (rateLimiter instanceof AutoCloseable closeable) {
+                    closeable.close();
+                    LOG.info("rate limiter closed");
                 }
-            } catch (RuntimeException ex) {
-                LOG.warn("kafka producer close failed: {}", ex.toString());
+            } catch (Exception ex) {
+                LOG.warn("rate limiter close failed: {}", ex.toString());
             } finally {
-                if (database != null) {
-                    database.close();
+                try {
+                    if (handoffPublisher != null) {
+                        handoffPublisher.close();
+                    }
+                } catch (RuntimeException ex) {
+                    LOG.warn("kafka handoff producer close failed: {}", ex.toString());
+                } finally {
+                    try {
+                        if (kafkaProducer != null) {
+                            kafkaProducer.close();
+                        }
+                    } catch (RuntimeException ex) {
+                        LOG.warn("kafka producer close failed: {}", ex.toString());
+                    } finally {
+                        if (database != null) {
+                            database.close();
+                        }
+                    }
                 }
             }
         }
