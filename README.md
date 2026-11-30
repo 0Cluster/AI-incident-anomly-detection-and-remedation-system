@@ -5,7 +5,7 @@ A 15-day capstone monorepo with two resume projects:
 1. **Distributed AI incident platform**: event ingestion, incident persistence, lakehouse analytics, and an AI-assisted investigation workflow.
 2. **Rust LSM-tree key-value engine**: a storage engine written from first principles.
 
-The repository is built in small, verifiable increments. The current increment is **Day 6: a bounded, resilient Kafka consumer for `events.raw.v1`, with idempotent MySQL replay, explicit offset commits, and durable retry/DLQ handoff**.
+The repository is built in small, verifiable increments. The current increment is **Day 7: a Java Flink 1.20 stateful anomaly detection job for `events.raw.v1`, with five-minute event-time windows, managed RocksDB checkpointing, and structured alerts on `incidents.v1`**. Day 6's bounded Kafka consumer remains in the repository.
 
 > **202 still means queued only.** A worker may persist accepted events to MySQL and publish them to Kafka after the response, but `202` does not wait for either the database commit or a broker acknowledgement. A crash can still lose an accepted-but-unprocessed event. There is no outbox or exactly-once claim.
 >
@@ -581,6 +581,7 @@ to 3 records.
 ## Documentation
 
 - [Architecture: Day 6 bounded Kafka consumer](docs/architecture/day-06-kafka-consumer.md)
+- [Architecture: Day 7 Flink anomaly detection](docs/architecture/day-07-flink-anomaly-detection.md)
 - [Architecture: Day 5 Kafka producer boundary](docs/architecture/day-05-kafka-producer.md)
 - [Architecture: Day 4 epoch fencing and circuit breaker](docs/architecture/day-04-resilience-epoch-fencing.md)
 - [Learning: Day 4](docs/learning/day-04.md)
@@ -595,4 +596,4 @@ to 3 records.
 
 ## What is intentionally absent
 
-The Day 6 consumer group exists, but the following remain future work: a retry **re-drive consumer**, delay scheduler, tiered retry families, outbox, Kafka transaction, and cross-system exactly-once claim. Flink, Iceberg/Paimon, Trino, Qdrant, MongoDB, Cassandra, Kubernetes, a frontend, and LLM calls also remain future work. No app container, multi-instance deployment, replication, failover, HA, TLS, authentication, per-tenant authorization, or Prometheus/tracing is implemented. MySQL, Redis, and Kafka are single local containers on loopback. Event persistence and Kafka publishing are asynchronous behind the bounded queue; `202` is still only queue admission. Kafka idempotence covers producer retries, not repeated business events. Epoch fencing is database-enforced, but no distributed epoch issuer, leader election, or lease service exists. The incident write circuit breaker, Kafka producer, and consumer are process-local.
+The Day 6 consumer group exists, but the following remain future work: a retry **re-drive consumer**, delay scheduler, tiered retry families, outbox, and cross-system exactly-once claim. Day 7's Flink job uses Kafka transactions for `incidents.v1` only; it does not make MySQL or Redis exactly-once. Iceberg/Paimon, Trino, Qdrant, MongoDB, Cassandra, Kubernetes, a frontend, and LLM calls also remain future work. No app container, multi-instance deployment, replication, failover, HA, TLS, authentication, per-tenant authorization, or Prometheus/tracing is implemented. MySQL, Redis, and Kafka are single local containers on loopback. Event persistence and Kafka publishing are asynchronous behind the bounded queue; `202` is still only queue admission. Kafka idempotence covers producer retries, not repeated business events. Epoch fencing is database-enforced, but no distributed epoch issuer, leader election, or lease service exists. The incident write circuit breaker, Kafka producer, consumer, and Flink job are process-local.

@@ -65,18 +65,18 @@ services:
 
   kafka:
     image: apache/kafka:3.9.0
-    profiles: ["kafka"]
+    profiles: ["kafka", "flink"]
     container_name: capstone-kafka
     restart: "no"
     environment:
       CLUSTER_ID: 5L6g3nShT-eMCtK--X86sw
       KAFKA_NODE_ID: 1
       KAFKA_PROCESS_ROLES: broker,controller
-      KAFKA_LISTENERS: PLAINTEXT://:9092,CONTROLLER://:9093
-      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://127.0.0.1:9092
-      KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+      KAFKA_LISTENERS: PLAINTEXT://:9092,INTERNAL://:29092,CONTROLLER://:9093
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://127.0.0.1:9092,INTERNAL://kafka:29092
+      KAFKA_INTER_BROKER_LISTENER_NAME: INTERNAL
       KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
-      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT,INTERNAL:PLAINTEXT
       KAFKA_CONTROLLER_QUORUM_VOTERS: 1@127.0.0.1:9093
       KAFKA_LOG_DIRS: /var/lib/kafka/data
       KAFKA_AUTO_CREATE_TOPICS_ENABLE: "true"
@@ -101,6 +101,69 @@ services:
     mem_limit: 768m
     cpus: 1.0
 
+  flink-jobmanager:
+    image: flink:1.20.5-scala_2.12-java17
+    profiles: ["flink"]
+    container_name: capstone-flink-jobmanager
+    command: jobmanager
+    environment:
+      FLINK_PROPERTIES: |
+        jobmanager.rpc.address: flink-jobmanager
+        jobmanager.memory.process.size: 1024m
+        taskmanager.numberOfTaskSlots: 1
+        parallelism.default: 1
+      DETECTION_KAFKA_BOOTSTRAP_SERVERS: kafka:29092
+      DETECTION_SOURCE_TOPIC: events.raw.v1
+      DETECTION_INCIDENTS_TOPIC: incidents.v1
+      DETECTION_DLQ_TOPIC: events.dlq.v1
+      DETECTION_CONSUMER_GROUP_ID: detection-engine
+      DETECTION_CHECKPOINT_STORAGE: file:///opt/flink/state/checkpoints
+      DETECTION_LATE_OUTPUT_PATH: file:///opt/flink/state/late-events
+      DETECTION_SOURCE_PARALLELISM: "1"
+      DETECTION_CHECKPOINT_INTERVAL_MS: "30000"
+      DETECTION_SINK_GUARANTEE: EXACTLY_ONCE
+      DETECTION_TRANSACTIONAL_ID_PREFIX: detection-engine-local
+    ports:
+      - "127.0.0.1:8081:8081"
+    volumes:
+      - capstone-flink-state:/opt/flink/state
+      - ./services/detection-engine/target:/opt/flink/usrlib:ro
+    depends_on:
+      kafka:
+        condition: service_healthy
+    mem_limit: 1024m
+    cpus: 1.0
+
+  flink-taskmanager:
+    image: flink:1.20.5-scala_2.12-java17
+    profiles: ["flink"]
+    container_name: capstone-flink-taskmanager
+    command: taskmanager
+    environment:
+      FLINK_PROPERTIES: |
+        jobmanager.rpc.address: flink-jobmanager
+        taskmanager.memory.process.size: 1536m
+        taskmanager.numberOfTaskSlots: 1
+        parallelism.default: 1
+      DETECTION_KAFKA_BOOTSTRAP_SERVERS: kafka:29092
+      DETECTION_SOURCE_TOPIC: events.raw.v1
+      DETECTION_INCIDENTS_TOPIC: incidents.v1
+      DETECTION_DLQ_TOPIC: events.dlq.v1
+      DETECTION_CONSUMER_GROUP_ID: detection-engine
+      DETECTION_CHECKPOINT_STORAGE: file:///opt/flink/state/checkpoints
+      DETECTION_LATE_OUTPUT_PATH: file:///opt/flink/state/late-events
+      DETECTION_SOURCE_PARALLELISM: "1"
+      DETECTION_CHECKPOINT_INTERVAL_MS: "30000"
+      DETECTION_SINK_GUARANTEE: EXACTLY_ONCE
+      DETECTION_TRANSACTIONAL_ID_PREFIX: detection-engine-local
+    volumes:
+      - capstone-flink-state:/opt/flink/state
+    depends_on:
+      - flink-jobmanager
+    mem_limit: 1536m
+    cpus: 1.5
+
 volumes:
   capstone-mysql-data:
   capstone-kafka-data:
+  capstone-flink-state:

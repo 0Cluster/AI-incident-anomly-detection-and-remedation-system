@@ -14,6 +14,7 @@
 
   <modules>
     <module>services/ingestion-service</module>
+    <module>services/detection-engine</module>
   </modules>
 
   <properties>
@@ -33,6 +34,8 @@
     <flyway.version>10.20.1</flyway.version>
     <resilience4j.version>2.4.0</resilience4j.version>
     <kafka.version>3.9.0</kafka.version>
+    <flink.version>1.20.5</flink.version>
+    <flink.kafka.connector.version>3.4.0-1.20</flink.kafka.connector.version>
 
     <maven.compiler.plugin.version>3.16.0</maven.compiler.plugin.version>
     <maven.surefire.plugin.version>3.6.1</maven.surefire.plugin.version>

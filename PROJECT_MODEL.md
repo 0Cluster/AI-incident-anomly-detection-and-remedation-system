@@ -175,7 +175,7 @@ The Day 2 in-memory request path remains documented in [docs/architecture/day-02
 | Incident resilience | Resilience4j 2.4 circuit breaker | Implemented Day 4 | Count-based failures/slow calls; no Spring or framework migration |
 | Admission limiter | Redis 7 + Lua | Implemented Day 3 | Atomic sliding window for the existing `/events` path |
 | Durable stream | Kafka producer/consumer 3.9.0 | Implemented Day 5/6 | Idempotent publishing to `events.raw.v1`; bounded consumer with manual next-offset commits and retry/DLQ handoff. Retry re-drive, outbox, and queue survival remain planned |
-| Processing | Flink or equivalent | Planned | Stream correlation/windowing is future work |
+| Processing | Flink 1.20 DataStream | Day 7 | Five-minute event-time anomaly windows, RocksDB checkpoints, `incidents.v1` alerts |
 | Lakehouse | Iceberg + Trino (Paimon stretch) | Planned | Queryable analytical history |
 | Retrieval | Qdrant | Planned | Evidence retrieval for AI investigation |
 | AI | Groq + offline mock fallback | Planned | Real demo path plus deterministic/offline fallback |

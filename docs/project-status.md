@@ -557,7 +557,7 @@ remains a correctness observation, not a throughput claim.
 | Incident retry/outbox/DLQ | Not implemented | Breaker does not retry |
 | Kafka / durable transport | Not implemented on Day 4 | Day 5/6 later added the producer and bounded consumer; see current sections |
 | Outbox / durable event retry / DLQ | Not implemented on Day 4 | Day 6 later added consumer retry/DLQ handoff; no outbox |
-| Stream processing / Flink | Not implemented | Planned |
+| Stream processing / Flink | Day 7 detection engine | Implemented locally; single-node Flink 1.20 job |
 | Iceberg/Paimon lakehouse | Not implemented | Planned |
 | Trino queries | Not implemented | Planned |
 | Qdrant retrieval | Not implemented | Planned |

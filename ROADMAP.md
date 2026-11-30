@@ -21,7 +21,7 @@ This is a scope-control plan, not a promise that every stretch item will fit. Co
 | 5 | Durable transport boundary | Idempotent Kafka producer, bounded worker acknowledgement handling, local KRaft smoke verification; `202` remains queue admission | **Done** |
 | 6 | Resilient transport consumer | Bounded Kafka consumer, manual next-offset commits, idempotent MySQL replay, retry/DLQ handoff, cooperative rebalance, bounded shutdown | **Done** |
 | 7 | Lakehouse baseline and query (deferred follow-on) | Iceberg tables for events/incidents plus Trino access patterns; Paimon only as a stretch comparison | Planned follow-on |
-| 8 | Incident correlation | Correlate events into incident candidates with explainable rules and timestamps | Planned |
+| 8 | Incident correlation | Correlate events into incident candidates with explainable rules and timestamps | Day 7 (basic anomaly rules) |
 | 9 | AI investigation | Groq-backed investigation path plus mandatory offline mock fallback; prompt/evidence boundaries | Planned |
 | 10 | Retrieval | Qdrant-backed evidence retrieval; grounding and citation of retrieved artifacts | Planned |
 | 11 | Rust LSM engine I | Memtable, WAL, basic put/get/delete, recovery tests | Planned |
