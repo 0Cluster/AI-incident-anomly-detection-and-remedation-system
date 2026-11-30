@@ -5,7 +5,7 @@ A 15-day capstone monorepo with two resume projects:
 1. **Distributed AI incident platform**: event ingestion, incident persistence, lakehouse analytics, and an AI-assisted investigation workflow.
 2. **Rust LSM-tree key-value engine**: a storage engine written from first principles.
 
-The repository is built in small, verifiable increments. The current increment is **Day 7: a Java Flink 1.20 stateful anomaly detection job for `events.raw.v1`, with five-minute event-time windows, managed RocksDB checkpointing, and structured alerts on `incidents.v1`**. Day 6's bounded Kafka consumer remains in the repository.
+The repository is built in small, verifiable increments. The current increment is **Day 7: a Java Flink 2.0 stateful anomaly detection job for `events.raw.v1`, with five-minute event-time windows, managed RocksDB checkpointing, and structured alerts on `incidents.v1`**. Day 6's bounded Kafka consumer remains in the repository.
 
 > **202 still means queued only.** A worker may persist accepted events to MySQL and publish them to Kafka after the response, but `202` does not wait for either the database commit or a broker acknowledgement. A crash can still lose an accepted-but-unprocessed event. There is no outbox or exactly-once claim.
 >

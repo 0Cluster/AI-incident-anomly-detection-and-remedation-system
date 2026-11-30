@@ -16,10 +16,10 @@
   <description>Day 7 Flink 1.20 stateful event-time anomaly detection job</description>
 
   <properties>
-    <!-- Flink 1.20 documents Java 11 and Java 17 runtimes. The platform
-         services remain on Java 21; this module is deliberately compiled for
-         the Java 17 runtime shipped in the Flink 1.20.5 image. -->
-    <maven.compiler.release>17</maven.compiler.release>
+    <!-- Flink 2.0 supports Java 17 and Java 21. The platform services also
+         use Java 21, so this module no longer needs a separate Java 17
+         runtime. -->
+    <maven.compiler.release>21</maven.compiler.release>
   </properties>
 
   <dependencies>

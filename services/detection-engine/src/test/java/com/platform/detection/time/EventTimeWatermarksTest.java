@@ -101,6 +101,11 @@ class EventTimeWatermarksTest {
             public MetricGroup getMetricGroup() {
                 return null;
             }
+
+            @Override
+            public org.apache.flink.util.clock.RelativeClock getInputActivityClock() {
+                return org.apache.flink.util.clock.SystemClock.getInstance();
+            }
         };
         WatermarkGenerator<RawKafkaEvent> generator = strategy.createWatermarkGenerator(context);
         assertThat(generator).isNotInstanceOf(WatermarksWithIdleness.class);

@@ -102,7 +102,7 @@ services:
     cpus: 1.0
 
   flink-jobmanager:
-    image: flink:1.20.5-scala_2.12-java17
+    image: flink:2.0.0-scala_2.12-java21
     profiles: ["flink"]
     container_name: capstone-flink-jobmanager
     command: jobmanager
@@ -135,7 +135,7 @@ services:
     cpus: 1.0
 
   flink-taskmanager:
-    image: flink:1.20.5-scala_2.12-java17
+    image: flink:2.0.0-scala_2.12-java21
     profiles: ["flink"]
     container_name: capstone-flink-taskmanager
     command: taskmanager

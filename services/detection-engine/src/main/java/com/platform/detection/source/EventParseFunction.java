@@ -6,7 +6,7 @@ import com.platform.detection.model.RawKafkaEvent;
 import com.platform.detection.parser.EventParser;
 import com.platform.detection.parser.InvalidEventException;
 import org.apache.flink.api.common.typeinfo.TypeInformation;
-import org.apache.flink.configuration.Configuration;
+import org.apache.flink.api.common.functions.OpenContext;
 import org.apache.flink.streaming.api.functions.ProcessFunction;
 import org.apache.flink.util.Collector;
 import org.apache.flink.util.OutputTag;
@@ -36,7 +36,7 @@ public final class EventParseFunction extends ProcessFunction<RawKafkaEvent, Eve
     }
 
     @Override
-    public void open(Configuration parameters) {
+    public void open(OpenContext openContext) {
         parser = new EventParser(maxRecordBytes, maxPayloadBytes, maxPayloadDepth);
     }
 

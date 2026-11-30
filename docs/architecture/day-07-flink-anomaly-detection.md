@@ -1,8 +1,8 @@
-# Day 7 — Flink 1.20 Stateful Anomaly Detection Engine
+# Day 7 — Flink 2.0 Stateful Anomaly Detection Engine
 
 ## Scope
 
-Day 7 adds `services/detection-engine/`, a Flink 1.20.5 DataStream job. It consumes
+Day 7 adds `services/detection-engine/`, a Flink 2.0.0 DataStream job. It consumes
 `events.raw.v1`, validates the existing event contract, assigns event time from the
 `timestamp` field, applies a five-second bounded-out-of-orderness watermark, groups
 by the actual event fields `(source, eventType)`, runs a five-minute tumbling

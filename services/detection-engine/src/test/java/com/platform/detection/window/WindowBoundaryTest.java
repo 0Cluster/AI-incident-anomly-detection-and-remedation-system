@@ -2,7 +2,7 @@ package com.platform.detection.window;
 
 import org.apache.flink.streaming.api.windowing.assigners.TumblingEventTimeWindows;
 import org.apache.flink.streaming.api.windowing.assigners.WindowAssigner;
-import org.apache.flink.streaming.api.windowing.time.Time;
+import java.time.Duration;
 import org.apache.flink.streaming.api.windowing.windows.TimeWindow;
 import org.junit.jupiter.api.Test;
 
@@ -22,7 +22,7 @@ class WindowBoundaryTest {
 
     @Test
     void eventAtWindowEndBelongsToNextHalfOpenInterval() {
-        TumblingEventTimeWindows assigner = TumblingEventTimeWindows.of(Time.minutes(5));
+        TumblingEventTimeWindows assigner = TumblingEventTimeWindows.of(Duration.ofMinutes(5));
 
         Collection<TimeWindow> first = assigner.assignWindows(null, 299_999L, CONTEXT);
         Collection<TimeWindow> boundary = assigner.assignWindows(null, 300_000L, CONTEXT);

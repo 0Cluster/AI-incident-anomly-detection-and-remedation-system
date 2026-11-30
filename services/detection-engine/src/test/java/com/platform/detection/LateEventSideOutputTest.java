@@ -8,9 +8,8 @@ import org.apache.flink.api.common.eventtime.WatermarkStrategy;
 import org.apache.flink.streaming.api.datastream.DataStream;
 import org.apache.flink.streaming.api.datastream.SingleOutputStreamOperator;
 import org.apache.flink.streaming.api.environment.StreamExecutionEnvironment;
-import org.apache.flink.streaming.api.functions.sink.SinkFunction;
 import org.apache.flink.streaming.api.windowing.assigners.TumblingEventTimeWindows;
-import org.apache.flink.streaming.api.windowing.time.Time;
+import java.time.Duration;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
@@ -44,23 +43,26 @@ class LateEventSideOutputTest {
                         .withTimestampAssigner((event, timestamp) -> event.getEventTimeMillis()));
 
         SingleOutputStreamOperator<IncidentAlert> alerts = input.keyBy(Event::groupingKey)
-                .window(TumblingEventTimeWindows.of(Time.minutes(5)))
-                .allowedLateness(Time.milliseconds(0))
+                .window(TumblingEventTimeWindows.of(Duration.ofMinutes(5)))
+                .allowedLateness(Duration.ZERO)
                 .sideOutputLateData(DetectionJob.LATE_EVENTS_TAG)
                 .aggregate(new WindowCountAggregate(), new AnomalyWindowFunction(0.15, 50.0));
 
-        alerts.addSink(new org.apache.flink.streaming.api.functions.sink.RichSinkFunction<IncidentAlert>() {
+        alerts.map(new org.apache.flink.api.common.functions.MapFunction<IncidentAlert, IncidentAlert>() {
             @Override
-            public void invoke(IncidentAlert value, Context context) {
+            public IncidentAlert map(IncidentAlert value) {
+                return value;
             }
-        });
+        }).print();
+
         alerts.getSideOutput(DetectionJob.LATE_EVENTS_TAG)
-                .addSink(new org.apache.flink.streaming.api.functions.sink.RichSinkFunction<Event>() {
+                .map(new org.apache.flink.api.common.functions.MapFunction<Event, Event>() {
                     @Override
-                    public void invoke(Event value, Context context) {
+                    public Event map(Event value) {
                         LATE_EVENTS.add(value);
+                        return value;
                     }
-                });
+                }).print();
 
         env.execute("late-side-output-test");
 

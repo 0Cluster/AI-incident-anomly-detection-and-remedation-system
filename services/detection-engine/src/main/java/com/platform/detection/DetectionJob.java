@@ -17,22 +17,24 @@ import com.platform.detection.window.WindowCountAggregate;
 import org.apache.flink.api.common.eventtime.WatermarkStrategy;
 import org.apache.flink.core.execution.CheckpointingMode;
 import org.apache.flink.util.OutputTag;
-import org.apache.flink.api.common.restartstrategy.RestartStrategies;
 import org.apache.flink.api.common.typeinfo.TypeInformation;
+import org.apache.flink.configuration.CheckpointingOptions;
+import org.apache.flink.configuration.Configuration;
+import org.apache.flink.configuration.ExternalizedCheckpointRetention;
+import org.apache.flink.configuration.RestartStrategyOptions;
+import org.apache.flink.configuration.StateBackendOptions;
 import org.apache.flink.connector.file.sink.FileSink;
 import org.apache.flink.connector.kafka.sink.KafkaSink;
 import org.apache.flink.connector.base.DeliveryGuarantee;
 import org.apache.flink.connector.kafka.source.KafkaSource;
 import org.apache.flink.connector.kafka.source.enumerator.initializer.OffsetsInitializer;
 import org.apache.kafka.clients.consumer.OffsetResetStrategy;
-import org.apache.flink.contrib.streaming.state.EmbeddedRocksDBStateBackend;
 import org.apache.flink.core.fs.Path;
 import org.apache.flink.streaming.api.environment.CheckpointConfig;
 import org.apache.flink.streaming.api.datastream.SingleOutputStreamOperator;
 import org.apache.flink.streaming.api.environment.StreamExecutionEnvironment;
 import org.apache.flink.streaming.api.functions.sink.filesystem.rollingpolicies.OnCheckpointRollingPolicy;
 import org.apache.flink.streaming.api.windowing.assigners.TumblingEventTimeWindows;
-import org.apache.flink.streaming.api.windowing.time.Time;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -65,20 +67,31 @@ public final class DetectionJob {
         Objects.requireNonNull(env, "env must not be null");
         Objects.requireNonNull(config, "config must not be null");
 
+        Configuration configuration = new Configuration();
+        configuration.set(StateBackendOptions.STATE_BACKEND, "rocksdb");
+        configuration.set(CheckpointingOptions.INCREMENTAL_CHECKPOINTS, true);
+        configuration.set(CheckpointingOptions.CHECKPOINT_STORAGE, "filesystem");
+        configuration.set(CheckpointingOptions.CHECKPOINTS_DIRECTORY, config.checkpointStorage());
+        configuration.set(CheckpointingOptions.CHECKPOINTING_INTERVAL,
+                Duration.ofMillis(config.checkpointIntervalMs()));
+        configuration.set(RestartStrategyOptions.RESTART_STRATEGY, "fixed-delay");
+        configuration.set(RestartStrategyOptions.RESTART_STRATEGY_FIXED_DELAY_ATTEMPTS, 3);
+        configuration.set(RestartStrategyOptions.RESTART_STRATEGY_FIXED_DELAY_DELAY,
+                Duration.ofSeconds(10));
+        env.configure(configuration);
+
         env.setParallelism(config.sourceParallelism());
         env.getConfig().setAutoWatermarkInterval(config.watermarkIntervalMs());
         env.enableCheckpointing(config.checkpointIntervalMs(), CheckpointingMode.EXACTLY_ONCE);
-        env.setStateBackend(new EmbeddedRocksDBStateBackend(true));
-        env.setRestartStrategy(RestartStrategies.fixedDelayRestart(3, Duration.ofSeconds(10)));
 
         CheckpointConfig checkpointConfig = env.getCheckpointConfig();
-        checkpointConfig.setCheckpointStorage(config.checkpointStorage());
+        checkpointConfig.setCheckpointingConsistencyMode(CheckpointingMode.EXACTLY_ONCE);
         checkpointConfig.setCheckpointTimeout(config.checkpointTimeoutMs());
         checkpointConfig.setMinPauseBetweenCheckpoints(config.minPauseBetweenCheckpointsMs());
         checkpointConfig.setMaxConcurrentCheckpoints(config.maxConcurrentCheckpoints());
         checkpointConfig.setTolerableCheckpointFailureNumber(config.tolerableCheckpointFailures());
-        checkpointConfig.setExternalizedCheckpointCleanup(
-                CheckpointConfig.ExternalizedCheckpointCleanup.RETAIN_ON_CANCELLATION);
+        checkpointConfig.setExternalizedCheckpointRetention(
+                ExternalizedCheckpointRetention.RETAIN_ON_CANCELLATION);
 
         KafkaSource<RawKafkaEvent> source = KafkaSource.<RawKafkaEvent>builder()
                 .setBootstrapServers(config.kafkaBootstrapServers())
@@ -113,8 +126,8 @@ public final class DetectionJob {
 
         SingleOutputStreamOperator<IncidentAlert> alerts = parsed
                 .keyBy(event -> event.groupingKey())
-                .window(TumblingEventTimeWindows.of(Time.minutes(5)))
-                .allowedLateness(Time.milliseconds(0))
+                .window(TumblingEventTimeWindows.of(Duration.ofMinutes(5)))
+                .allowedLateness(Duration.ZERO)
                 .sideOutputLateData(LATE_EVENTS_TAG)
                 .aggregate(
                         new WindowCountAggregate(),
