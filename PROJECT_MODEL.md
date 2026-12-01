@@ -33,8 +33,8 @@ Planned capabilities, in order:
 3. **Fenced incident writes and resilience** (implemented Day 4): epoch registration is forward-only, protected updates require epoch + version, audit rows share the transaction, and Resilience4j guards the write path.
 4. **Kafka producer boundary** (implemented Day 5): validated events are published asynchronously to `events.raw.v1` by one shared idempotent producer. Day 3 persistence and Day 5 publishing do not make queue admission durable.
 5. **Kafka consumer and handoff boundary** (implemented Day 6): one bounded consumer, explicit next-offset commits, idempotent MySQL replay, malformed-to-DLQ, transient-to-retry handoff, cooperative rebalances, and bounded shutdown. Retry re-drive, delay scheduling, outbox, and exactly-once remain planned.
-6. **Lakehouse analytics** (planned follow-on): Iceberg-based tables queried through Trino; Paimon is a stretch option, not the baseline.
-7. **Incident correlation and detection** (planned): normalize signals into incident candidates with evidence; the Day 3 incident table/version is the foundation, not the public workflow.
+6. **Lakehouse analytics** (implemented Day 8): append-only Iceberg tables written through a local REST catalog and MinIO, queried through Trino; Paimon is a stretch option, not the baseline.
+7. **Incident correlation and detection** (planned): normalize signals into incident candidates with evidence; the Day 3 incident table/version is the foundation, not the public workflow. Day 7 provides basic event-time anomaly alerts; correlation is still future work.
 8. **AI investigation** (planned): Groq-backed generation with a mandatory offline mock fallback; retrieval and report generation with guarded and fast modes measured separately.
 9. **Operational hardening** (planned): observability, security boundaries, load tests, failure drills.
 
@@ -175,8 +175,8 @@ The Day 2 in-memory request path remains documented in [docs/architecture/day-02
 | Incident resilience | Resilience4j 2.4 circuit breaker | Implemented Day 4 | Count-based failures/slow calls; no Spring or framework migration |
 | Admission limiter | Redis 7 + Lua | Implemented Day 3 | Atomic sliding window for the existing `/events` path |
 | Durable stream | Kafka producer/consumer 3.9.0 | Implemented Day 5/6 | Idempotent publishing to `events.raw.v1`; bounded consumer with manual next-offset commits and retry/DLQ handoff. Retry re-drive, outbox, and queue survival remain planned |
-| Processing | Flink 1.20 DataStream | Day 7 | Five-minute event-time anomaly windows, RocksDB checkpoints, `incidents.v1` alerts |
-| Lakehouse | Iceberg + Trino (Paimon stretch) | Planned | Queryable analytical history |
+| Processing | Flink 2.0 DataStream | Implemented Day 7 | Five-minute event-time anomaly windows, RocksDB checkpoints, `incidents.v1` alerts |
+| Lakehouse | Iceberg 1.11 + Trino 476, local REST catalog + MinIO | Implemented Day 8 | Append-only alert table, checkpoint-committed snapshots, `$files`/`$snapshots` and historical reads; Paimon not implemented |
 | Retrieval | Qdrant | Planned | Evidence retrieval for AI investigation |
 | AI | Groq + offline mock fallback | Planned | Real demo path plus deterministic/offline fallback |
 | Rust engine | LSM-tree KV store | Planned | Separate resume project, later days |
@@ -194,10 +194,10 @@ The decision should remain visible in review. If the platform later needs a hard
 
 ## Scope discipline
 
-Day 3 through Day 6 intentionally do **not** include:
+Day 3 through Day 6 intentionally did **not** include:
 
 - Kafka transactions, an outbox, a retry re-drive consumer, a delay scheduler, tiered retry topics, or exactly-once delivery. The Day 6 consumer writes a durable retry/DLQ handoff; it does not automatically re-drive it.
-- Flink, Iceberg, Paimon, Trino, Qdrant, MongoDB, Cassandra, Kubernetes, or a frontend.
+- Flink, Iceberg, Paimon, Trino, Qdrant, MongoDB, Cassandra, Kubernetes, or a frontend. Day 7/8 later added the Flink detection job and the Iceberg/Trino lakehouse slice; Paimon, Qdrant, MongoDB, Cassandra, Kubernetes, and the frontend remain future work.
 - A durable admission queue, replication, failover, or crash-survival of accepted HTTP events. Broker-record replay is implemented; queue admission is still process-local.
 - A public incident API or incident-event relationship.
 - Raft, leader election, a distributed lock, or a production distributed epoch issuer.

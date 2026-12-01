@@ -115,5 +115,10 @@ memory was roughly 445 MiB for the JobManager and 584 MiB for the TaskManager.
 - No retry re-drive, delay scheduler, or second Flink job.
 - No end-to-end exactly-once across MySQL or Redis.
 - Single-node, single-broker, single-TaskManager local deployment.
-EOF
-echo done
+
+## Day 8 follow-on
+
+Day 8 keeps this alert contract and adds an append-only Iceberg sink alongside
+the Kafka and late-event sinks. The sink commits on Flink checkpoints and is
+verified with Trino; see
+[Day 8 — Append-Only Iceberg Sink and Trino Verification](day-08-iceberg-lakehouse.md).

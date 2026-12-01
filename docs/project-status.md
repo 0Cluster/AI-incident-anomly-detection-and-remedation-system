@@ -1,12 +1,158 @@
 # Project Status
 
-**Snapshot date:** 2026-11-30
-**Current increment:** Day 6 — bounded, resilient Kafka consumer and retry/DLQ handoff
-**Overall status:** Day 6 is implemented and verified with a real single-node Kafka 3.9.0 KRaft broker and an ephemeral MySQL 8.0.40 container. Day 5 producer and Day 4 MySQL/InnoDB evidence remains historical and unchanged below. Retry re-drive, stream/lakehouse/AI, and the Rust engine remain planned.
+**Snapshot date:** 2026-12-01
+**Current increment:** Day 8 — append-only Apache Iceberg sink and Trino verification
+**Overall status:** Day 8 is implemented and verified with a bounded local Flink MiniCluster, MinIO, the local `apache/iceberg-rest-fixture:1.10.1` catalog, and Trino 476. Day 7's Flink 2.0 job remains documented in its architecture note; Day 6's Kafka consumer evidence remains historical and unchanged below. Retry re-drive, incident correlation, AI, and the Rust engine remain planned.
 
-This file separates what was actually verified from what is planned or unverified. Do not read a planned feature as implemented. The live smoke below was run on 2026-11-29; the final 168-test suite was rerun on 2026-11-30 after the last consumer assignment-resume and shutdown-bound edits.
+This file separates what was actually verified from what is planned or unverified. Do not read a planned feature as implemented. The Day 8 live smoke and Trino verification were run on 2026-12-01. The Day 6 live smoke and 168-test suite below are historical.
 
-## Day 6 (current)
+## Day 8 (current)
+
+Environment:
+
+```text
+openjdk version "21.0.12.1" 2026-08-18
+Apache Maven 3.10.0
+Flink 2.0.0
+Iceberg client/runtime 1.11.0
+REST catalog apache/iceberg-rest-fixture:1.10.1
+MinIO alpine/minio:RELEASE.2025-10-15T17-29-55Z
+Trino 476
+Host memory 7.6 GiB
+```
+
+### What changed
+
+- `DetectionJob` still produces the Day 7 `IncidentAlert` stream for
+  `incidents.v1` and the late-event sink, and now also appends it to
+  `lakehouse.events_summary` through `IcebergSink`.
+- The table is Iceberg format v2, partitioned by `day(window_start)`, and uses
+  Avro data files. There is no primary key, equality field, upsert, or
+  deduplication.
+- `LakehouseConfig` reads all endpoints and credentials from the environment;
+  credentials are redacted from `toString()`.
+- A serializable `LakehouseTableLoader` uses `RESTCatalog` and `S3FileIO`
+  instead of Iceberg's Hadoop-based catalog loader.
+- The bounded smoke source emits the deterministic fixture once and stays open,
+  so the job cannot finish before a checkpoint. The main thread waits for a
+  newer snapshot with a real `flink.max-committed-checkpoint-id`, then cancels.
+- Compose adds MinIO, bucket initialization, the REST catalog, and Trino under
+  the `lake` profile, plus the existing `flink` profile wiring.
+
+### Build and tests
+
+```bash
+mvn clean verify
+```
+
+Result:
+
+```text
+ingestion-service: 168 tests, 0 failures, 0 errors, 17 skipped
+detection-engine:   31 tests, 0 failures, 0 errors, 0 skipped
+BUILD SUCCESS
+```
+
+The shaded detection jar is
+`services/detection-engine/target/detection-engine-0.1.0-SNAPSHOT.jar`
+(about 170 MiB). It contains the Iceberg runtime, REST catalog, `S3FileIO`, and
+AWS SDK classes. Flink core/table API artifacts are provided by the Flink image
+and excluded; Kafka connector and RocksDB classes are bundled.
+
+The Day 8 unit tests do not require Kafka, MySQL, Redis, MinIO, Trino, or a
+running Flink cluster. They cover configuration defaults/redaction, table
+schema/partition/Avro properties, UTC timestamp mapping, and the deterministic
+fixture's two alerts using a local Flink test environment.
+
+### Bounded live smoke
+
+`scripts/day8-lakehouse-smoke.sh` started MinIO and the REST catalog, ensured
+the namespace/table, ran the real Day 7 aggregation in a local Flink
+MiniCluster with a temporary checkpoint directory, and stopped after a
+checkpoint-committed snapshot.
+
+The table contains two snapshots:
+
+| Snapshot | Parent | Commit | Checkpoint ID | Added records | Total records | Files |
+|---|---|---|---|---:|---:|---:|
+| `4773087280978265476` | — | end-of-input | `9223372036854775807` | 2 | 2 | 1 |
+| `4327753570220745749` | `4773087280978265476` | checkpoint `1` | `1` | 2 | 4 | 2 |
+
+The first snapshot is **not** checkpoint evidence; it is the earlier
+end-of-input commit retained as append-only history. The second snapshot is the
+verified checkpoint commit. The current table has four rows because the fixture
+ran twice; `count(DISTINCT alert_id)` is `2`.
+
+The fixture is 260 `payment.failed` events in the five-minute window
+`2026-01-01T00:00:00Z`–`2026-01-01T00:05:00Z`, plus one watermark-advancing
+event at `00:05:10Z`. Both rules fire with total/error counts 260, ratio 1.0,
+and 52.0 errors/minute.
+
+### Trino verification
+
+`scripts/day8-trino-verify.sh` passed:
+
+```text
+PASS: 2 snapshot(s), all append operations
+PASS: latest snapshot 4327753570220745749 was committed by Flink checkpoint 1
+PASS: 2 data file(s), 4 records tracked by the current snapshot
+PASS: current rows=4 distinct_alerts=2 total_count=1040 error_count=1040
+PASS: file record_count sum=4 matches current rows=4
+PASS: ERROR_RATIO=2 ERROR_RATE=2 total=260 errors=260 ratio=1.0 rate=52.0
+PASS: historical rows=2 total_count=520 error_count=520
+```
+
+`$files` showed two Avro files, each with two records and 1748 bytes. The
+historical query pinned the oldest snapshot `4773087280978265476` and returned
+the first run's two rows. The documented SQL is in
+`deploy/trino/verify-day8.sql`; it uses `$snapshots`, `$files`, and
+`FOR VERSION AS OF <snapshot-id>`.
+
+For a clean table, the smoke produces two rows and 520/520 totals. The
+verification script defaults expect that clean state. For append-only repeat
+runs, set `DAY8_EXPECTED_ROWS`, `DAY8_EXPECTED_DISTINCT`,
+`DAY8_EXPECTED_TOTAL`, `DAY8_EXPECTED_ERRORS`, and
+`DAY8_EXPECTED_RULE_ROWS` explicitly.
+
+### Day 8 limitations
+
+- Append-only means repeated fixture runs duplicate rows and double the sums.
+  There is no primary key, upsert, equality field, or deduplication.
+- The smoke source is a fixture, not Kafka. The sink's checkpoint commit is
+  verified, but end-to-end Kafka-source-to-Iceberg exactly-once behavior is not.
+  Kafka transactions still cover only the Kafka sink.
+- The REST catalog server is 1.10.1 while the client/runtime is 1.11.0. The used
+  operations worked, but this is not a supported production version matrix.
+- Avro is used because the stock Flink image lacks Hadoop classes. Parquet was
+  not verified in this environment.
+- No snapshot expiration or orphan-file deletion. Old snapshots and files
+  remain, and local volumes can grow.
+- Trino verification is read-only and bounded to this fixture. No query
+  performance, concurrency, or scale benchmark was run.
+- Single host, single MinIO, single REST catalog, single Trino coordinator. No
+  HA, replication, TLS, or authentication. The MinIO root credentials are local
+  development secrets.
+- The Compose Flink profile was not run as an end-to-end
+  Kafka -> Flink -> Iceberg -> Trino smoke; the bounded MiniCluster path is the
+  verified Day 8 path.
+
+### Day 8 reproduce and cleanup
+
+```bash
+cp .env.example .env
+# Replace local-only placeholder credentials; do not commit .env.
+scripts/day8-lakehouse-smoke.sh
+scripts/day8-trino-verify.sh
+
+# Stop lake services; keep named volumes.
+docker compose --profile lake down
+```
+
+Do not use `docker compose down -v`, `docker volume prune`, or snapshot
+expiration unless the data is intentionally being discarded. The smoke
+checkpoint directory under `/tmp` is disposable.
+
+## Historical Day 6 snapshot (2026-11-29/30)
 
 Environment:
 
@@ -557,9 +703,10 @@ remains a correctness observation, not a throughput claim.
 | Incident retry/outbox/DLQ | Not implemented | Breaker does not retry |
 | Kafka / durable transport | Not implemented on Day 4 | Day 5/6 later added the producer and bounded consumer; see current sections |
 | Outbox / durable event retry / DLQ | Not implemented on Day 4 | Day 6 later added consumer retry/DLQ handoff; no outbox |
-| Stream processing / Flink | Day 7 detection engine | Implemented locally; single-node Flink 1.20 job |
-| Iceberg/Paimon lakehouse | Not implemented | Planned |
-| Trino queries | Not implemented | Planned |
+| Stream processing / Flink | Day 7 detection engine | Implemented locally; Flink 2.0, single-node MiniCluster/Compose; no HA |
+| Iceberg lakehouse | Day 8 alert sink | Implemented for `lakehouse.events_summary`; append-only, Avro, local REST catalog |
+| Paimon lakehouse | Not implemented | Stretch comparison only |
+| Trino queries | Day 8 verification | Read-only snapshot/files/count/historical checks; no performance benchmark |
 | Qdrant retrieval | Not implemented | Planned |
 | Groq/LLM investigation | Not implemented | Planned |
 | HA/multi-instance deployment | Not implemented | Single local dependencies |

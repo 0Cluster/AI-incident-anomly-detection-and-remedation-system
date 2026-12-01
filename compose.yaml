@@ -1,11 +1,12 @@
 name: capstone
 
 # Local dependencies. The "db" profile is used by the Day 3 database/rate-limit
-# path and the Day 6 consumer replay path; the separate "kafka" profile is a
-# single-node KRaft broker for Day 5/6. The broker auto-creates topics with 3
-# partitions and replication factor 1, including events.raw.v1,
-# events.retry.v1, and events.dlq.v1. Create them explicitly for shared
-# environments. Credentials come from an untracked .env file; see .env.example.
+# path and the Day 6 consumer replay path; the "kafka" profile is a single-node
+# KRaft broker for Day 5/6. The "flink" profile adds MinIO, the Iceberg REST
+# catalog and the Day 7/8 Flink cluster. The "trino" and "lake" profiles expose
+# the same Iceberg table to Trino without requiring Kafka/Flink to be running.
+# The broker auto-creates topics with 3 partitions and replication factor 1.
+# Credentials come from an untracked .env file; see .env.example.
 services:
   mysql:
     image: mysql:8.0.40
@@ -101,6 +102,123 @@ services:
     mem_limit: 768m
     cpus: 1.0
 
+  minio:
+    # The official minio/minio images are not pullable from this environment.
+    # This is a pinned community build. It runs as root locally so the named
+    # volume is writable; do not treat that as a production security posture.
+    image: alpine/minio:RELEASE.2025-10-15T17-29-55Z
+    profiles: ["flink", "lake", "trino"]
+    container_name: capstone-minio
+    restart: "no"
+    user: "0:0"
+    command: ["server", "/data", "--console-address", ":9001"]
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:?set MINIO_ROOT_USER in .env}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:?set MINIO_ROOT_PASSWORD in .env}
+    ports:
+      - "127.0.0.1:9000:9000"
+      - "127.0.0.1:9001:9001"
+    volumes:
+      - capstone-minio-data:/data
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:9000/minio/health/live"]
+      interval: 5s
+      timeout: 3s
+      retries: 24
+      start_period: 10s
+    mem_limit: 384m
+    cpus: 0.5
+
+  minio-init:
+    image: rancher/mirrored-minio-mc:RELEASE.2023-06-28T21-54-17Z
+    profiles: ["flink", "lake", "trino"]
+    container_name: capstone-minio-init
+    restart: "no"
+    depends_on:
+      minio:
+        condition: service_healthy
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:?set MINIO_ROOT_USER in .env}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:?set MINIO_ROOT_PASSWORD in .env}
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        set -eu
+        mc alias set local "http://minio:9000" "$$MINIO_ROOT_USER" "$$MINIO_ROOT_PASSWORD" >/dev/null
+        mc mb --ignore-existing local/lakehouse >/dev/null
+        mc anonymous set none local/lakehouse >/dev/null
+    mem_limit: 128m
+    cpus: 0.25
+
+  iceberg-rest:
+    build:
+      context: .
+      dockerfile: deploy/iceberg-rest/Dockerfile
+    image: capstone/iceberg-rest:1.10.1
+    profiles: ["flink", "lake", "trino"]
+    container_name: capstone-iceberg-rest
+    restart: "no"
+    depends_on:
+      minio-init:
+        condition: service_completed_successfully
+    environment:
+      # CATALOG_* is the fixture's documented mapping to Iceberg properties.
+      # Single underscores become dots; double underscores become dashes.
+      CATALOG_CATALOG_NAME: lakehouse
+      CATALOG_WAREHOUSE: s3://lakehouse/warehouse
+      CATALOG_IO__IMPL: org.apache.iceberg.aws.s3.S3FileIO
+      CATALOG_CLIENT_REGION: ${MINIO_REGION:-us-east-1}
+      CATALOG_S3_ENDPOINT: http://minio:9000
+      CATALOG_S3_PATH__STYLE__ACCESS: "true"
+      CATALOG_S3_ACCESS__KEY__ID: ${MINIO_ROOT_USER:?set MINIO_ROOT_USER in .env}
+      CATALOG_S3_SECRET__ACCESS__KEY: ${MINIO_ROOT_PASSWORD:?set MINIO_ROOT_PASSWORD in .env}
+      CATALOG_URI: jdbc:sqlite:/home/iceberg/catalog/catalog.db?journal_mode=WAL
+      LOG_LEVEL: WARN
+    ports:
+      - "127.0.0.1:8181:8181"
+    volumes:
+      - capstone-iceberg-catalog:/home/iceberg/catalog
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8181/v1/config >/dev/null"]
+      interval: 5s
+      timeout: 3s
+      retries: 30
+      start_period: 10s
+    mem_limit: 512m
+    cpus: 0.75
+
+  trino:
+    image: trinodb/trino:476
+    profiles: ["trino", "lake"]
+    container_name: capstone-trino
+    restart: "no"
+    entrypoint: ["/bin/sh", "/etc/trino/catalog-entrypoint.sh"]
+    environment:
+      ICEBERG_CATALOG_URI: http://iceberg-rest:8181
+      ICEBERG_REST_WAREHOUSE: s3://lakehouse/warehouse
+      MINIO_ENDPOINT: http://minio:9000
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:?set MINIO_ROOT_USER in .env}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:?set MINIO_ROOT_PASSWORD in .env}
+      MINIO_REGION: ${MINIO_REGION:-us-east-1}
+      CATALOG_MANAGEMENT: static
+    ports:
+      - "127.0.0.1:8080:8080"
+    volumes:
+      - ./deploy/trino/entrypoint.sh:/etc/trino/catalog-entrypoint.sh:ro
+    depends_on:
+      minio:
+        condition: service_healthy
+      iceberg-rest:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8080/v1/info >/dev/null"]
+      interval: 10s
+      timeout: 5s
+      retries: 30
+      start_period: 30s
+    mem_limit: 1536m
+    cpus: 1.5
+
   flink-jobmanager:
     image: flink:2.0.0-scala_2.12-java21
     profiles: ["flink"]
@@ -123,6 +241,17 @@ services:
       DETECTION_CHECKPOINT_INTERVAL_MS: "30000"
       DETECTION_SINK_GUARANTEE: EXACTLY_ONCE
       DETECTION_TRANSACTIONAL_ID_PREFIX: detection-engine-local
+      DETECTION_LAKEHOUSE_CATALOG_NAME: lakehouse
+      DETECTION_LAKEHOUSE_CATALOG_URI: http://iceberg-rest:8181
+      DETECTION_LAKEHOUSE_WAREHOUSE: s3://lakehouse/warehouse
+      DETECTION_LAKEHOUSE_NAMESPACE: lakehouse
+      DETECTION_LAKEHOUSE_TABLE: events_summary
+      DETECTION_LAKEHOUSE_S3_ENDPOINT: http://minio:9000
+      DETECTION_LAKEHOUSE_S3_ACCESS_KEY: ${MINIO_ROOT_USER:?set MINIO_ROOT_USER in .env}
+      DETECTION_LAKEHOUSE_S3_SECRET_KEY: ${MINIO_ROOT_PASSWORD:?set MINIO_ROOT_PASSWORD in .env}
+      DETECTION_LAKEHOUSE_S3_REGION: ${MINIO_REGION:-us-east-1}
+      DETECTION_LAKEHOUSE_S3_PATH_STYLE_ACCESS: "true"
+      DETECTION_LAKEHOUSE_WRITE_PARALLELISM: "1"
     ports:
       - "127.0.0.1:8081:8081"
     volumes:
@@ -130,6 +259,8 @@ services:
       - ./services/detection-engine/target:/opt/flink/usrlib:ro
     depends_on:
       kafka:
+        condition: service_healthy
+      iceberg-rest:
         condition: service_healthy
     mem_limit: 1024m
     cpus: 1.0
@@ -156,10 +287,26 @@ services:
       DETECTION_CHECKPOINT_INTERVAL_MS: "30000"
       DETECTION_SINK_GUARANTEE: EXACTLY_ONCE
       DETECTION_TRANSACTIONAL_ID_PREFIX: detection-engine-local
+      DETECTION_LAKEHOUSE_CATALOG_NAME: lakehouse
+      DETECTION_LAKEHOUSE_CATALOG_URI: http://iceberg-rest:8181
+      DETECTION_LAKEHOUSE_WAREHOUSE: s3://lakehouse/warehouse
+      DETECTION_LAKEHOUSE_NAMESPACE: lakehouse
+      DETECTION_LAKEHOUSE_TABLE: events_summary
+      DETECTION_LAKEHOUSE_S3_ENDPOINT: http://minio:9000
+      DETECTION_LAKEHOUSE_S3_ACCESS_KEY: ${MINIO_ROOT_USER:?set MINIO_ROOT_USER in .env}
+      DETECTION_LAKEHOUSE_S3_SECRET_KEY: ${MINIO_ROOT_PASSWORD:?set MINIO_ROOT_PASSWORD in .env}
+      DETECTION_LAKEHOUSE_S3_REGION: ${MINIO_REGION:-us-east-1}
+      DETECTION_LAKEHOUSE_S3_PATH_STYLE_ACCESS: "true"
+      DETECTION_LAKEHOUSE_WRITE_PARALLELISM: "1"
     volumes:
       - capstone-flink-state:/opt/flink/state
     depends_on:
-      - flink-jobmanager
+      flink-jobmanager:
+        condition: service_started
+      minio:
+        condition: service_healthy
+      iceberg-rest:
+        condition: service_healthy
     mem_limit: 1536m
     cpus: 1.5
 
@@ -167,3 +314,5 @@ volumes:
   capstone-mysql-data:
   capstone-kafka-data:
   capstone-flink-state:
+  capstone-minio-data:
+  capstone-iceberg-catalog:

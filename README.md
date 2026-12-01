@@ -5,7 +5,7 @@ A 15-day capstone monorepo with two resume projects:
 1. **Distributed AI incident platform**: event ingestion, incident persistence, lakehouse analytics, and an AI-assisted investigation workflow.
 2. **Rust LSM-tree key-value engine**: a storage engine written from first principles.
 
-The repository is built in small, verifiable increments. The current increment is **Day 7: a Java Flink 2.0 stateful anomaly detection job for `events.raw.v1`, with five-minute event-time windows, managed RocksDB checkpointing, and structured alerts on `incidents.v1`**. Day 6's bounded Kafka consumer remains in the repository.
+The repository is built in small, verifiable increments. The current increment is **Day 8: an append-only Apache Iceberg sink for the Day 7 alert stream, with MinIO, a local REST catalog, and Trino verification**. Day 7's Flink 2.0 stateful anomaly detection job and Day 6's bounded Kafka consumer remain in the repository.
 
 > **202 still means queued only.** A worker may persist accepted events to MySQL and publish them to Kafka after the response, but `202` does not wait for either the database commit or a broker acknowledgement. A crash can still lose an accepted-but-unprocessed event. There is no outbox or exactly-once claim.
 >
@@ -16,47 +16,91 @@ The repository is built in small, verifiable increments. The current increment i
 > **429 means the Redis admission quota rejected the request.** It is not a durable database or Kafka rejection. The default quota is 100 validated requests per event `source` per rolling 1-second window, using Redis server time.
 >
 > **Epoch fencing is not leader election.** `incidents.epoch` stores a monotonic fencing token, but no lease authority, Raft implementation, or distributed lock exists here. The caller must obtain the epoch from an external owner before protected writes.
+>
+> **Iceberg commits are checkpoint-scoped, not end-to-end exactly-once.** The Day 8 sink commits a snapshot when a Flink checkpoint completes. The smoke verifies that commit path with a fixture source; it does not verify a Kafka-source-to-Iceberg exactly-once pipeline. Kafka transactions still cover the Kafka sink only.
+>
+> **The Day 8 table is append-only.** There is no primary key, equality field, upsert, merge, or deduplication. Re-running the fixture appends duplicate alert rows and doubles the aggregate sums.
+>
+> **The local REST catalog is a development fixture.** It is not a production catalog service, and the server is 1.10.1 while the client/runtime is 1.11.0. No snapshot expiration, orphan-file deletion, HA, TLS, or authentication is implemented for this slice.
 
 ## Current status
 
-Build/test evidence was refreshed on 2026-11-30; the bounded live smoke was run
-on 2026-11-29 with Java 21.0.12.1, Kafka client 3.9.0, the
-`apache/kafka:3.9.0` single-node KRaft broker, and an ephemeral MySQL 8.0.40
-container:
+Day 8 was verified on 2026-12-01 with Java 21.0.12.1, Maven 3.10.0, Flink
+2.0.0, Iceberg 1.11.0, the `apache/iceberg-rest-fixture:1.10.1` REST catalog,
+MinIO `RELEASE.2025-10-15T17-29-55Z`, and Trino 476:
 
-- `mvn clean verify`: **168 tests, 0 failures, 0 errors, 17 skipped**
-  (the existing MySQL/Redis integration classes are gated). `BUILD SUCCESS`.
-- 43 focused Day 6 consumer tests cover configuration, raw decoding, handoff
-  records, producer acknowledgement, the contiguous offset frontier, valid/DB/
-  commit-failure replay, malformed-to-DLQ, transient-to-retry, handoff failure,
-  stable duplicate identity, ordering, backpressure, revoke/lost fencing, and
-  bounded wakeup shutdown.
-- A bounded Kafka + MySQL smoke used the isolated topics
-  `events.raw.smoke.v1`, `events.retry.smoke.v1`, and `events.dlq.smoke.v1`.
-  Three HTTP `202` events were consumed again by the consumer; all three were
-  idempotent MySQL duplicates, the group committed next offset `3` on partition
-  2 with lag `0`, and `/healthz` reported `recordsConsumed=3`,
-  `recordsProcessed=3`.
-- A malformed raw record produced one DLQ envelope with
-  `x-error-reason=malformed JSON` and Base64 original bytes; the group committed
-  next offset `4`. With MySQL stopped, a valid raw record produced one retry
-  handoff with `x-error-reason=SQLException[SQLState=08S01]`; the group committed
-  next offset `5` only after the handoff acknowledgement.
-- SIGTERM shutdown completed in **2920 ms** in that smoke. Hikari waited about
-  2 seconds because MySQL was already stopped; consumer wakeup, owner join,
-  handoff producer close, raw producer close, and DB close all completed within
-  their bounds.
-- The Day 3/4 MySQL and Redis integration regression was **not rerun for Day 6**;
-  the live check used MySQL only and disabled Redis. Day 4's verified results
-  remain in [docs/project-status.md](docs/project-status.md).
-- Full Day 6 details and limitations are in
-  [docs/architecture/day-06-kafka-consumer.md](docs/architecture/day-06-kafka-consumer.md).
-  Day 5 producer details remain in
-  [docs/architecture/day-05-kafka-producer.md](docs/architecture/day-05-kafka-producer.md).
+- `mvn clean verify`: **ingestion-service 168 tests, 0 failures, 0 errors,
+  17 skipped; detection-engine 31 tests, 0 failures, 0 errors**. `BUILD
+  SUCCESS`.
+- The shaded detection jar is about 170 MiB and contains the Iceberg runtime,
+  REST catalog, `S3FileIO`, and AWS SDK classes. Flink core/table API artifacts
+  are provided by the Flink image; Kafka connector and RocksDB classes are
+  bundled.
+- A bounded local Flink MiniCluster smoke wrote the Day 7 alert stream to
+  `lakehouse.events_summary` through the REST catalog. Snapshot
+  `4773087280978265476` was an earlier end-of-input commit (2 rows, 1 Avro
+  file); snapshot `4327753570220745749` was committed by Flink checkpoint `1`
+  with parent `4773087280978265476`, 2 added rows, 4 total rows, and 2 Avro
+  files.
+- Trino 476 passed: 2 append snapshots, latest checkpoint ID `1`, 2 Avro
+  files / 4 records, current rows=4 distinct_alerts=2 total_count=1040
+  error_count=1040, and per-rule `ERROR_RATIO=2`, `ERROR_RATE=2` with
+  total=260, errors=260, ratio=1.0, rate=52.0. A historical read pinned to
+  snapshot `4773087280978265476` returned 2 rows / 520 / 520.
+- The first snapshot is not checkpoint evidence; it is retained to show the
+  end-of-input sentinel and append-only history. The second snapshot verifies
+  the sink's checkpoint commit. The smoke source is a fixture, so no
+  end-to-end Kafka-to-Iceberg exactly-once claim is made.
+- The REST fixture server is 1.10.1 while the client/runtime is 1.11.0. The
+  operations used by this slice worked, but this is not a supported production
+  version matrix. Avro data files are used because the stock Flink image lacks
+  Hadoop classes; Parquet was not verified in this environment.
+- Full details and limitations are in
+  [docs/architecture/day-08-iceberg-lakehouse.md](docs/architecture/day-08-iceberg-lakehouse.md).
+
+Day 7's Flink 2.0 migration is documented in its architecture note; Day 6's
+consumer evidence remains in [docs/project-status.md](docs/project-status.md)
+and its architecture note. No Day 6 live smoke was rerun for Day 8.
 
 ## Quick start
 
 Requirements: JDK 21, Maven 3.10+, Docker Compose (or Podman with a Compose provider), and the local images named in [compose.yaml](compose.yaml).
+
+### Day 8 Iceberg + Trino smoke
+
+The Day 8 smoke uses the local Flink MiniCluster rather than the Compose Flink
+cluster. It starts MinIO and the REST catalog, creates or verifies the Iceberg
+table, runs the real Day 7 aggregation against a deterministic fixture, and
+waits for a checkpoint-committed snapshot. The Trino verification starts Trino
+and reads the table without mutating it.
+
+```bash
+cp .env.example .env
+# Replace the local MinIO credentials; do not commit .env.
+
+scripts/day8-lakehouse-smoke.sh
+scripts/day8-trino-verify.sh
+```
+
+The default table is `lakehouse.events_summary`. A clean table produces two
+alerts and 520/520 aggregate totals. Repeated smoke runs append duplicate rows;
+pass `DAY8_EXPECTED_ROWS`, `DAY8_EXPECTED_DISTINCT`, `DAY8_EXPECTED_TOTAL`,
+`DAY8_EXPECTED_ERRORS`, and `DAY8_EXPECTED_RULE_ROWS` to match the current table.
+`DAY8_TABLE` selects another table.
+
+The smoke uses a temporary checkpoint directory under `/tmp`, a `-Xmx1536m`
+JVM, and the configured MinIO/REST endpoints. The Compose `flink` profile
+contains the production wiring but was not run as an end-to-end
+Kafka -> Flink -> Iceberg -> Trino smoke for this increment.
+
+Stop the lake services while keeping the named volumes:
+
+```bash
+docker compose --profile lake down
+```
+
+Do not use `docker compose down -v`, `docker volume prune`, or snapshot
+expiration unless the data is intentionally being discarded.
 
 ### Day 5 Kafka-only smoke (no MySQL or Redis)
 
@@ -299,7 +343,40 @@ All runtime configuration is environment-driven; `IngestionConfig`, `Day3Config`
 | `INGESTION_CONSUMER_MAX_RECORD_BYTES` | `65536` | Raw value ceiling before DLQ |
 | `INGESTION_CONSUMER_RETRY_MAX_ATTEMPTS` | `3` | Attempts before retry exhaustion routes to DLQ |
 
-The local MySQL, Redis, and Kafka dependencies have resource bounds in `compose.yaml`: MySQL 512 MiB / 1 CPU with a 128 MiB InnoDB buffer pool, Redis 128 MiB / 0.5 CPU with no disk persistence, and Kafka 768 MiB / 1 CPU with a 512 MiB heap and 24-hour / 512 MiB log retention. These are local-development bounds, not production sizing.
+### Day 8 lakehouse configuration
+
+`LakehouseConfig` reads the following environment values. The S3 credentials
+are required and are redacted from `toString()`; catalog properties are never
+logged.
+
+| Environment variable | Default | Meaning |
+|---|---|---|
+| `MINIO_ROOT_USER` | required | Local MinIO root identity, also used as the S3 access key |
+| `MINIO_ROOT_PASSWORD` | required | Local MinIO root password, also used as the S3 secret |
+| `MINIO_REGION` | `us-east-1` | Local S3 region |
+| `DETECTION_LAKEHOUSE_CATALOG_NAME` | `lakehouse` | REST catalog name |
+| `DETECTION_LAKEHOUSE_CATALOG_URI` | `http://127.0.0.1:8181` | REST catalog endpoint |
+| `DETECTION_LAKEHOUSE_WAREHOUSE` | `s3://lakehouse/warehouse` | Iceberg warehouse |
+| `DETECTION_LAKEHOUSE_NAMESPACE` | `lakehouse` | Iceberg namespace |
+| `DETECTION_LAKEHOUSE_TABLE` | `events_summary` | Iceberg table |
+| `DETECTION_LAKEHOUSE_S3_ENDPOINT` | `http://127.0.0.1:9000` | S3 endpoint |
+| `DETECTION_LAKEHOUSE_S3_ACCESS_KEY` | required | S3 access key; use the MinIO root user locally |
+| `DETECTION_LAKEHOUSE_S3_SECRET_KEY` | required | S3 secret; use the MinIO root password locally |
+| `DETECTION_LAKEHOUSE_S3_REGION` | `us-east-1` | S3 client region |
+| `DETECTION_LAKEHOUSE_S3_PATH_STYLE_ACCESS` | `true` | Path-style S3 addressing |
+| `DETECTION_LAKEHOUSE_WRITE_PARALLELISM` | `1` | Iceberg sink write parallelism, 1–8 |
+| `DAY8_TABLE` | `events_summary` | Smoke/verification table override |
+| `DAY8_CHECKPOINT_DIR` | temporary `/tmp` directory | Smoke checkpoint storage |
+| `DAY8_SMOKE_LOG` | `/tmp/day8-iceberg-smoke.log` | Smoke output log |
+| `DAY8_EXPECTED_*` | clean-fixture values | Verification expectations for repeat runs |
+
+The local MySQL, Redis, Kafka, MinIO, REST catalog, Trino, and Flink services
+have resource bounds in `compose.yaml`: MySQL 512 MiB / 1 CPU with a 128 MiB
+InnoDB buffer pool, Redis 128 MiB / 0.5 CPU with no disk persistence, Kafka
+768 MiB / 1 CPU with a 512 MiB heap and 24-hour / 512 MiB log retention, MinIO
+384 MiB / 0.5 CPU, REST catalog 512 MiB / 0.75 CPU, and Trino 1536 MiB / 1.5
+CPU. The Compose Flink profile adds a 1024 MiB JobManager and 1536 MiB
+TaskManager. These are local-development bounds, not production sizing.
 
 ### Kafka producer boundary
 
@@ -399,6 +476,27 @@ retry re-drive consumer, delay scheduler, tiered backoff family, or outbox. A
 future re-drive must republish the original bytes to the raw topic and increment
 `x-retry-count`. The consumer is disabled when persistence or Kafka is disabled,
 because its durable replay path requires MySQL.
+
+### Iceberg lakehouse boundary
+
+`LakehouseSink` appends the existing alert stream to
+`lakehouse.events_summary`. The table is Iceberg format v2, partitioned by
+`day(window_start)`, and uses Avro data files. The sink is configured with
+`DistributionMode.NONE`, no equality fields, and no upsert semantics.
+
+The Iceberg committer writes a snapshot when a Flink checkpoint completes. The
+snapshot summary carries `flink.max-committed-checkpoint-id`; a real checkpoint
+ID is the checkpoint evidence, while `9223372036854775807` is the end-of-input
+sentinel. The Day 8 smoke keeps its fixture source open and waits for a newer
+snapshot with a real checkpoint ID before cancelling, so the sink commit is
+checkpoint-scoped rather than end-of-input.
+
+This is not an end-to-end exactly-once claim. The smoke source is a fixture, not
+Kafka, and Kafka transactions still cover only the Kafka sink. The table is
+append-only: repeated runs duplicate rows, and no snapshot expiration or
+orphan-file cleanup is implemented. Trino 476 reads the table through the
+generated REST/S3 catalog for row-count, aggregate, `$snapshots`, `$files`, and
+historical-snapshot checks.
 
 ### Incident write circuit breaker
 
@@ -503,13 +601,18 @@ The version increment and the epoch are deliberately separate. A new version doe
 
 ```text
 .
-├── compose.yaml                    # db profile: MySQL + Redis; kafka profile: KRaft
+├── compose.yaml                    # db, kafka, flink, lake, and trino profiles
+├── deploy/
+│   ├── iceberg-rest/               # Writable local REST fixture image
+│   └── trino/                      # Catalog entrypoint and verification SQL
+├── scripts/                        # Day 8 smoke and Trino verification
 ├── services/ingestion-service/     # Java 21 service
 │   └── src/main/resources/db/migration/
+├── services/detection-engine/      # Flink 2.0 detection and Iceberg sink
 ├── tools/virtual-thread-benchmark/ # Standalone thread microbenchmark
 ├── tools/http-ingestion-benchmark/ # Bounded host-only Day 2 HTTP check
 ├── docs/
-│   ├── architecture/               # Day 2 through Day 6 design notes
+│   ├── architecture/               # Day 2 through Day 8 design notes
 │   ├── learning/                   # Walkthroughs and measurements
 │   ├── day-01-readiness.md
 │   └── project-status.md
@@ -526,13 +629,20 @@ The original Day 2 brief mentioned Spring Boot/MVC/Tomcat. The project deliberat
 - It avoids bringing a framework lifecycle into a project whose main learning goal is admission control, backpressure, and shutdown ordering.
 - It still uses virtual threads for HTTP request handling and platform threads for bounded processing.
 
-The Day 3 additions are deliberately explicit libraries (HikariCP, Flyway, MySQL Connector/J, Jedis), not a framework. Day 4 adds only the Resilience4j circuit-breaker module, Day 5 adds only `kafka-clients`, and Day 6 adds no new runtime dependency; there is still no Spring or application container.
+The Day 3 additions are deliberately explicit libraries (HikariCP, Flyway, MySQL Connector/J, Jedis), not a framework. Day 4 adds only the Resilience4j circuit-breaker module, Day 5 adds only `kafka-clients`, and Day 6 adds no new runtime dependency. Day 7/8 add Flink and Iceberg runtime dependencies for the detection/lakehouse jobs; the ingestion service still has no Spring or application container.
 
 ## Testing
 
 ```bash
 # Unit/default suite; MySQL/Redis integration classes report as skipped.
 mvn clean verify
+
+# Focused Day 8 detection/lakehouse unit tests; no live dependencies.
+mvn -pl services/detection-engine test
+
+# Day 8 bounded Iceberg smoke and Trino verification; starts local containers.
+scripts/day8-lakehouse-smoke.sh
+scripts/day8-trino-verify.sh
 
 # Focused Day 6 consumer tests; no live broker or MySQL is required.
 mvn -pl services/ingestion-service \
@@ -559,13 +669,11 @@ mvn -Dday3.it=true verify
 ./tools/virtual-thread-benchmark/run.sh
 ```
 
-The Day 6 default suite was **168 tests, 0 failures, 0 errors, 17 skipped**.
-The Day 5 default suite was **124 tests, 0 failures, 0 errors, 17 skipped**.
-The Day 4 default suite was **108 tests, 0 failures, 0 errors, 17 skipped**; with
-MySQL and Redis running it was **108 tests, 0 failures, 0 errors, 0 skipped**.
-The Day 3/4 MySQL/Redis regression was not rerun for Day 6; the live check used
-MySQL only and disabled Redis. Those results remain historical, not Day 6
-evidence.
+The Day 8 default suite was **199 tests, 0 failures, 0 errors, 17 skipped**
+(168 ingestion-service + 31 detection-engine). The historical Day 6 default
+suite was **168 tests, 0 failures, 0 errors, 17 skipped**; Day 5 was **124
+tests**, and Day 4 was **108 tests**. The Day 3/4 MySQL/Redis regression was not
+rerun for Day 8. Those results remain historical, not Day 8 evidence.
 
 Integration tests create uniquely named disposable MySQL databases and drop them afterward. Redis tests use database 15 and unique key prefixes; they do not flush the server. The 150/100 Day 3 test measured **186 ms** on the earlier host run, so it stayed inside the configured 1-second window. Concurrent distinct requests still admitted exactly 100 of 150.
 
@@ -578,10 +686,18 @@ No service load test, sustained test, crash/recovery test, network-partition
 test, or HA test was run for Day 6. The Day 5 live smoke was separately bounded
 to 3 records.
 
+The Day 8 smoke was bounded to one deterministic fixture per run. It verified
+the Iceberg sink's checkpoint commit and Trino reads of snapshots, files, current
+aggregates, and a historical snapshot. It did not run the Compose Flink cluster
+against Kafka, measure throughput or query latency, test snapshot expiration or
+orphan cleanup, or claim end-to-end exactly-once. The current table contains
+duplicate rows from two runs because the sink is append-only.
+
 ## Documentation
 
-- [Architecture: Day 6 bounded Kafka consumer](docs/architecture/day-06-kafka-consumer.md)
+- [Architecture: Day 8 Iceberg lakehouse and Trino verification](docs/architecture/day-08-iceberg-lakehouse.md)
 - [Architecture: Day 7 Flink anomaly detection](docs/architecture/day-07-flink-anomaly-detection.md)
+- [Architecture: Day 6 bounded Kafka consumer](docs/architecture/day-06-kafka-consumer.md)
 - [Architecture: Day 5 Kafka producer boundary](docs/architecture/day-05-kafka-producer.md)
 - [Architecture: Day 4 epoch fencing and circuit breaker](docs/architecture/day-04-resilience-epoch-fencing.md)
 - [Learning: Day 4](docs/learning/day-04.md)
@@ -596,4 +712,4 @@ to 3 records.
 
 ## What is intentionally absent
 
-The Day 6 consumer group exists, but the following remain future work: a retry **re-drive consumer**, delay scheduler, tiered retry families, outbox, and cross-system exactly-once claim. Day 7's Flink job uses Kafka transactions for `incidents.v1` only; it does not make MySQL or Redis exactly-once. Iceberg/Paimon, Trino, Qdrant, MongoDB, Cassandra, Kubernetes, a frontend, and LLM calls also remain future work. No app container, multi-instance deployment, replication, failover, HA, TLS, authentication, per-tenant authorization, or Prometheus/tracing is implemented. MySQL, Redis, and Kafka are single local containers on loopback. Event persistence and Kafka publishing are asynchronous behind the bounded queue; `202` is still only queue admission. Kafka idempotence covers producer retries, not repeated business events. Epoch fencing is database-enforced, but no distributed epoch issuer, leader election, or lease service exists. The incident write circuit breaker, Kafka producer, consumer, and Flink job are process-local.
+The Day 6 consumer group exists, but the following remain future work: a retry **re-drive consumer**, delay scheduler, tiered retry families, outbox, and cross-system exactly-once claim. Day 7's Flink job uses Kafka transactions for `incidents.v1` only; it does not make MySQL or Redis exactly-once. Day 8's Iceberg sink is append-only and checkpoint-committed; it does not make Kafka or MySQL exactly-once. Paimon, Fluss, Qdrant, MongoDB, Cassandra, Kubernetes, a frontend, and LLM calls remain future work. The Iceberg/Trino baseline exists, but snapshot expiration, orphan-file cleanup, Parquet/Hadoop runtime support, and an end-to-end Kafka -> Flink -> Iceberg exactly-once test do not. No app container, multi-instance deployment, replication, failover, HA, TLS, authentication, per-tenant authorization, or Prometheus/tracing is implemented. MySQL, Redis, and Kafka are single local containers on loopback; MinIO, the REST catalog, and Trino are single local containers too. Event persistence and Kafka publishing are asynchronous behind the bounded queue; `202` is still only queue admission. Kafka idempotence covers producer retries, not repeated business events. Epoch fencing is database-enforced, but no distributed epoch issuer, leader election, or lease service exists. The incident write circuit breaker, Kafka producer, consumer, Flink job, and Iceberg sink are process-local or single-node.

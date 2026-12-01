@@ -13,7 +13,7 @@
 
   <artifactId>detection-engine</artifactId>
   <name>detection-engine</name>
-  <description>Day 7 Flink 1.20 stateful event-time anomaly detection job</description>
+  <description>Day 8 Flink 2.0 anomaly detection job with an append-only Iceberg sink</description>
 
   <properties>
     <!-- Flink 2.0 supports Java 17 and Java 21. The platform services also
@@ -48,7 +48,22 @@
       <scope>provided</scope>
     </dependency>
 
-    <!-- This backend is not bundled in the Flink 1.20 distribution. It is
+    <!-- Flink table types are used only to hand RowData to the Iceberg sink.
+         The Flink distribution already contains the table API/runtime jars. -->
+    <dependency>
+      <groupId>org.apache.flink</groupId>
+      <artifactId>flink-table-api-java</artifactId>
+      <version>${flink.version}</version>
+      <scope>provided</scope>
+    </dependency>
+    <dependency>
+      <groupId>org.apache.flink</groupId>
+      <artifactId>flink-table-runtime</artifactId>
+      <version>${flink.version}</version>
+      <scope>provided</scope>
+    </dependency>
+
+    <!-- This backend is not bundled in the Flink distribution. It is
          shaded into the job jar so the Compose runtime can use managed
          EmbeddedRocksDBStateBackend without a second image. -->
     <dependency>
@@ -57,9 +72,8 @@
       <version>${flink.version}</version>
     </dependency>
 
-    <!-- KafkaSource/KafkaSink are not in the Flink distribution. The
-         connector is compiled against Flink 1.20; the root BOM keeps Kafka
-         clients on the platform's 3.9.0 version. -->
+    <!-- KafkaSource/KafkaSink are not in the Flink distribution. The root
+         properties keep the connector aligned with Flink 2.0. -->
     <dependency>
       <groupId>org.apache.flink</groupId>
       <artifactId>flink-connector-kafka</artifactId>
@@ -69,6 +83,25 @@
       <groupId>org.apache.flink</groupId>
       <artifactId>flink-connector-base</artifactId>
       <version>${flink.version}</version>
+    </dependency>
+
+    <!-- Self-contained Iceberg Flink 2.0 runtime. Iceberg 1.11.0 publishes
+         iceberg-flink-runtime-2.0 and its S3FileIO no longer requires Hadoop
+         classes, which are absent from the stock Flink image. -->
+    <dependency>
+      <groupId>org.apache.iceberg</groupId>
+      <artifactId>iceberg-flink-runtime-2.0</artifactId>
+      <version>${iceberg.version}</version>
+    </dependency>
+    <!-- The Iceberg runtime contains S3FileIO but not the AWS SDK classes.
+         This bundle supplies the SDK without adding a second S3 connector.
+         It is compile scope so the direct-Java smoke, which uses the compile
+         classpath to include provided Flink jars, sees the same classes that
+         are shaded into the job jar. -->
+    <dependency>
+      <groupId>org.apache.iceberg</groupId>
+      <artifactId>iceberg-aws-bundle</artifactId>
+      <version>${iceberg.version}</version>
     </dependency>
 
     <dependency>
@@ -143,6 +176,9 @@
                   <exclude>org.apache.flink:flink-metrics-core</exclude>
                   <exclude>org.apache.flink:flink-file-sink-common</exclude>
                   <exclude>org.apache.flink:flink-connector-files</exclude>
+                  <exclude>org.apache.flink:flink-table-api-java</exclude>
+                  <exclude>org.apache.flink:flink-table-common</exclude>
+                  <exclude>org.apache.flink:flink-table-runtime</exclude>
                   <exclude>org.apache.flink:flink-shaded-guava</exclude>
                   <exclude>org.slf4j:slf4j-api</exclude>
                 </excludes>

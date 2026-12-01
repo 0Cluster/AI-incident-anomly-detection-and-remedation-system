@@ -1,6 +1,9 @@
 package com.platform.detection;
 
 import com.platform.detection.config.DetectionConfig;
+import com.platform.detection.lakehouse.LakehouseConfig;
+import com.platform.detection.lakehouse.LakehouseSink;
+import com.platform.detection.lakehouse.LakehouseTable;
 import com.platform.detection.model.Event;
 import com.platform.detection.model.GroupingKey;
 import com.platform.detection.model.IncidentAlert;
@@ -31,7 +34,9 @@ import org.apache.flink.connector.kafka.source.enumerator.initializer.OffsetsIni
 import org.apache.kafka.clients.consumer.OffsetResetStrategy;
 import org.apache.flink.core.fs.Path;
 import org.apache.flink.streaming.api.environment.CheckpointConfig;
+import org.apache.flink.streaming.api.datastream.DataStream;
 import org.apache.flink.streaming.api.datastream.SingleOutputStreamOperator;
+import org.apache.iceberg.Table;
 import org.apache.flink.streaming.api.environment.StreamExecutionEnvironment;
 import org.apache.flink.streaming.api.functions.sink.filesystem.rollingpolicies.OnCheckpointRollingPolicy;
 import org.apache.flink.streaming.api.windowing.assigners.TumblingEventTimeWindows;
@@ -43,8 +48,9 @@ import java.util.Objects;
 import java.util.Properties;
 
 /**
- * Day 7 stateful anomaly detection job. The pipeline is intentionally small and
- * every operator has an explicit uid/name so checkpointed state can be resumed.
+ * Day 8 stateful anomaly detection job. The existing alert stream is published
+ * to Kafka and appended to the Iceberg {@code lakehouse.events_summary} table.
+ * Every operator has an explicit uid/name so checkpointed state can be resumed.
  */
 public final class DetectionJob {
 
@@ -58,14 +64,22 @@ public final class DetectionJob {
 
     public static void main(String[] args) throws Exception {
         DetectionConfig config = DetectionConfig.fromEnvironment();
+        LakehouseConfig lakehouseConfig = LakehouseConfig.fromEnvironment();
+        Table table = LakehouseTable.ensureTable(lakehouseConfig);
         StreamExecutionEnvironment env = StreamExecutionEnvironment.getExecutionEnvironment();
-        configure(env, config);
-        env.execute("day7-anomaly-detection");
+        configure(env, config, lakehouseConfig, table);
+        env.execute("day8-anomaly-detection");
     }
 
-    public static void configure(StreamExecutionEnvironment env, DetectionConfig config) {
+    public static void configure(
+            StreamExecutionEnvironment env,
+            DetectionConfig config,
+            LakehouseConfig lakehouseConfig,
+            Table table) {
         Objects.requireNonNull(env, "env must not be null");
         Objects.requireNonNull(config, "config must not be null");
+        Objects.requireNonNull(lakehouseConfig, "lakehouseConfig must not be null");
+        Objects.requireNonNull(table, "table must not be null");
 
         Configuration configuration = new Configuration();
         configuration.set(StateBackendOptions.STATE_BACKEND, "rocksdb");
@@ -124,7 +138,49 @@ public final class DetectionJob {
                 .name("invalid events -> events.dlq.v1")
                 .uid("invalid-events-to-dlq");
 
-        SingleOutputStreamOperator<IncidentAlert> alerts = parsed
+        SingleOutputStreamOperator<IncidentAlert> alerts = aggregateAlerts(parsed, config);
+
+        alerts.getSideOutput(LATE_EVENTS_TAG)
+                .sinkTo(createLateFileSink(config))
+                .name("late events -> local file sink")
+                .uid("late-events-to-local-file");
+
+        alerts.sinkTo(createIncidentSink(config))
+                .name("anomaly alerts -> incidents.v1")
+                .uid("anomaly-alerts-to-incidents");
+
+        LakehouseSink.append(alerts, lakehouseConfig, table)
+                .name("anomaly alerts -> lakehouse.events_summary")
+                .uid("anomaly-alerts-to-lakehouse");
+
+        LOG.info("detection job configured: bootstrapServers={} sourceTopic={} incidentsTopic={} "
+                        + "dlqTopic={} checkpointStorage={} sinkGuarantee={} "
+                        + "watermarkOutOfOrdernessMs={} sourceIdlenessMs={} parallelism={} "
+                        + "lakehouse={}.{} location={}",
+                config.kafkaBootstrapServers(),
+                config.sourceTopic(),
+                config.incidentsTopic(),
+                config.dlqTopic(),
+                config.checkpointStorage(),
+                config.sinkGuarantee(),
+                config.watermarkOutOfOrdernessMs(),
+                config.sourceIdlenessMs(),
+                config.sourceParallelism(),
+                lakehouseConfig.namespace(),
+                lakehouseConfig.table(),
+                table.location());
+    }
+
+    /**
+     * The event-time aggregation is shared by the Kafka production job and the
+     * bounded Iceberg smoke fixture so the fixture exercises the real alert
+     * contract rather than a hand-built row.
+     */
+    public static SingleOutputStreamOperator<IncidentAlert> aggregateAlerts(
+            DataStream<Event> parsed, DetectionConfig config) {
+        Objects.requireNonNull(parsed, "parsed must not be null");
+        Objects.requireNonNull(config, "config must not be null");
+        return parsed
                 .keyBy(event -> event.groupingKey())
                 .window(TumblingEventTimeWindows.of(Duration.ofMinutes(5)))
                 .allowedLateness(Duration.ZERO)
@@ -136,28 +192,6 @@ public final class DetectionJob {
                                 config.errorsPerMinuteThreshold()))
                 .name("five-minute event-time anomaly windows")
                 .uid("five-minute-anomaly-windows");
-
-        alerts.getSideOutput(LATE_EVENTS_TAG)
-                .sinkTo(createLateFileSink(config))
-                .name("late events -> local file sink")
-                .uid("late-events-to-local-file");
-
-        alerts.sinkTo(createIncidentSink(config))
-                .name("anomaly alerts -> incidents.v1")
-                .uid("anomaly-alerts-to-incidents");
-
-        LOG.info("detection job configured: bootstrapServers={} sourceTopic={} incidentsTopic={} "
-                        + "dlqTopic={} checkpointStorage={} sinkGuarantee={} "
-                        + "watermarkOutOfOrdernessMs={} sourceIdlenessMs={} parallelism={}",
-                config.kafkaBootstrapServers(),
-                config.sourceTopic(),
-                config.incidentsTopic(),
-                config.dlqTopic(),
-                config.checkpointStorage(),
-                config.sinkGuarantee(),
-                config.watermarkOutOfOrdernessMs(),
-                config.sourceIdlenessMs(),
-                config.sourceParallelism());
     }
 
     public static KafkaSink<IncidentAlert> createIncidentSink(DetectionConfig config) {
