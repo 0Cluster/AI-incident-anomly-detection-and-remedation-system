@@ -1,0 +1,44 @@
+{
+  "runbooks": [
+    {
+      "tenant_id": "tenant-alpha",
+      "runbook_id": "rb-payment-auth-001",
+      "version": 3,
+      "title": "Payment authorization failure response",
+      "source_uri": "file:///services/ai-analyst/data/runbooks/payment-auth.md",
+      "content": "# Payment authorization failure response\n\n## Symptoms\nCheckout requests report payment authorization failures. Customers may see charges rejected or cards declined even when the issuer approved a prior charge. The service emits `payment_authorization_failed` and `provider_timeout` signals.\n\n## Immediate checks\n1. Confirm the payment provider health page and the current authorization error ratio.\n2. Compare the current error rate with the previous 15-minute window.\n3. Check whether failures are concentrated in one card network, one region, or one checkout version.\nDo not retry a charge until the provider timeout and idempotency state are understood.\n\n## Mitigation\nIf the provider is timing out, enable the documented checkout retry queue only after confirming idempotency keys are present. Do not replay an authorization with a new idempotency key.\n\n## Escalation\nEscalate to payments on-call when the error ratio remains above 5 percent for two windows or when the provider reports a regional outage.\n"
+    },
+    {
+      "tenant_id": "tenant-alpha",
+      "runbook_id": "rb-kafka-lag-001",
+      "version": 2,
+      "title": "Kafka consumer lag response",
+      "source_uri": "file:///services/ai-analyst/data/runbooks/kafka-lag.md",
+      "content": "# Kafka consumer lag response\n\n## Symptoms\nConsumer group lag rises, event freshness drops, and the ingestion API still accepts writes. `kafka_consumer_lag` and `event_freshness_slo_breach` signals appear.\n\n## Immediate checks\n- Identify the lagging partition and consumer instance.\n- Check broker disk, network, and rebalance activity.\n- Confirm whether a poison event is causing repeated retries.\n\n## Mitigation\nScale consumers only after checking partition count and downstream database capacity. Do not skip offsets without a documented data-loss decision.\n\n## Escalation\nPage the streaming on-call if lag grows for three consecutive windows or the consumer group has no stable member.\n"
+    },
+    {
+      "tenant_id": "tenant-alpha",
+      "runbook_id": "rb-checkout-latency-001",
+      "version": 1,
+      "title": "Checkout latency investigation",
+      "source_uri": "file:///services/ai-analyst/data/runbooks/checkout-latency.md",
+      "content": "# Checkout latency investigation\n\n## Symptoms\nCheckout p95 latency rises while payment authorization success remains stable. The service reports `checkout_latency_high`.\n\n## Immediate checks\n- Compare checkout latency by region and dependency.\n- Check database connection pool saturation and lock waits.\n- Verify feature flag changes in the last hour.\n\n## Mitigation\nRoll back the most recent checkout feature flag if latency began within one deployment window. Do not increase pool size without database headroom.\n\n## Escalation\nEscalate to the checkout owner when p95 exceeds the SLO for two windows.\n"
+    },
+    {
+      "tenant_id": "tenant-beta",
+      "runbook_id": "rb-payment-auth-001",
+      "version": 1,
+      "title": "Beta payment authorization runbook",
+      "source_uri": "file:///services/ai-analyst/data/runbooks/beta-payment-auth.md",
+      "content": "# Beta payment authorization runbook\n\n## Symptoms\nBeta checkout reports card charges rejected with a beta-specific provider code.\n\n## Immediate checks\n- Confirm the beta provider sandbox status.\n- Check the beta merchant account configuration.\n\n## Mitigation\nDo not copy production payment credentials into beta. Use the beta secret store and rotate only through the documented process.\n"
+    },
+    {
+      "tenant_id": "tenant-beta",
+      "runbook_id": "rb-database-saturation-001",
+      "version": 1,
+      "title": "Database saturation response",
+      "source_uri": "file:///services/ai-analyst/data/runbooks/database-saturation.md",
+      "content": "# Database saturation response\n\n## Symptoms\nDatabase CPU, connection count, or lock waits exceed the local threshold. API latency rises.\n\n## Immediate checks\n- Identify the top wait event and the affected database.\n- Check connection pool saturation and slow query logs.\n\n## Mitigation\nReduce nonessential background work before changing pool limits.\n\n## Escalation\nPage the database on-call if writes are failing or replication lag is increasing.\n"
+    }
+  ]
+}

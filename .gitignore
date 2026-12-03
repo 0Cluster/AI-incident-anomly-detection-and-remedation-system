@@ -9,3 +9,11 @@ out/
 hs_err_pid*
 replay_pid*
 *.log
+__pycache__/
+*.py[cod]
+.venv/
+.mypy_cache/
+.pytest_cache/
+.ruff_cache/
+.coverage
+htmlcov/

@@ -5,9 +5,22 @@ name: capstone
 # KRaft broker for Day 5/6. The "flink" profile adds MinIO, the Iceberg REST
 # catalog and the Day 7/8 Flink cluster. The "trino" and "lake" profiles expose
 # the same Iceberg table to Trino without requiring Kafka/Flink to be running.
-# The broker auto-creates topics with 3 partitions and replication factor 1.
-# Credentials come from an untracked .env file; see .env.example.
+# The "ai" profile adds only Qdrant for the Day 11 AI analyst service; the
+# FastAPI app is host-run in this increment to keep the local memory footprint
+# small. Credentials come from an untracked .env file; see .env.example.
 services:
+  qdrant:
+    image: qdrant/qdrant:v1.20.3
+    profiles: ["ai"]
+    container_name: capstone-qdrant
+    restart: "no"
+    ports:
+      - "127.0.0.1:6333:6333"
+    volumes:
+      - capstone-qdrant-data:/qdrant/storage
+    mem_limit: 512m
+    cpus: 0.5
+
   mysql:
     image: mysql:8.0.40
     profiles: ["db"]
@@ -316,3 +329,4 @@ volumes:
   capstone-flink-state:
   capstone-minio-data:
   capstone-iceberg-catalog:
+  capstone-qdrant-data:

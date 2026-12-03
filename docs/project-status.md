@@ -1,12 +1,126 @@
 # Project Status
 
-**Snapshot date:** 2026-12-01
-**Current increment:** Day 8 — append-only Apache Iceberg sink and Trino verification
-**Overall status:** Day 8 is implemented and verified with a bounded local Flink MiniCluster, MinIO, the local `apache/iceberg-rest-fixture:1.10.1` catalog, and Trino 476. Day 7's Flink 2.0 job remains documented in its architecture note; Day 6's Kafka consumer evidence remains historical and unchanged below. Retry re-drive, incident correlation, AI, and the Rust engine remain planned.
+**Snapshot date:** 2026-12-03
+**Current increment:** Day 11 — Project A AI analyst vertical slice
+**Overall status:** Day 11 is implemented and verified offline with the deterministic mock LLM, a live local Qdrant `v1.20.3`, and a live local Redis `7.4.2-alpine` for the optional quota integration. The hosted OpenAI-compatible provider and embedding adapters are implemented and tested against `httpx.MockTransport`, but no hosted request was run without credentials. Day 8 remains verified historically; incident correlation, the Rust LSM engine, retry re-drive, and production hardening remain planned.
 
-This file separates what was actually verified from what is planned or unverified. Do not read a planned feature as implemented. The Day 8 live smoke and Trino verification were run on 2026-12-01. The Day 6 live smoke and 168-test suite below are historical.
+This file separates what was actually verified from what is planned or unverified. Do not read a planned feature as implemented. The Day 11 live smoke and tests were run on 2026-12-03. The Day 8 live smoke and the Day 6 live smoke are historical and unchanged below.
 
-## Day 8 (current)
+## Day 11 (current)
+
+### What changed
+
+- Added `services/ai-analyst/`, a Python 3.11+ FastAPI service using Pydantic
+  v2, `qdrant-client` 1.20.0, `redis-py` 8.2.0, and `uv`.
+- Added `POST /v1/incidents/analyze`, authenticated with a configured bearer
+  token and mapped to a trusted tenant. A body-level `tenant_id` is rejected by
+  the request model rather than ignored.
+- Added Qdrant dense + BM25 retrieval with tenant/current filters on both
+  prefetch branches, Query API RRF, a deterministic client-side RRF fallback,
+  and grouping to at most three distinct runbooks.
+- Added heading/section ingestion with bounded chunks and overlap, stable
+  UUIDv5 IDs, required payload metadata, a scored BM25 index, and two-phase
+  idempotent version replacement with same-version conflict detection.
+- Added bounded context assembly with source IDs, escaped untrusted-evidence
+  delimiters, prompt/output budgets, and a no-invented-telemetry policy.
+- Added a provider protocol, deterministic offline mock, and one hosted
+  OpenAI-compatible adapter with streaming, timeouts, bounded output, error
+  mapping, and usage support.
+- Added SSE `meta`, `token`, `usage`, `done`, and safe `error` events; request
+  IDs; actual/estimated/unknown usage; configured price estimates; client
+  disconnect handling; upstream stream closure; and semaphore release.
+- Added optional in-memory and atomic Redis quota adapters. Quota is disabled
+  by default and the Redis balance is not auto-provisioned.
+- Added structured redacted telemetry, `/healthz`, `/readyz`, and `/metrics`.
+- Added an isolated Compose `ai` profile with only Qdrant; the FastAPI app is
+  host-run for this low-memory increment.
+
+### Verification environment
+
+```text
+Python 3.14.8 (project requires >=3.11)
+uv with committed uv.lock
+FastAPI 0.165.0
+Pydantic 2.14.4
+qdrant-client 1.20.0
+Qdrant qdrant/qdrant:v1.20.3
+Redis redis:7.4.2-alpine
+mock LLM provider
+```
+
+### Commands and results
+
+```bash
+cd services/ai-analyst
+uv sync --extra dev
+uv run ruff format --check .
+uv run ruff check .
+uv run mypy ai_analyst
+uv run pytest -q
+```
+
+Observed:
+
+```text
+ruff format --check: PASS
+ruff check: PASS
+mypy: PASS (24 source files)
+pytest: 80 passed, 1 warning, 0 failures, 0 skipped
+```
+
+The 80 tests include 4 live integration tests while Qdrant and Redis were
+running: Qdrant idempotent ingestion/version replacement, tenant-scoped hybrid
+retrieval and distinct-runbook grouping, collection dimension mismatch, and
+atomic Redis quota reserve/settle/refund. The remaining tests are offline.
+
+A real host-run `curl -N` smoke against Qdrant and the mock provider returned:
+
+```text
+meta: 1 event
+token: 31 events
+usage: 1 event
+done: 1 event
+retrieval_mode=hybrid, degraded=false
+sources: rb-payment-auth-001 v3, rb-kafka-lag-001 v2,
+         rb-checkout-latency-001 v1
+usage.status=estimated, usage.source=preflight_estimate
+usage.request_id matches meta.request_id and done.request_id
+cost_status=not_configured
+done.citations=["S1"] (only the source actually cited in the generated text)
+```
+
+Qdrant was started with `docker compose --profile ai up -d qdrant` and
+`/readyz` returned `all shards are ready`. Redis was started separately as a
+local test container; it is not required by the default path and is not part of
+the `ai` Compose profile.
+
+### Explicitly not run
+
+- Hosted OpenAI-compatible LLM calls: **NOT RUN**, no credentials.
+- Hosted OpenAI-compatible embedding calls: **NOT RUN**, no credentials.
+- Groq calls: **NOT RUN**, no credentials.
+- A production load/benchmark or semantic retrieval-quality evaluation:
+  **NOT RUN**. The hash embedding is lexical, not a semantic model.
+- Day 9 incident correlation, Kafka/MySQL/lakehouse diagnostic tools, AIRS,
+  ReAct/MCP, autonomous remediation, semantic caching, cross-encoder reranking,
+  and the Rust LSM engine: not implemented in this increment.
+
+### Limitations
+
+- The app is host-run, single-process, and uses one local bearer token mapped
+  to one tenant. It is not a production identity, TLS, HA, or multi-worker
+  deployment.
+- The default hash embedding is deterministic and lexical. It is not a learned
+  semantic embedding and does not support a retrieval-quality claim.
+- The Redis quota adapter is atomic and tested, but disabled by default and has
+  no balance-provisioning workflow. The in-memory backend is single-process.
+- Qdrant and Redis are local single containers. Qdrant data uses a named
+  Compose volume; Redis persistence and production operations are out of scope.
+- Full details and the acceptance matrix are in
+  [docs/architecture/day-11-ai-analyst.md](architecture/day-11-ai-analyst.md)
+  and [services/ai-analyst/README.md](../services/ai-analyst/README.md).
+
+## Day 8 (historical)
 
 Environment:
 
@@ -707,10 +821,10 @@ remains a correctness observation, not a throughput claim.
 | Iceberg lakehouse | Day 8 alert sink | Implemented for `lakehouse.events_summary`; append-only, Avro, local REST catalog |
 | Paimon lakehouse | Not implemented | Stretch comparison only |
 | Trino queries | Day 8 verification | Read-only snapshot/files/count/historical checks; no performance benchmark |
-| Qdrant retrieval | Not implemented | Planned |
-| Groq/LLM investigation | Not implemented | Planned |
+| Qdrant retrieval | Day 11 | Implemented for tenant-scoped runbook evidence with dense + BM25/RRF; local single Qdrant |
+| Groq/LLM investigation | Day 11 | Deterministic mock verified; OpenAI-compatible hosted adapter implemented but NOT RUN without credentials |
 | HA/multi-instance deployment | Not implemented | Single local dependencies |
-| Authentication/TLS | Not implemented | Internal-only writer |
+| Authentication/TLS | Not implemented | Day 11 has a local bearer token only; no production identity provider or TLS |
 | Prometheus/tracing | Not implemented | JSON metrics only |
 | Rust LSM engine | Not implemented | Separate future project |
 

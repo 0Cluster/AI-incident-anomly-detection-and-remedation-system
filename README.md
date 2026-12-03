@@ -5,7 +5,7 @@ A 15-day capstone monorepo with two resume projects:
 1. **Distributed AI incident platform**: event ingestion, incident persistence, lakehouse analytics, and an AI-assisted investigation workflow.
 2. **Rust LSM-tree key-value engine**: a storage engine written from first principles.
 
-The repository is built in small, verifiable increments. The current increment is **Day 8: an append-only Apache Iceberg sink for the Day 7 alert stream, with MinIO, a local REST catalog, and Trino verification**. Day 7's Flink 2.0 stateful anomaly detection job and Day 6's bounded Kafka consumer remain in the repository.
+The repository is built in small, verifiable increments. The current increment is **Day 11: the Project A AI analyst vertical slice**, with tenant-scoped Qdrant dense + BM25 runbook retrieval, RRF fusion, bounded grounded context, and SSE streaming through a mock or hosted OpenAI-compatible provider. Day 8's Iceberg/Trino baseline, Day 7's Flink job, and Day 6's bounded Kafka consumer remain in the repository. The Rust LSM engine work is deferred.
 
 > **202 still means queued only.** A worker may persist accepted events to MySQL and publish them to Kafka after the response, but `202` does not wait for either the database commit or a broker acknowledgement. A crash can still lose an accepted-but-unprocessed event. There is no outbox or exactly-once claim.
 >
@@ -22,49 +22,95 @@ The repository is built in small, verifiable increments. The current increment i
 > **The Day 8 table is append-only.** There is no primary key, equality field, upsert, merge, or deduplication. Re-running the fixture appends duplicate alert rows and doubles the aggregate sums.
 >
 > **The local REST catalog is a development fixture.** It is not a production catalog service, and the server is 1.10.1 while the client/runtime is 1.11.0. No snapshot expiration, orphan-file deletion, HA, TLS, or authentication is implemented for this slice.
+>
+> **The Day 11 AI analyst is a local read-only slice.** Tenant identity comes from a single configured bearer token, not a production identity provider. The default path uses a deterministic mock LLM and lexical hash embeddings; the hosted OpenAI-compatible adapters were not exercised without credentials. The service does not execute tools, query Kafka/MySQL/lakehouse telemetry, remediate systems, or claim production retrieval quality.
 
 ## Current status
 
-Day 8 was verified on 2026-12-01 with Java 21.0.12.1, Maven 3.10.0, Flink
-2.0.0, Iceberg 1.11.0, the `apache/iceberg-rest-fixture:1.10.1` REST catalog,
-MinIO `RELEASE.2025-10-15T17-29-55Z`, and Trino 476:
+Day 11 was verified on 2026-12-03 with Python 3.14.8, FastAPI 0.165.0,
+Pydantic 2.14.4, `qdrant-client` 1.20.0, Qdrant `v1.20.3`, and Redis
+`7.4.2-alpine` for the optional quota integration:
 
-- `mvn clean verify`: **ingestion-service 168 tests, 0 failures, 0 errors,
-  17 skipped; detection-engine 31 tests, 0 failures, 0 errors**. `BUILD
-  SUCCESS`.
-- The shaded detection jar is about 170 MiB and contains the Iceberg runtime,
-  REST catalog, `S3FileIO`, and AWS SDK classes. Flink core/table API artifacts
-  are provided by the Flink image; Kafka connector and RocksDB classes are
-  bundled.
-- A bounded local Flink MiniCluster smoke wrote the Day 7 alert stream to
-  `lakehouse.events_summary` through the REST catalog. Snapshot
-  `4773087280978265476` was an earlier end-of-input commit (2 rows, 1 Avro
-  file); snapshot `4327753570220745749` was committed by Flink checkpoint `1`
-  with parent `4773087280978265476`, 2 added rows, 4 total rows, and 2 Avro
-  files.
-- Trino 476 passed: 2 append snapshots, latest checkpoint ID `1`, 2 Avro
-  files / 4 records, current rows=4 distinct_alerts=2 total_count=1040
-  error_count=1040, and per-rule `ERROR_RATIO=2`, `ERROR_RATE=2` with
-  total=260, errors=260, ratio=1.0, rate=52.0. A historical read pinned to
-  snapshot `4773087280978265476` returned 2 rows / 520 / 520.
-- The first snapshot is not checkpoint evidence; it is retained to show the
-  end-of-input sentinel and append-only history. The second snapshot verifies
-  the sink's checkpoint commit. The smoke source is a fixture, so no
-  end-to-end Kafka-to-Iceberg exactly-once claim is made.
-- The REST fixture server is 1.10.1 while the client/runtime is 1.11.0. The
-  operations used by this slice worked, but this is not a supported production
-  version matrix. Avro data files are used because the stock Flink image lacks
-  Hadoop classes; Parquet was not verified in this environment.
-- Full details and limitations are in
-  [docs/architecture/day-08-iceberg-lakehouse.md](docs/architecture/day-08-iceberg-lakehouse.md).
+- `uv run ruff format --check .`: **PASS**.
+- `uv run ruff check .`: **PASS**.
+- `uv run mypy ai_analyst`: **PASS**, 24 source files.
+- `uv run pytest -q`: **80 passed, 0 failures, 0 skipped** while Qdrant and
+  Redis were running. The 4 integration tests cover Qdrant idempotent
+  ingestion/version replacement, tenant-scoped hybrid retrieval, dimension
+  mismatch, and atomic Redis quota reservation/settlement.
+- A real `curl -N` mock-provider smoke returned ordered `meta`, 31 `token`,
+  `usage`, and `done` SSE events. The retrieval mode was `hybrid` with
+  `degraded=false`; the three distinct sources were
+  `rb-payment-auth-001` v3, `rb-kafka-lag-001` v2, and
+  `rb-checkout-latency-001` v1. The done event cited only `S1`, the source
+  actually cited in the generated text. Usage was correctly labelled
+  `estimated` because the mock provider did not report provider usage; cost was
+  `not_configured`, and `usage.request_id` matched `meta` and `done`.
+- Hosted OpenAI-compatible LLM and embedding calls were **NOT RUN** because no
+  credentials were available. The adapters and their error mapping are tested
+  with `httpx.MockTransport` only.
+- Full details, limits, and the acceptance matrix are in
+  [docs/architecture/day-11-ai-analyst.md](docs/architecture/day-11-ai-analyst.md)
+  and [services/ai-analyst/README.md](services/ai-analyst/README.md).
 
-Day 7's Flink 2.0 migration is documented in its architecture note; Day 6's
-consumer evidence remains in [docs/project-status.md](docs/project-status.md)
-and its architecture note. No Day 6 live smoke was rerun for Day 8.
+Day 8 remains verified historically with Java 21.0.12.1, Maven 3.10.0, Flink
+2.0.0, Iceberg 1.11.0, the `apache/iceberg-rest-fixture:1.10.1` catalog, MinIO
+`RELEASE.2025-10-15T17-29-55Z`, and Trino 476. The recorded `mvn clean verify`
+result was ingestion-service 168 tests (17 skipped) and detection-engine 31
+tests, with 0 failures/errors. The bounded MiniCluster smoke and Trino
+verification remain in
+[docs/architecture/day-08-iceberg-lakehouse.md](docs/architecture/day-08-iceberg-lakehouse.md)
+and [docs/project-status.md](docs/project-status.md); they were not rerun for
+Day 11.
 
 ## Quick start
 
-Requirements: JDK 21, Maven 3.10+, Docker Compose (or Podman with a Compose provider), and the local images named in [compose.yaml](compose.yaml).
+Requirements: JDK 21, Maven 3.10+, Docker Compose (or Podman with a Compose provider), and the local images named in [compose.yaml](compose.yaml). The Day 11 AI analyst additionally needs Python 3.11+ and [`uv`](https://docs.astral.sh/uv/).
+
+### Day 11 AI analyst smoke (Qdrant + mock LLM)
+
+The `ai` profile starts only Qdrant. The FastAPI app is host-run to keep the
+local memory footprint small; Kafka, Flink, MySQL, MinIO, and Trino are not
+required for this smoke.
+
+```bash
+test -f .env || cp .env.example .env
+docker compose --profile ai up -d qdrant
+curl -fsS http://127.0.0.1:6333/readyz
+
+cd services/ai-analyst
+uv sync --extra dev
+export AI_ANALYST_AUTH_TOKEN="replace-with-at-least-16-character-local-token"
+export AI_ANALYST_AUTH_TENANT="tenant-alpha"
+export AI_ANALYST_QDRANT_URL="http://127.0.0.1:6333"
+export AI_ANALYST_QDRANT_COLLECTION="runbook_chunks_v1"
+export AI_ANALYST_EMBEDDING_PROVIDER="hash"
+export AI_ANALYST_EMBEDDING_MODEL="local-hash-v1"
+export AI_ANALYST_EMBEDDING_DIMENSION="256"
+export AI_ANALYST_LLM_PROVIDER="mock"
+export AI_ANALYST_LLM_MODEL="mock-grounded-v1"
+
+uv run python -m ai_analyst.ingest --dry-run
+uv run python -m ai_analyst.ingest
+uv run uvicorn ai_analyst.main:app --host 127.0.0.1 --port 8080
+```
+
+In a second shell, export the same token and stream a request with `curl -N`:
+
+```bash
+export AI_ANALYST_AUTH_TOKEN="replace-with-at-least-16-character-local-token"
+curl -N -sS -X POST http://127.0.0.1:8080/v1/incidents/analyze \
+  -H "Authorization: Bearer ${AI_ANALYST_AUTH_TOKEN}" \
+  -H "Content-Type: application/json" \
+  -d '{"incident_id":"inc-local-001","title":"Payment authorization failures","summary":"Checkout requests are failing with payment authorization errors and provider timeouts.","severity":"high","service":"checkout","event_type":"payment_authorization_failed","signals":["provider_timeout","checkout_error_rate"]}'
+```
+
+The response is SSE: `meta`, zero or more `token` events, `usage`, then `done`,
+or a safe `error` after headers. The default path is offline and deterministic.
+Hosted OpenAI-compatible adapters are configured through environment variables
+and were not run without credentials. Full configuration, ingestion semantics,
+limits, and test commands are in
+[services/ai-analyst/README.md](services/ai-analyst/README.md).
 
 ### Day 8 Iceberg + Trino smoke
 
@@ -370,13 +416,46 @@ logged.
 | `DAY8_SMOKE_LOG` | `/tmp/day8-iceberg-smoke.log` | Smoke output log |
 | `DAY8_EXPECTED_*` | clean-fixture values | Verification expectations for repeat runs |
 
-The local MySQL, Redis, Kafka, MinIO, REST catalog, Trino, and Flink services
-have resource bounds in `compose.yaml`: MySQL 512 MiB / 1 CPU with a 128 MiB
-InnoDB buffer pool, Redis 128 MiB / 0.5 CPU with no disk persistence, Kafka
-768 MiB / 1 CPU with a 512 MiB heap and 24-hour / 512 MiB log retention, MinIO
-384 MiB / 0.5 CPU, REST catalog 512 MiB / 0.75 CPU, and Trino 1536 MiB / 1.5
-CPU. The Compose Flink profile adds a 1024 MiB JobManager and 1536 MiB
-TaskManager. These are local-development bounds, not production sizing.
+### Day 11 AI analyst configuration
+
+The AI analyst reads `AI_ANALYST_*` environment variables. It does not
+auto-load the repository `.env`; export the values explicitly or source your
+own environment. The default hash embedding and mock LLM run offline. See
+[services/ai-analyst/README.md](services/ai-analyst/README.md) and
+[.env.example](.env.example) for the full template.
+
+| Environment variable | Default | Meaning |
+|---|---:|---|
+| `AI_ANALYST_AUTH_TOKEN` | required for API | Local bearer token, at least 16 characters |
+| `AI_ANALYST_AUTH_TENANT` | `local-tenant` | Tenant mapped to that token |
+| `AI_ANALYST_QDRANT_URL` | `http://127.0.0.1:6333` | Qdrant endpoint |
+| `AI_ANALYST_QDRANT_COLLECTION` | `runbook_chunks_v1` | Named collection |
+| `AI_ANALYST_EMBEDDING_PROVIDER` | `hash` | `hash` or `openai_compatible` |
+| `AI_ANALYST_EMBEDDING_MODEL` | `local-hash-v1` | Stored in collection metadata |
+| `AI_ANALYST_EMBEDDING_DIMENSION` | `256` | Must match vectors and metadata |
+| `AI_ANALYST_LLM_PROVIDER` | `mock` | `mock` or `openai_compatible` |
+| `AI_ANALYST_LLM_MODEL` | `mock-grounded-v1` | Provider model ID |
+| `AI_ANALYST_MAX_CONTEXT_TOKENS` | `2400` | Prompt budget |
+| `AI_ANALYST_MAX_OUTPUT_TOKENS` | `512` | Output reserve and bound |
+| `AI_ANALYST_MAX_TOTAL_TOKENS` | `4096` | Context + output validation |
+| `AI_ANALYST_PROMPT_OVERHEAD_TOKENS` | `300` | Reserve held back from evidence |
+| `AI_ANALYST_REQUEST_TIMEOUT_SECONDS` | `90` | Pre-header and stream deadline |
+| `AI_ANALYST_MAX_REQUEST_BYTES` | `65536` | Request body bound |
+| `AI_ANALYST_RETRIEVAL_CANDIDATE_LIMIT` | `30` | Per-branch candidate pool |
+| `AI_ANALYST_RETRIEVAL_TOP_K` | `3` | Distinct runbooks returned |
+| `AI_ANALYST_PROVIDER_MAX_CONCURRENCY` | `4` | In-process provider semaphore |
+| `AI_ANALYST_PROVIDER_QUEUE_WAIT_SECONDS` | `2` | Queue wait before `provider_busy` |
+| `AI_ANALYST_QUOTA_ENABLED` | `false` | Optional token quota |
+| `AI_ANALYST_QUOTA_BACKEND` | `memory` | `memory` or `redis` when enabled |
+
+The local MySQL, Redis, Kafka, MinIO, REST catalog, Trino, Flink, and Qdrant
+services have resource bounds in `compose.yaml`: MySQL 512 MiB / 1 CPU with a
+128 MiB InnoDB buffer pool, Redis 128 MiB / 0.5 CPU with no disk persistence,
+Kafka 768 MiB / 1 CPU with a 512 MiB heap and 24-hour / 512 MiB log retention,
+MinIO 384 MiB / 0.5 CPU, REST catalog 512 MiB / 0.75 CPU, Trino 1536 MiB / 1.5
+CPU, and Qdrant 512 MiB / 0.5 CPU. The Compose Flink profile adds a 1024 MiB
+JobManager and 1536 MiB TaskManager. These are local-development bounds, not
+production sizing.
 
 ### Kafka producer boundary
 
@@ -601,7 +680,7 @@ The version increment and the epoch are deliberately separate. A new version doe
 
 ```text
 .
-├── compose.yaml                    # db, kafka, flink, lake, and trino profiles
+├── compose.yaml                    # db, kafka, flink, lake, trino, and ai profiles
 ├── deploy/
 │   ├── iceberg-rest/               # Writable local REST fixture image
 │   └── trino/                      # Catalog entrypoint and verification SQL
@@ -609,10 +688,14 @@ The version increment and the epoch are deliberately separate. A new version doe
 ├── services/ingestion-service/     # Java 21 service
 │   └── src/main/resources/db/migration/
 ├── services/detection-engine/      # Flink 2.0 detection and Iceberg sink
+├── services/ai-analyst/            # Day 11 FastAPI AI analyst slice
+│   ├── ai_analyst/                 # API, retrieval, context, providers, quota
+│   ├── data/runbooks/              # Tenant-scoped local corpus
+│   └── tests/                      # Offline and live integration tests
 ├── tools/virtual-thread-benchmark/ # Standalone thread microbenchmark
 ├── tools/http-ingestion-benchmark/ # Bounded host-only Day 2 HTTP check
 ├── docs/
-│   ├── architecture/               # Day 2 through Day 8 design notes
+│   ├── architecture/               # Day 2 through Day 11 design notes
 │   ├── learning/                   # Walkthroughs and measurements
 │   ├── day-01-readiness.md
 │   └── project-status.md
@@ -667,7 +750,29 @@ mvn -Dday3.it=true verify
 
 # Historical thread microbenchmark.
 ./tools/virtual-thread-benchmark/run.sh
+
+# Day 11 AI analyst checks (offline by default).
+cd services/ai-analyst
+uv run ruff format --check .
+uv run ruff check .
+uv run mypy ai_analyst
+uv run pytest -q
+
+# Day 11 live integration tests; start only Qdrant, plus Redis if testing quota.
+cd ../..
+docker compose --profile ai up -d qdrant
+# Optional: start Redis separately for tests/integration/test_redis_quota.py.
+cd services/ai-analyst
+uv run pytest -q -m integration
 ```
+
+The Day 11 suite was **80 passed, 0 failures, 0 skipped** while Qdrant
+`v1.20.3` and Redis `7.4.2-alpine` were running. Four tests were live
+integration tests; the rest were offline. A host-run mock-provider `curl -N`
+smoke returned ordered `meta`, 31 `token`, `usage`, and `done` events with
+`retrieval_mode=hybrid`, `degraded=false`, three distinct runbook sources, and
+`usage.status=estimated`. Hosted provider/embedding calls were **NOT RUN**
+without credentials.
 
 The Day 8 default suite was **199 tests, 0 failures, 0 errors, 17 skipped**
 (168 ingestion-service + 31 detection-engine). The historical Day 6 default
@@ -695,6 +800,8 @@ duplicate rows from two runs because the sink is append-only.
 
 ## Documentation
 
+- [Architecture: Day 11 AI analyst vertical slice](docs/architecture/day-11-ai-analyst.md)
+- [AI analyst service README](services/ai-analyst/README.md)
 - [Architecture: Day 8 Iceberg lakehouse and Trino verification](docs/architecture/day-08-iceberg-lakehouse.md)
 - [Architecture: Day 7 Flink anomaly detection](docs/architecture/day-07-flink-anomaly-detection.md)
 - [Architecture: Day 6 bounded Kafka consumer](docs/architecture/day-06-kafka-consumer.md)
@@ -712,4 +819,4 @@ duplicate rows from two runs because the sink is append-only.
 
 ## What is intentionally absent
 
-The Day 6 consumer group exists, but the following remain future work: a retry **re-drive consumer**, delay scheduler, tiered retry families, outbox, and cross-system exactly-once claim. Day 7's Flink job uses Kafka transactions for `incidents.v1` only; it does not make MySQL or Redis exactly-once. Day 8's Iceberg sink is append-only and checkpoint-committed; it does not make Kafka or MySQL exactly-once. Paimon, Fluss, Qdrant, MongoDB, Cassandra, Kubernetes, a frontend, and LLM calls remain future work. The Iceberg/Trino baseline exists, but snapshot expiration, orphan-file cleanup, Parquet/Hadoop runtime support, and an end-to-end Kafka -> Flink -> Iceberg exactly-once test do not. No app container, multi-instance deployment, replication, failover, HA, TLS, authentication, per-tenant authorization, or Prometheus/tracing is implemented. MySQL, Redis, and Kafka are single local containers on loopback; MinIO, the REST catalog, and Trino are single local containers too. Event persistence and Kafka publishing are asynchronous behind the bounded queue; `202` is still only queue admission. Kafka idempotence covers producer retries, not repeated business events. Epoch fencing is database-enforced, but no distributed epoch issuer, leader election, or lease service exists. The incident write circuit breaker, Kafka producer, consumer, Flink job, and Iceberg sink are process-local or single-node.
+The Day 6 consumer group exists, but the following remain future work: a retry **re-drive consumer**, delay scheduler, tiered retry families, outbox, and cross-system exactly-once claim. Day 7's Flink job uses Kafka transactions for `incidents.v1` only; it does not make MySQL or Redis exactly-once. Day 8's Iceberg sink is append-only and checkpoint-committed; it does not make Kafka or MySQL exactly-once. Day 11 adds tenant-scoped Qdrant runbook retrieval and a mock/hosted LLM adapter, but not incident correlation, tool execution, autonomous remediation, AIRS, ReAct/MCP, semantic caching, cross-encoder reranking, or a heavy local embedding model. The default hash embedding is lexical; no retrieval-quality or benchmark claim is made. The hosted OpenAI-compatible adapters were not exercised without credentials. The Iceberg/Trino baseline exists, but snapshot expiration, orphan-file cleanup, Parquet/Hadoop runtime support, and an end-to-end Kafka -> Flink -> Iceberg exactly-once test do not. No production app container, multi-instance deployment, replication, failover, HA, TLS, production identity provider, per-tenant authorization beyond the single configured token, or Prometheus/tracing is implemented. MySQL, Redis, Kafka, MinIO, the REST catalog, Trino, and Qdrant are single local containers on loopback. Event persistence and Kafka publishing are asynchronous behind the bounded queue; `202` is still only queue admission. Kafka idempotence covers producer retries, not repeated business events. Epoch fencing is database-enforced, but no distributed epoch issuer, leader election, or lease service exists. The incident write circuit breaker, Kafka producer, consumer, Flink job, Iceberg sink, and AI analyst are process-local or single-node.

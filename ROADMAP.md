@@ -22,15 +22,47 @@ This is a scope-control plan, not a promise that every stretch item will fit. Co
 | 6 | Resilient transport consumer | Bounded Kafka consumer, manual next-offset commits, idempotent MySQL replay, retry/DLQ handoff, cooperative rebalance, bounded shutdown | **Done** |
 | 7 | Stream anomaly detection | Flink 2.0 stateful job, event-time windows, RocksDB checkpoints, structured alerts | **Done** |
 | 8 | Lakehouse baseline and query | Append-only Iceberg sink through the local REST catalog and MinIO; Trino snapshot/files/count/historical verification | **Done** |
-| 9 | Incident correlation and AI investigation | Correlate events into incident candidates with explainable rules and timestamps; Groq-backed investigation plus offline mock fallback | Planned |
-| 10 | Retrieval | Qdrant-backed evidence retrieval; grounding and citation of retrieved artifacts | Planned |
-| 11 | Rust LSM engine I | Memtable, WAL, basic put/get/delete, recovery tests | Planned |
+| 9 | Incident correlation and AI investigation | Correlate events into incident candidates with explainable rules and timestamps; hosted investigation plus offline mock fallback | Correlation **planned**; AI analyst slice delivered under Day 11 |
+| 10 | Retrieval | Qdrant-backed evidence retrieval; grounding and citation of retrieved artifacts | **Done** — dense + BM25/RRF runbook evidence retrieval |
+| 11 | Rust LSM engine I | Memtable, WAL, basic put/get/delete, recovery tests | **Deferred** — Project A AI analyst slice implemented instead |
 | 12 | Rust LSM engine II | SSTable flush, read path, compaction and benchmark harness | Planned |
 | 13 | Hardening | Metrics/tracing, request IDs, auth/TLS decision, load and failure tests | Planned |
 | 14 | Performance and reports | Service load test; guarded vs fast AI report modes measured separately; documented trade-offs | Planned |
 | 15 | Integration and final review | End-to-end demo: ingestion to incident to investigation; reproducible setup, benchmark evidence, limitations, interview narrative | Planned |
 
-## Current increment: Day 8 (Done)
+## Current increment: Day 11 (Done)
+
+Day 11 implements the Project A AI analyst vertical slice in
+`services/ai-analyst/`. It authenticates a request, derives the tenant from the
+trusted bearer token, retrieves up to three distinct runbooks from Qdrant using
+dense + BM25 prefetch with RRF and tenant filters, assembles a bounded
+source-attributed prompt, and streams a grounded answer over SSE through a
+configurable provider.
+
+Evidence:
+
+- `uv run ruff format --check .`, `uv run ruff check .`, and
+  `uv run mypy ai_analyst`: PASS (24 source files).
+- `uv run pytest -q`: 80 passed, 0 failures, 0 skipped while Qdrant
+  `v1.20.3` and Redis `7.4.2-alpine` were running. Four tests are live
+  integration tests; the rest are offline.
+- A host-run `curl -N` smoke with the deterministic mock provider returned
+  `meta`, 31 `token`, `usage`, and `done` events. Retrieval was
+  `hybrid`/`degraded=false`, the three sources were distinct runbooks, usage
+  was labelled `estimated` with cost `not_configured`, and `done.citations`
+  contained only `S1`, the source actually cited.
+- Hosted OpenAI-compatible LLM/embedding calls were **NOT RUN** without
+  credentials. They are implemented and tested with `httpx.MockTransport`.
+- The optional Redis quota adapter is atomic and tested but disabled by
+  default. The Compose `ai` profile starts only Qdrant; the FastAPI app is
+  host-run for this low-memory increment.
+
+The hash embedding is lexical, not a semantic model. No retrieval-quality,
+load, or production claim is made. Details and limitations are in
+[docs/architecture/day-11-ai-analyst.md](docs/architecture/day-11-ai-analyst.md)
+and [services/ai-analyst/README.md](services/ai-analyst/README.md).
+
+## Day 8 (historical, Done)
 
 Day 8 adds an append-only Apache Iceberg sink for the existing Day 7 alert
 stream. The job appends `IncidentAlert` rows to
@@ -77,8 +109,9 @@ and [docs/project-status.md](docs/project-status.md).
 ## Planned platform decisions
 
 - **Lakehouse baseline:** Iceberg + Trino, implemented in Day 8 with a local REST catalog and MinIO. Paimon remains a stretch comparison, not a dependency the core demo relies on.
-- **AI provider:** Groq when configured; an offline deterministic mock is always available. The demo must not require network access.
-- **Report modes:** guarded mode and fast mode are measured and reported separately; do not collapse them into one headline number.
+- **AI provider:** one OpenAI-compatible hosted adapter when configured (usable with OpenAI or Groq); an offline deterministic mock is always available. The default demo does not require network access. Hosted calls remain unverified until credentials are supplied.
+- **Retrieval:** Qdrant dense + BM25 with RRF and tenant filters is implemented for runbook evidence. It is not a semantic-quality claim; the default hash embedding is lexical.
+- **Report modes:** guarded mode and fast mode are measured and reported separately; do not collapse them into one headline number. No such measurement was run in Day 11.
 - **Transport:** The Kafka producer and bounded consumer boundaries now exist, but retry re-drive, delay scheduling, an outbox, and queue-survival semantics do not. Day 3 MySQL persistence, Day 5 Kafka publishing, and Day 6 consumer replay are worker-side and do not make `202` durable; 202 remains explicitly non-durable.
 - **Rust engine:** separate module/project with its own tests and benchmarks; do not claim LSM behavior until it exists.
 
@@ -101,14 +134,17 @@ The final repository should make these statements true and verifiable:
 - Training a foundation model.
 - A complete query optimizer or storage engine beyond the documented LSM scope.
 
-## Next action after Day 8
+## Next action after Day 11
 
 Define the incident-correlation contract and decide how `service_name` is
 derived, because the current event schema still has only `source` and
-`eventType`. Add a Compose Flink end-to-end smoke with a Kafka source before
-claiming end-to-end checkpoint or exactly-once behavior for the Iceberg sink.
-Still open from earlier increments: the retry re-drive consumer for
-`events.retry.v1` with a bounded delay policy and `x-handoff-id` dedupe; an
-outbox or equivalent before claiming cross-system delivery; and an actual epoch
-issuer/lease authority before any multi-node incident writer. Keep the current
-`202` wording until the admission queue can survive a process restart.
+`eventType`; the Day 11 API accepts an incident request but does not correlate
+events into incidents. If the Rust LSM engine is resumed, start with the
+memtable/WAL/recovery increment and keep its claims separate from the AI
+analyst. Hosted provider/embedding verification requires credentials and an
+explicit cost decision. Still open from earlier increments: the retry re-drive
+consumer for `events.retry.v1` with a bounded delay policy and `x-handoff-id`
+dedupe; an outbox or equivalent before claiming cross-system delivery; and an
+actual epoch issuer/lease authority before any multi-node incident writer.
+Keep the current `202` wording until the admission queue can survive a process
+restart.
