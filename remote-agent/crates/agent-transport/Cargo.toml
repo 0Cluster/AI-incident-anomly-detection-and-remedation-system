@@ -1,0 +1,18 @@
+[package]
+name = "agent-transport"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+agent-contracts.workspace = true
+agent-enrollment.workspace = true
+agent-journal.workspace = true
+agent-session.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-stream.workspace = true
+tonic.workspace = true
+
+[dev-dependencies]
+rcgen.workspace = true

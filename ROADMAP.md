@@ -28,7 +28,7 @@ This is a scope-control plan, not a promise that every stretch item will fit. Co
 | 12 | Bounded ReAct and Platform MCP | Read-only diagnostics, bounded investigation runtime, deterministic RAG evaluation | **Done** |
 | 13 | Rust remote-agent foundation | Typed R0 host diagnostics, local allowlist, bounded execution, tests | **Done** — offline R0 diagnostics only |
 | 14 | Durable job journal | Persist intent before dispatch, idempotent assignment, explicit `unknown_outcome`, crash recovery, tests | **Done** — local file only; no transport |
-| 15 | Agent transport and enrollment | Protobuf contracts, gRPC/mTLS, single-use enrollment, machine identity, heartbeats, reconnection | Planned |
+| 15 | Agent transport and enrollment | Versioned Protobuf contracts, gRPC bidirectional streaming, mTLS, single-use hashed enrollment tokens, sessions, heartbeats, journal-wired assignment | **Done** — mTLS stream verified on loopback; reconnection, certificate issuance/rotation, and TLS-1.3-only pinning not implemented |
 
 ## Post-capstone remote operations phases
 
@@ -60,13 +60,63 @@ Current state by boundary:
 | Python RAG/ReAct investigation and read-only Platform MCP | Implemented Day 11/12; hosted paths unverified |
 | Rust node agent R0 diagnostics and local policy | Implemented Day 13 |
 | Durable job journal and `UNKNOWN_OUTCOME` handling | Implemented Day 14 |
-| Agent gRPC/mTLS transport, enrollment, machine identity | Not implemented |
+| Versioned agent Protobuf, gRPC bidi stream, mTLS, single-use enrollment | Implemented Day 15 as a library and loopback test; no deployed control plane |
+| Reconnection/resume, certificate issuance, rotation, revocation | Not implemented |
 | Privileged helper and signed-grant validation | Not implemented |
 | Central policy, approvals, jobs, audit | Not implemented |
 | MCP gateway for remote operations | Not implemented |
 | OpenTelemetry, Langfuse, production redaction | Not implemented |
 
-## Current increment: Day 14 (Done)
+## Current increment: Day 15 (Done)
+
+Day 15 adds the agent transport, enrollment, and session boundary in
+`remote-agent/crates/agent-contracts`, `agent-enrollment`, `agent-session`, and
+`agent-transport`. It is a tested loopback slice, not a deployed control plane.
+
+Implemented:
+
+- Versioned `agent.v1` Protobuf envelopes and a bidirectional `AgentTransport`
+  gRPC service.
+- Bounded encode/decode helpers with a 1 MiB envelope cap and an explicit,
+  closed protocol version.
+- Single-use enrollment tokens: 256 bits from the OS RNG, an `enr_` prefix,
+  stored only as a SHA-256 hash, with a 60-second to 1-hour TTL bound.
+- Enrollment binding to tenant, host, environment, agent, and the granted
+  capability subset. A binding or capability mismatch does not consume the
+  token.
+- A transport-agnostic `AgentSession`: protocol/version checks, enrollment
+  redemption, heartbeat sequencing, assignment expiry and nonce replay checks,
+  in-flight limits, and per-session job ownership.
+- Journal-wired assignment: `accept_assignment` persists the intent before the
+  transport sends the `JobAssignment`; a duplicate delivery returns `Duplicate`
+  and is not dispatched twice.
+- Result mapping: `OK` to `succeeded`, `FAILED`/`DENIED` to `failed`, and
+  `TIMEOUT`/`UNKNOWN_OUTCOME` to `unknown_outcome`.
+- mTLS with rustls: the server requires a client certificate signed by the
+  configured CA, and the client pins the CA and presents its own certificate.
+- Bounded tonic send/receive message sizes.
+
+Evidence:
+
+- `cargo fmt --all -- --check`: PASS.
+- `cargo clippy --workspace --all-targets -- -D warnings`: PASS.
+- `cargo test --workspace`: **85 passed, 0 failed**.
+- The five transport tests run a real tonic server and client on
+  `127.0.0.1` with generated certificates. They cover a full mTLS session with
+  hello, assignment, heartbeat, result, and journal state; an unknown-token
+  denial; a client with no certificate; and token reuse.
+- No external service, root privilege, or hosted credential was used.
+
+Not implemented: reconnection/resume, session persistence, certificate
+issuance, rotation or revocation, TLS-1.3-only pinning, a deployed control
+plane, central policy, approvals, signed grants, an outbox, the privileged
+helper, remediation, MCP remote-operation tools, OpenTelemetry, and Langfuse.
+The gRPC service is not wired into the `node-agent` CLI and is not installed as
+a service. Details are in
+[docs/architecture/day-15-transport-enrollment.md](docs/architecture/day-15-transport-enrollment.md)
+and [remote-agent/README.md](remote-agent/README.md).
+
+## Day 14 (historical, Done)
 
 Day 14 adds a durable, append-only job journal in
 `remote-agent/crates/agent-journal/`. It is the persistence and state-safety
@@ -238,7 +288,7 @@ and [docs/project-status.md](docs/project-status.md).
 - **Retrieval:** Qdrant dense + BM25 with RRF and tenant filters is implemented for runbook evidence. It is not a semantic-quality claim; the default hash embedding is lexical.
 - **Report modes:** guarded mode and fast mode are measured and reported separately; do not collapse them into one headline number. No such measurement was run in Day 11.
 - **Transport:** The Kafka producer and bounded consumer boundaries now exist, but retry re-drive, delay scheduling, an outbox, and queue-survival semantics do not. Day 3 MySQL persistence, Day 5 Kafka publishing, and Day 6 consumer replay are worker-side and do not make `202` durable; 202 remains explicitly non-durable.
-- **Rust remote agent:** the master specification makes the remote Linux agent the primary Rust track. Day 13 added an offline R0 diagnostics core; Day 14 added a local durable job journal with explicit `unknown_outcome` handling. Transport, enrollment, identity, the privileged helper, central policy, and grants remain planned. The earlier LSM-tree idea is deferred and is not part of the remote-operations claims.
+- **Rust remote agent:** the master specification makes the remote Linux agent the primary Rust track. Day 13 added an offline R0 diagnostics core; Day 14 added a local durable job journal with explicit `unknown_outcome` handling; Day 15 added versioned Protobuf contracts, single-use enrollment, sessions, mTLS gRPC streaming, and journal-wired assignment. Reconnection, certificate lifecycle, the privileged helper, central policy, approvals, and grants remain planned. The earlier LSM-tree idea is deferred and is not part of the remote-operations claims.
 
 ## Exit criteria for the capstone
 
@@ -259,20 +309,21 @@ The final repository should make these statements true and verifiable:
 - Training a foundation model.
 - A complete query optimizer or storage engine beyond the documented scope.
 
-## Next action after Day 14
+## Next action after Day 15
 
-Build the agent transport and enrollment boundary next:
+Build the control-plane boundary next:
 
-1. Define versioned Protobuf messages for agent hello, heartbeat, capabilities,
-   job assignment, progress, result, cancellation, and errors.
-2. Add gRPC bidirectional streaming with TLS 1.3 and mTLS.
-3. Add short-lived single-use enrollment tokens, storing only token hashes, and
-   bind each agent to tenant, host, environment, and capabilities.
-4. Wire the transport to `agent-journal`: assign before dispatch, mark running,
-   and record a terminal or `unknown_outcome` result.
-5. Add heartbeats, bounded channels, and reconnection with jitter.
-6. Add the separate privileged helper only after the local grant-validation
-   boundary is designed and tested.
+1. Persist hosts, agents, enrollment records (hashes only), certificate
+   metadata, sessions, and jobs in a durable store with tenant scoping.
+2. Add certificate issuance, rotation, and revocation, and decide whether to
+   pin TLS 1.3 only.
+3. Add session resume/reconnection with bounded backoff and a short-lived
+   resume token or mTLS identity; do not reuse the enrollment token.
+4. Add central policy, approval binding, signed execution grants, and an outbox
+   so a job is never dispatched without a durable grant.
+5. Add the separate privileged helper only after local grant validation is
+   designed and tested.
+6. Add OpenTelemetry and Langfuse only after redaction is tested end to end.
 
 The incident-correlation contract is still open: the event schema has only
 `source` and `eventType`, and no public incident API or correlation worker

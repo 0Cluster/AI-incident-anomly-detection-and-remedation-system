@@ -1,0 +1,865 @@
+//! gRPC transport for the unprivileged node agent.
+//!
+//! The transport is a thin adapter over [`agent_session::AgentSession`]: it
+//! authenticates an agent with a single-use enrollment token, keeps the session
+//! alive with heartbeats, and persists every assignment in the local journal
+//! before sending it to the connected agent.
+//!
+//! Security properties of this increment:
+//!
+//! - Server and client use rustls with mTLS; the server requires a client
+//!   certificate signed by the configured CA.
+//! - One `AgentHello` is accepted per stream, and the protocol version is closed.
+//! - The enrollment token is consumed through the authority and never logged.
+//! - Assignment is written to the journal before it is sent on the wire.
+//! - A transport loss does not rewrite a running job; the caller must reconcile
+//!   it as `unknown_outcome` if the local outcome is not known.
+//!
+//! This is not a control plane. The service holds one local journal and one
+//! in-memory enrollment authority. It has no persistence, replication, approval,
+//! grant, or audit layer.
+
+pub mod pb {
+    pub use agent_contracts::v1::*;
+}
+
+use std::collections::HashMap;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use agent_contracts::v1::agent_message;
+use agent_contracts::v1::agent_transport_client::AgentTransportClient;
+use agent_contracts::v1::agent_transport_server::{AgentTransport, AgentTransportServer};
+use agent_contracts::v1::server_message;
+use agent_contracts::{
+    AgentMessage, JobAssignment, MAX_MESSAGE_BYTES, PROTOCOL_VERSION, ResultStatus, ServerError,
+    ServerHello, ServerMessage,
+};
+use agent_enrollment::{EnrollmentAuthority, IssuedToken};
+use agent_journal::{JobState, Journal};
+use agent_session::{AgentSession, AssignmentOutcome, SessionConfig, SessionError};
+use tokio::sync::mpsc;
+use tokio_stream::Stream;
+use tokio_stream::wrappers::ReceiverStream;
+use tonic::transport::{Certificate, Channel, ClientTlsConfig, Identity, ServerTlsConfig};
+use tonic::{Request, Response, Status, Streaming};
+
+pub use agent_contracts::v1::agent_transport_server::AgentTransportServer as ServerService;
+
+pub type BoxStream<T> = Pin<Box<dyn Stream<Item = Result<T, Status>> + Send + 'static>>;
+
+const SESSION_CHANNEL_CAPACITY: usize = 32;
+
+#[derive(Debug, thiserror::Error)]
+pub enum TransportError {
+    #[error(transparent)]
+    Session(#[from] SessionError),
+    #[error(transparent)]
+    Enrollment(#[from] agent_enrollment::EnrollmentError),
+    #[error("session `{0}` is not connected")]
+    UnknownSession(String),
+    #[error("session `{0}` closed before the message could be sent")]
+    SessionClosed(String),
+    #[error("transport state lock is poisoned")]
+    Poisoned,
+    #[error("TLS configuration is invalid: {0}")]
+    Tls(String),
+}
+
+impl TransportError {
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::Session(error) => error.code(),
+            Self::Enrollment(_) => "enrollment_error",
+            Self::UnknownSession(_) => "unknown_session",
+            Self::SessionClosed(_) => "session_closed",
+            Self::Poisoned => "state_poisoned",
+            Self::Tls(_) => "tls_invalid",
+        }
+    }
+}
+
+struct SessionHandle {
+    session: Arc<Mutex<AgentSession>>,
+    sender: mpsc::Sender<Result<ServerMessage, Status>>,
+}
+
+struct Inner {
+    authority: Mutex<EnrollmentAuthority>,
+    journal: Mutex<Journal>,
+    sessions: Mutex<HashMap<String, SessionHandle>>,
+}
+
+/// Cloneable gRPC service and control-side handle.
+#[derive(Clone)]
+pub struct TransportService {
+    inner: Arc<Inner>,
+}
+
+impl TransportService {
+    pub fn new(authority: EnrollmentAuthority, journal: Journal) -> Self {
+        Self {
+            inner: Arc::new(Inner {
+                authority: Mutex::new(authority),
+                journal: Mutex::new(journal),
+                sessions: Mutex::new(HashMap::new()),
+            }),
+        }
+    }
+
+    /// Issue an enrollment token. The plaintext secret is returned once.
+    pub fn issue_enrollment(
+        &self,
+        tenant_id: impl Into<String>,
+        host_id: impl Into<String>,
+        environment: impl Into<String>,
+        capabilities: std::collections::BTreeSet<String>,
+        ttl_ms: u64,
+        now_ms: u64,
+    ) -> Result<IssuedToken, TransportError> {
+        let mut authority = self
+            .inner
+            .authority
+            .lock()
+            .map_err(|_| TransportError::Poisoned)?;
+        Ok(authority.issue(
+            tenant_id,
+            host_id,
+            environment,
+            capabilities,
+            ttl_ms,
+            now_ms,
+        )?)
+    }
+
+    pub fn job_state(&self, job_id: &str) -> Result<Option<JobState>, TransportError> {
+        let journal = self
+            .inner
+            .journal
+            .lock()
+            .map_err(|_| TransportError::Poisoned)?;
+        Ok(journal.get(job_id).map(|record| record.state))
+    }
+
+    pub fn connected_sessions(&self) -> Result<usize, TransportError> {
+        let sessions = self
+            .inner
+            .sessions
+            .lock()
+            .map_err(|_| TransportError::Poisoned)?;
+        Ok(sessions.len())
+    }
+
+    /// Mark an accepted assignment as running on the agent side. A future
+    /// executor calls this immediately before invoking the operation.
+    pub fn mark_running(
+        &self,
+        session_id: &str,
+        job_id: &str,
+        now_ms: u64,
+    ) -> Result<JobState, TransportError> {
+        let session = {
+            let sessions = self
+                .inner
+                .sessions
+                .lock()
+                .map_err(|_| TransportError::Poisoned)?;
+            let handle = sessions
+                .get(session_id)
+                .ok_or_else(|| TransportError::UnknownSession(session_id.to_owned()))?;
+            Arc::clone(&handle.session)
+        };
+        let mut session = session.lock().map_err(|_| TransportError::Poisoned)?;
+        let mut journal = self
+            .inner
+            .journal
+            .lock()
+            .map_err(|_| TransportError::Poisoned)?;
+        Ok(session.mark_running(job_id, &mut journal, now_ms)?.state)
+    }
+
+    /// Accept and persist an assignment, then send it to the connected agent.
+    ///
+    /// The journal write happens before the send. If the send fails, the local
+    /// record remains `assigned`; the caller must retry with the same job intent
+    /// or reconcile the job explicitly.
+    pub async fn assign(
+        &self,
+        session_id: &str,
+        assignment: JobAssignment,
+        now_ms: u64,
+    ) -> Result<AssignmentOutcome, TransportError> {
+        let (session, sender) = {
+            let sessions = self
+                .inner
+                .sessions
+                .lock()
+                .map_err(|_| TransportError::Poisoned)?;
+            let handle = sessions
+                .get(session_id)
+                .ok_or_else(|| TransportError::UnknownSession(session_id.to_owned()))?;
+            (Arc::clone(&handle.session), handle.sender.clone())
+        };
+
+        let outcome = {
+            let mut session = session.lock().map_err(|_| TransportError::Poisoned)?;
+            let mut journal = self
+                .inner
+                .journal
+                .lock()
+                .map_err(|_| TransportError::Poisoned)?;
+            session.accept_assignment(&assignment, &mut journal, now_ms)?
+        };
+
+        if outcome.should_dispatch() {
+            let message = ServerMessage {
+                protocol_version: PROTOCOL_VERSION,
+                body: Some(server_message::Body::Assignment(assignment)),
+            };
+            sender
+                .send(Ok(message))
+                .await
+                .map_err(|_| TransportError::SessionClosed(session_id.to_owned()))?;
+        }
+        Ok(outcome)
+    }
+
+    async fn run_connection(
+        self,
+        mut stream: Streaming<AgentMessage>,
+        sender: mpsc::Sender<Result<ServerMessage, Status>>,
+    ) {
+        let first = match stream.message().await {
+            Ok(Some(message)) => message,
+            _ => return,
+        };
+
+        if first.protocol_version != PROTOCOL_VERSION {
+            let _ = sender
+                .send(Ok(denial_hello("protocol_version_unsupported")))
+                .await;
+            return;
+        }
+        let hello = match first.body {
+            Some(agent_message::Body::Hello(hello)) => hello,
+            _ => {
+                let _ = sender.send(Ok(denial_hello("hello_required"))).await;
+                return;
+            }
+        };
+
+        let established = match self.inner.authority.lock() {
+            Ok(mut authority) => Some(AgentSession::establish(
+                first.protocol_version,
+                &hello,
+                &mut authority,
+                SessionConfig::default(),
+                now_unix_ms(),
+            )),
+            Err(_) => None,
+        };
+        let session = match established {
+            Some(Ok(session)) => session,
+            Some(Err(error)) => {
+                let _ = sender.send(Ok(denial_hello(error.code()))).await;
+                return;
+            }
+            None => {
+                let _ = sender.send(Ok(denial_hello("authority_unavailable"))).await;
+                return;
+            }
+        };
+
+        let session_id = session.session_id().to_owned();
+        let session = Arc::new(Mutex::new(session));
+        let inserted = match self.inner.sessions.lock() {
+            Ok(mut sessions) => {
+                sessions.insert(
+                    session_id.clone(),
+                    SessionHandle {
+                        session: Arc::clone(&session),
+                        sender: sender.clone(),
+                    },
+                );
+                true
+            }
+            Err(_) => false,
+        };
+        if !inserted {
+            let _ = sender
+                .send(Ok(denial_hello("session_registry_unavailable")))
+                .await;
+            return;
+        }
+
+        let hello = match session.lock() {
+            Ok(session) => Some(session.server_hello(now_unix_ms())),
+            Err(_) => None,
+        };
+        let Some(hello) = hello else {
+            self.remove_session(&session_id);
+            let _ = sender.send(Ok(denial_hello("session_unavailable"))).await;
+            return;
+        };
+        if sender
+            .send(Ok(server_message(server_message::Body::Hello(hello))))
+            .await
+            .is_err()
+        {
+            self.remove_session(&session_id);
+            return;
+        }
+
+        loop {
+            let message = match stream.message().await {
+                Ok(Some(message)) => message,
+                Ok(None) => break,
+                Err(_) => break,
+            };
+            if let Some(response) = self.handle_message(&session, message).await
+                && sender.send(Ok(response)).await.is_err()
+            {
+                break;
+            }
+        }
+        self.remove_session(&session_id);
+    }
+
+    async fn handle_message(
+        &self,
+        session: &Arc<Mutex<AgentSession>>,
+        message: AgentMessage,
+    ) -> Option<ServerMessage> {
+        if message.protocol_version != PROTOCOL_VERSION {
+            return Some(server_error("protocol_version_unsupported", ""));
+        }
+
+        let body = match message.body {
+            Some(body) => body,
+            None => return Some(server_error("missing_body", "")),
+        };
+
+        match body {
+            agent_message::Body::Heartbeat(heartbeat) => {
+                let result = {
+                    let mut session = session.lock().ok()?;
+                    session.heartbeat(&heartbeat, now_unix_ms())
+                };
+                Some(match result {
+                    Ok(ack) => server_message(server_message::Body::HeartbeatAck(ack)),
+                    Err(error) => server_error(error.code(), &heartbeat.session_id),
+                })
+            }
+            agent_message::Body::Result(result) => {
+                let status =
+                    ResultStatus::try_from(result.status).unwrap_or(ResultStatus::Unspecified);
+                let error_code =
+                    (!result.error_code.is_empty()).then_some(result.error_code.as_str());
+                let outcome = {
+                    let mut session = session.lock().ok()?;
+                    let mut journal = self.inner.journal.lock().ok()?;
+                    session.record_result(
+                        &result.job_id,
+                        status,
+                        error_code,
+                        &mut journal,
+                        now_unix_ms(),
+                    )
+                };
+                Some(match outcome {
+                    Ok(ack) => server_message(server_message::Body::ResultAck(ack)),
+                    Err(error) => server_error(error.code(), &result.job_id),
+                })
+            }
+            // Progress and capability advertisements are informational until a
+            // later contract version defines an acknowledgement.
+            agent_message::Body::Progress(_) | agent_message::Body::Capabilities(_) => None,
+            // The peer already acknowledged a cancellation; nothing to add.
+            agent_message::Body::CancellationAck(_) => None,
+            // A transport-level error is not a job result. The agent must send an
+            // explicit `JobResult` so the journal can record a terminal state.
+            agent_message::Body::Error(_) => None,
+            agent_message::Body::Hello(_) => Some(server_error("duplicate_hello", "")),
+        }
+    }
+
+    fn remove_session(&self, session_id: &str) {
+        if let Ok(mut sessions) = self.inner.sessions.lock() {
+            sessions.remove(session_id);
+        }
+    }
+}
+
+#[tonic::async_trait]
+impl AgentTransport for TransportService {
+    type OpenStream = BoxStream<ServerMessage>;
+
+    async fn open(
+        &self,
+        request: Request<Streaming<AgentMessage>>,
+    ) -> Result<Response<Self::OpenStream>, Status> {
+        let (sender, receiver) = mpsc::channel(SESSION_CHANNEL_CAPACITY);
+        let service = self.clone();
+        let stream = request.into_inner();
+        tokio::spawn(async move {
+            service.run_connection(stream, sender).await;
+        });
+        Ok(Response::new(Box::pin(ReceiverStream::new(receiver))))
+    }
+}
+
+/// Build a server TLS configuration that requires a client certificate signed by
+/// the supplied CA.
+pub fn server_tls_config(
+    certificate_pem: impl AsRef<[u8]>,
+    private_key_pem: impl AsRef<[u8]>,
+    client_ca_pem: impl AsRef<[u8]>,
+) -> ServerTlsConfig {
+    ServerTlsConfig::new()
+        .identity(Identity::from_pem(
+            certificate_pem.as_ref(),
+            private_key_pem.as_ref(),
+        ))
+        .client_ca_root(Certificate::from_pem(client_ca_pem.as_ref()))
+        .client_auth_optional(false)
+}
+
+/// Build a client TLS configuration with a pinned CA and a client identity.
+pub fn client_tls_config(
+    ca_pem: impl AsRef<[u8]>,
+    certificate_pem: impl AsRef<[u8]>,
+    private_key_pem: impl AsRef<[u8]>,
+    domain: &str,
+) -> ClientTlsConfig {
+    ClientTlsConfig::new()
+        .ca_certificate(Certificate::from_pem(ca_pem.as_ref()))
+        .identity(Identity::from_pem(
+            certificate_pem.as_ref(),
+            private_key_pem.as_ref(),
+        ))
+        .domain_name(domain)
+}
+
+/// Build the server service wrapper. Callers can then serve it with tonic.
+pub fn server(service: TransportService) -> AgentTransportServer<TransportService> {
+    AgentTransportServer::new(service)
+        .max_decoding_message_size(MAX_MESSAGE_BYTES)
+        .max_encoding_message_size(MAX_MESSAGE_BYTES)
+}
+
+/// Build a client over a channel.
+pub fn client(channel: Channel) -> AgentTransportClient<Channel> {
+    AgentTransportClient::new(channel)
+        .max_decoding_message_size(MAX_MESSAGE_BYTES)
+        .max_encoding_message_size(MAX_MESSAGE_BYTES)
+}
+
+fn server_message(body: server_message::Body) -> ServerMessage {
+    ServerMessage {
+        protocol_version: PROTOCOL_VERSION,
+        body: Some(body),
+    }
+}
+
+fn server_error(code: &str, job_id: &str) -> ServerMessage {
+    server_message(server_message::Body::Error(ServerError {
+        code: code.to_owned(),
+        message: String::new(),
+        job_id: job_id.to_owned(),
+        retryable: false,
+    }))
+}
+
+fn denial_hello(code: &str) -> ServerMessage {
+    server_message(server_message::Body::Hello(ServerHello {
+        session_id: String::new(),
+        tenant_id: String::new(),
+        host_id: String::new(),
+        environment: String::new(),
+        granted_capabilities: Vec::new(),
+        server_time_unix_ms: now_unix_ms(),
+        heartbeat_interval_ms: 0,
+        session_expires_at_unix_ms: 0,
+        server_nonce: String::new(),
+        denial_code: code.to_owned(),
+    }))
+}
+
+pub fn now_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use agent_contracts::v1::{AgentHello, JobResult};
+    use agent_enrollment::MIN_TTL_MS;
+    use rcgen::{
+        BasicConstraints, CertificateParams, DnType, IsCa, Issuer, KeyPair, KeyUsagePurpose,
+    };
+    use std::collections::BTreeSet;
+    use tokio::net::TcpListener;
+    use tokio_stream::wrappers::TcpListenerStream;
+
+    struct TestPki {
+        ca_pem: String,
+        server_cert_pem: String,
+        server_key_pem: String,
+        client_cert_pem: String,
+        client_key_pem: String,
+    }
+
+    impl TestPki {
+        fn generate() -> Self {
+            let ca_key = KeyPair::generate().expect("ca key");
+            let mut ca_params = CertificateParams::new(Vec::<String>::new()).expect("ca params");
+            ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+            ca_params
+                .distinguished_name
+                .push(DnType::CommonName, "agent-test-ca");
+            ca_params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
+            let ca_cert = ca_params.self_signed(&ca_key).expect("ca cert");
+            let ca_issuer = Issuer::new(ca_params, ca_key);
+
+            let server_key = KeyPair::generate().expect("server key");
+            let server_params =
+                CertificateParams::new(vec!["localhost".to_owned()]).expect("server params");
+            let server_cert = server_params
+                .signed_by(&server_key, &ca_issuer)
+                .expect("server cert");
+
+            let client_key = KeyPair::generate().expect("client key");
+            let client_params =
+                CertificateParams::new(vec!["agent-1".to_owned()]).expect("client params");
+            let client_cert = client_params
+                .signed_by(&client_key, &ca_issuer)
+                .expect("client cert");
+
+            Self {
+                ca_pem: ca_cert.pem(),
+                server_cert_pem: server_cert.pem(),
+                server_key_pem: server_key.serialize_pem(),
+                client_cert_pem: client_cert.pem(),
+                client_key_pem: client_key.serialize_pem(),
+            }
+        }
+    }
+
+    struct TestServer {
+        address: std::net::SocketAddr,
+        service: TransportService,
+        pki: TestPki,
+        handle: tokio::task::JoinHandle<()>,
+    }
+
+    impl Drop for TestServer {
+        fn drop(&mut self) {
+            self.handle.abort();
+        }
+    }
+
+    async fn start_server(label: &str) -> TestServer {
+        let directory = std::env::temp_dir().join(format!(
+            "agent-transport-{label}-{}-{}",
+            std::process::id(),
+            now_unix_ms()
+        ));
+        std::fs::create_dir_all(&directory).expect("temp dir");
+        let journal = Journal::open(directory.join("journal.jsonl")).expect("journal");
+        let service = TransportService::new(EnrollmentAuthority::new(), journal);
+        let pki = TestPki::generate();
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let address = listener.local_addr().expect("addr");
+        let tls = server_tls_config(&pki.server_cert_pem, &pki.server_key_pem, &pki.ca_pem);
+        let router = tonic::transport::Server::builder()
+            .tls_config(tls)
+            .expect("tls")
+            .add_service(server(service.clone()));
+        let handle = tokio::spawn(async move {
+            let _ = router
+                .serve_with_incoming(TcpListenerStream::new(listener))
+                .await;
+        });
+        TestServer {
+            address,
+            service,
+            pki,
+            handle,
+        }
+    }
+
+    fn capabilities(values: &[&str]) -> BTreeSet<String> {
+        values.iter().map(|value| (*value).to_owned()).collect()
+    }
+
+    fn hello(token: &str) -> AgentMessage {
+        AgentMessage {
+            protocol_version: PROTOCOL_VERSION,
+            body: Some(agent_message::Body::Hello(AgentHello {
+                agent_id: "agent-1".to_owned(),
+                tenant_id: "tenant-a".to_owned(),
+                host_id: "host-1".to_owned(),
+                environment: "prod".to_owned(),
+                enrollment_token: token.to_owned(),
+                requested_capabilities: vec!["host.uptime.inspect".to_owned()],
+                nonce: "hello-nonce".to_owned(),
+                sent_at_unix_ms: now_unix_ms(),
+            })),
+        }
+    }
+
+    fn assignment(job_id: &str) -> JobAssignment {
+        let now = now_unix_ms();
+        JobAssignment {
+            job_id: job_id.to_owned(),
+            operation_id: "host.uptime.inspect".to_owned(),
+            operation_version: 1,
+            parameter_hash: agent_session::canonical_empty_parameter_hash(),
+            arguments_json: b"{}".to_vec(),
+            issued_at_unix_ms: now,
+            expires_at_unix_ms: now + 60_000,
+            nonce: format!("assignment-{job_id}"),
+        }
+    }
+
+    async fn connect(
+        server: &TestServer,
+        token: &str,
+    ) -> (
+        AgentTransportClient<Channel>,
+        mpsc::Sender<AgentMessage>,
+        tonic::Streaming<ServerMessage>,
+        ServerHello,
+    ) {
+        connect_with(server, hello(token)).await
+    }
+
+    async fn connect_with(
+        server: &TestServer,
+        message: AgentMessage,
+    ) -> (
+        AgentTransportClient<Channel>,
+        mpsc::Sender<AgentMessage>,
+        tonic::Streaming<ServerMessage>,
+        ServerHello,
+    ) {
+        let tls = client_tls_config(
+            &server.pki.ca_pem,
+            &server.pki.client_cert_pem,
+            &server.pki.client_key_pem,
+            "localhost",
+        );
+        let channel = Channel::from_shared(format!("https://localhost:{}", server.address.port()))
+            .expect("endpoint")
+            .tls_config(tls)
+            .expect("client tls")
+            .connect()
+            .await
+            .expect("connect");
+        let mut client = client(channel);
+        let (sender, receiver) = mpsc::channel(8);
+        sender.send(message).await.expect("send hello");
+        let response = client
+            .open(ReceiverStream::new(receiver))
+            .await
+            .expect("open stream");
+        let mut stream = response.into_inner();
+        let server_hello = match stream.message().await.expect("hello response") {
+            Some(ServerMessage {
+                body: Some(server_message::Body::Hello(hello)),
+                ..
+            }) => hello,
+            other => panic!("expected server hello, got {other:?}"),
+        };
+        (client, sender, stream, server_hello)
+    }
+
+    #[tokio::test]
+    async fn mtls_stream_establishes_a_session_and_wires_the_journal() {
+        let server = start_server("happy").await;
+        let issued = server
+            .service
+            .issue_enrollment(
+                "tenant-a",
+                "host-1",
+                "prod",
+                capabilities(&["host.uptime.inspect"]),
+                MIN_TTL_MS,
+                now_unix_ms(),
+            )
+            .expect("issue");
+
+        let (_client, sender, mut stream, hello) = connect(&server, issued.expose_secret()).await;
+        assert!(hello.denial_code.is_empty());
+        assert!(hello.session_id.starts_with("ses_"));
+        assert_eq!(hello.granted_capabilities, vec!["host.uptime.inspect"]);
+        assert_eq!(server.service.connected_sessions().expect("sessions"), 1);
+
+        let outcome = server
+            .service
+            .assign(&hello.session_id, assignment("job-1"), now_unix_ms())
+            .await
+            .expect("assign");
+        assert!(outcome.should_dispatch());
+
+        let assignment = match stream.message().await.expect("assignment") {
+            Some(ServerMessage {
+                body: Some(server_message::Body::Assignment(assignment)),
+                ..
+            }) => assignment,
+            other => panic!("expected assignment, got {other:?}"),
+        };
+        assert_eq!(assignment.job_id, "job-1");
+        assert_eq!(
+            server.service.job_state("job-1").expect("state"),
+            Some(JobState::Assigned)
+        );
+        assert_eq!(
+            server
+                .service
+                .mark_running(&hello.session_id, "job-1", now_unix_ms())
+                .expect("mark running"),
+            JobState::Running
+        );
+
+        sender
+            .send(AgentMessage {
+                protocol_version: PROTOCOL_VERSION,
+                body: Some(agent_message::Body::Heartbeat(
+                    agent_contracts::v1::Heartbeat {
+                        session_id: hello.session_id.clone(),
+                        sequence: 1,
+                        sent_at_unix_ms: now_unix_ms(),
+                    },
+                )),
+            })
+            .await
+            .expect("heartbeat");
+        match stream.message().await.expect("heartbeat ack") {
+            Some(ServerMessage {
+                body: Some(server_message::Body::HeartbeatAck(ack)),
+                ..
+            }) => assert_eq!(ack.sequence, 1),
+            other => panic!("expected heartbeat ack, got {other:?}"),
+        }
+
+        sender
+            .send(AgentMessage {
+                protocol_version: PROTOCOL_VERSION,
+                body: Some(agent_message::Body::Result(JobResult {
+                    job_id: "job-1".to_owned(),
+                    status: ResultStatus::Ok as i32,
+                    observed_at_unix_ms: now_unix_ms(),
+                    duration_ms: 3,
+                    payload_json: br#"{"uptime_seconds":1}"#.to_vec(),
+                    truncated: false,
+                    error_code: String::new(),
+                })),
+            })
+            .await
+            .expect("result");
+        match stream.message().await.expect("result ack") {
+            Some(ServerMessage {
+                body: Some(server_message::Body::ResultAck(ack)),
+                ..
+            }) => assert!(ack.accepted),
+            other => panic!("expected result ack, got {other:?}"),
+        }
+        assert_eq!(
+            server.service.job_state("job-1").expect("state"),
+            Some(JobState::Succeeded)
+        );
+    }
+
+    #[tokio::test]
+    async fn protocol_version_mismatch_is_denied_before_token_consumption() {
+        let server = start_server("protocol-version").await;
+        let issued = server
+            .service
+            .issue_enrollment(
+                "tenant-a",
+                "host-1",
+                "prod",
+                capabilities(&["host.uptime.inspect"]),
+                MIN_TTL_MS,
+                now_unix_ms(),
+            )
+            .expect("issue");
+
+        let mut message = hello(issued.expose_secret());
+        message.protocol_version = PROTOCOL_VERSION + 1;
+        let (_client, _sender, _stream, denied) = connect_with(&server, message).await;
+        assert_eq!(denied.denial_code, "protocol_version_unsupported");
+
+        // The rejected stream must not consume the legitimate enrollment grant.
+        let (_client, _sender, _stream, accepted) = connect(&server, issued.expose_secret()).await;
+        assert!(accepted.denial_code.is_empty());
+    }
+
+    #[tokio::test]
+    async fn unknown_enrollment_token_is_denied_with_a_machine_code() {
+        let server = start_server("denied").await;
+        let (_client, _sender, _stream, hello) = connect(
+            &server,
+            "enr_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        )
+        .await;
+        assert_eq!(hello.denial_code, "enrollment_unknown_token");
+        assert!(hello.session_id.is_empty());
+        assert_eq!(server.service.connected_sessions().expect("sessions"), 0);
+    }
+
+    #[tokio::test]
+    async fn a_client_without_a_certificate_is_rejected() {
+        let server = start_server("no-client-cert").await;
+        let tls = ClientTlsConfig::new()
+            .ca_certificate(Certificate::from_pem(server.pki.ca_pem.as_bytes()))
+            .domain_name("localhost");
+        let channel = Channel::from_shared(format!("https://localhost:{}", server.address.port()))
+            .expect("endpoint")
+            .tls_config(tls)
+            .expect("client tls")
+            .connect()
+            .await;
+
+        match channel {
+            Err(_) => {}
+            Ok(channel) => {
+                let mut client = client(channel);
+                let (_sender, receiver) = mpsc::channel(1);
+                let result = client.open(ReceiverStream::new(receiver)).await;
+                assert!(
+                    result.is_err(),
+                    "a client without a certificate must not open a stream"
+                );
+            }
+        }
+        assert_eq!(server.service.connected_sessions().expect("sessions"), 0);
+    }
+
+    #[tokio::test]
+    async fn a_second_stream_cannot_reuse_the_enrollment_token() {
+        let server = start_server("reuse").await;
+        let issued = server
+            .service
+            .issue_enrollment(
+                "tenant-a",
+                "host-1",
+                "prod",
+                capabilities(&["host.uptime.inspect"]),
+                MIN_TTL_MS,
+                now_unix_ms(),
+            )
+            .expect("issue");
+
+        let (_client, _sender, _stream, hello) = connect(&server, issued.expose_secret()).await;
+        assert!(hello.denial_code.is_empty());
+
+        let (_client, _sender, _stream, second) = connect(&server, issued.expose_secret()).await;
+        assert_eq!(second.denial_code, "enrollment_already_consumed");
+    }
+}

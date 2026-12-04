@@ -22,7 +22,9 @@ idempotent MySQL replay, and retry/DLQ handoff. Day 13 added an offline,
 unprivileged Rust R0 diagnostics core with a local allowlist and bounded
 execution. Day 14 added a local durable job journal with idempotent assignment,
 an explicit `unknown_outcome` state, crash recovery, and a non-idempotent retry
-prohibition.
+prohibition. Day 15 added versioned Protobuf contracts, single-use hashed
+enrollment tokens, session heartbeats, mTLS gRPC streaming, and journal-wired
+assignment.
 
 ## What the platform is for
 
@@ -58,9 +60,13 @@ local allowlist, bounded `/proc`/`statvfs` collectors, explicit failure statuses
 and a CLI. Day 14 added a durable append-only job journal: intent is persisted
 before dispatch, duplicate assignment is idempotent, a crash is reconciled as
 `unknown_outcome`, and a non-idempotent unknown outcome cannot be retried
-automatically. Planned next: gRPC/mTLS transport, single-use enrollment, machine
-identity, heartbeats, a separate privileged helper, local grant validation, and
-bounded concurrency.
+automatically. Day 15 added versioned `agent.v1` Protobuf contracts, a
+bidirectional gRPC stream, mTLS with a pinned CA and client certificates,
+single-use enrollment tokens stored only as hashes, a transport-agnostic
+session with heartbeat sequencing and replay checks, and assignment that is
+written to the journal before it is sent. Planned next: a durable control plane,
+certificate issuance/rotation/revocation, session resume, central policy,
+approvals, signed grants, a separate privileged helper, and bounded concurrency.
 
 The earlier Rust LSM-tree key-value engine is deferred and is not part of the
 remote-operations claims. It is intentionally not mixed into the Java ingestion
@@ -148,7 +154,7 @@ distributed epoch issuer in this repository.
 
 The Day 2 in-memory request path remains documented in [docs/architecture/day-02-ingestion.md](docs/architecture/day-02-ingestion.md).
 
-## Day 13/14 remote-agent model
+## Day 13/14/15 remote-agent model
 
 ```text
 node-agent CLI
@@ -163,19 +169,25 @@ node-agent CLI
        -> 64 KiB result bound
   -> OperationResult JSON
 
-future transport
-  -> JobIntent (job id, operation, version, parameter hash)
-  -> agent-journal assign (append + flush + sync_data)
-  -> dispatch
+agent transport (Day 15)
+  -> mTLS gRPC bidi stream
+  -> AgentHello (single-use enrollment token, requested capabilities)
+  -> EnrollmentAuthority.consume -> tenant/host/environment/agent binding
+  -> ServerHello (session id, granted capabilities, heartbeat interval)
+  -> JobAssignment
+       -> protocol/version/capability/expiry/nonce checks
+       -> canonical empty-parameter hash check
+       -> agent-journal assign (append + flush + sync_data)
+       -> send assignment only after the journal write
   -> mark_running
   -> succeeded | failed | unknown_outcome
 ```
 
-The agent is unprivileged, offline, and exposes only R0 read-only diagnostics.
-It has no shell, SQL, path, URL, tenant, or command argument. Local policy is
-enforced independently of any future central policy. Unknown operation names
-are rejected without fuzzy matching. Denied, invalid, unsupported, timed-out,
-and failed requests never become empty success.
+The agent is unprivileged and exposes only R0 read-only diagnostics. It has no
+shell, SQL, path, URL, tenant, or command argument. Local policy is enforced
+independently of any future central policy. Unknown operation names are rejected
+without fuzzy matching. Denied, invalid, unsupported, timed-out, and failed
+requests never become empty success.
 
 The journal is a single append-only JSON Lines file with one exclusive advisory
 lock. It persists immutable intent and a monotonic state machine. A duplicate
@@ -186,11 +198,28 @@ non-idempotent job, and replay rejects such a transition. The journal stores
 machine error codes, never raw exception text. It has no outbox, replication,
 cross-process transaction, or result payload.
 
-The transport, enrollment, machine identity, privileged helper, signed grants,
-central policy, approvals, control-plane APIs, and MCP gateway are not
-implemented. The timeout bounds the caller but cannot cancel an already-running
-blocking thread; future operations must use a real cancellation or
-subprocess-kill path.
+Enrollment tokens are 256-bit OS-random secrets with an `enr_` prefix. The
+authority stores only their SHA-256 hashes and binds each grant to tenant, host,
+environment, and a capability set. Consumption is single-use. A binding or
+capability mismatch does not consume the token, so an agent can retry a
+legitimate grant. The token is carried only inside the mTLS stream and is not
+logged.
+
+The v1 transport is a bidirectional tonic gRPC stream over rustls with a pinned
+CA and required client certificates. Protobuf envelopes carry an explicit
+protocol version and a 1 MiB encode/decode bound. Session state is in memory.
+Heartbeats require strictly increasing sequence numbers. Assignment nonces are
+single-use per session and assignment expiry is checked against the control-plane
+clock with a 60-second future-skew allowance. A timeout or explicit unknown
+outcome is journaled as `unknown_outcome`.
+
+The control plane, durable session or job store, certificate issuance, rotation
+and revocation, session resume/reconnection, TLS-1.3-only pinning, central
+policy, approvals, signed grants, an outbox, the privileged helper, and the MCP
+gateway are not implemented. The transport is a library with a loopback test; it
+is not wired into the `node-agent` CLI and is not installed as a service. The
+timeout bounds the caller but cannot cancel an already-running blocking thread;
+future operations must use a real cancellation or subprocess-kill path.
 
 ## Correctness invariants
 
@@ -247,7 +276,7 @@ subprocess-kill path.
 | Lakehouse | Iceberg 1.11 + Trino 476, local REST catalog + MinIO | Implemented Day 8 | Append-only alert table, checkpoint-committed snapshots, `$files`/`$snapshots` and historical reads; Paimon not implemented |
 | Retrieval | Qdrant | Implemented Day 11 | Tenant-scoped dense + BM25/RRF runbook evidence; lexical hash embedding by default |
 | AI | Groq + offline mock fallback | Implemented Day 11/12; hosted unverified | RAG/ReAct investigation and read-only Platform MCP; hosted calls require credentials |
-| Rust remote agent | Rust 1.99 + Tokio + typed protocol + JSONL journal | Implemented Day 13/14 (R0 + local journal) | Offline, unprivileged diagnostics and durable job state; transport, identity, helper, and grants planned |
+| Rust remote agent | Rust 1.99 + Tokio + tonic/prost + JSONL journal | Implemented Day 13/14/15 (R0 + journal + mTLS transport) | Offline diagnostics, durable job state, and a loopback-tested bidi gRPC session; no deployed control plane, resume, helper, or grants |
 
 ### The Spring Boot override
 
@@ -279,11 +308,13 @@ API.
 
 MySQL, Redis, and Kafka are single local containers on loopback. Their Compose limits are local-development bounds. Kafka replication factor 1 is not HA. See [ROADMAP.md](ROADMAP.md) and [docs/project-status.md](docs/project-status.md).
 
-Day 13/14 add no network listener, enrollment, mTLS, privileged helper, central
-policy, approval, signed grant, remote job transport, outbox, or MCP
-remote-operation tool. The agent is a local, unprivileged CLI and library only.
-The journal is a local file, not a distributed job store. The agent is not
-installed as a service and no systemd sandboxing claim is made.
+Day 15 adds a transport library, not a deployed control plane. The mTLS gRPC
+server binds only in tests (loopback) and is not started by the `node-agent`
+CLI. There is no durable host/agent registry, session store, certificate
+authority, approval, signed grant, outbox, privileged helper, or MCP
+remote-operation tool. The journal is a local file, not a distributed job
+store. The agent is not installed as a service and no systemd sandboxing claim
+is made.
 
 ## Performance philosophy
 
@@ -327,6 +358,6 @@ This contract is intentionally strict and preserved from Day 2. Schema evolution
 3. Decide the real epoch issuer/lease authority before any multi-node incident writer exists; the current epoch column is enforcement, not issuance.
 4. Add service-level load tests and real metrics for the DB/Redis/Kafka paths, including consumer lag, pause time, and breaker-state transitions under sustained failure.
 5. Connect incident correlation and AI investigation only after the evidence path is trustworthy; add public incident APIs only with their contract.
-6. Add the Rust agent transport and enrollment boundary next: versioned Protobuf, gRPC bidirectional streaming, TLS 1.3/mTLS, single-use enrollment tokens, machine identity, and heartbeats. Wire dispatch through `agent-journal` so state is persisted before an operation is sent.
+6. Build the durable control-plane boundary next: persist hosts, agents, enrollment hashes, certificate metadata, sessions, and jobs; add certificate issuance/rotation/revocation and session resume without reusing the enrollment token; then add central policy, approvals, signed grants, and an outbox so no job is dispatched without a durable grant.
 7. Add the privileged helper only after local grant validation is designed and tested; never let the unprivileged agent or MCP layer become a root shell.
 8. Keep the earlier Rust LSM project deferred and separate from the remote-operations claims.

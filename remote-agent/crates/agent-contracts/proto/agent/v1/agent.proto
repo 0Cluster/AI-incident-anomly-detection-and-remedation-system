@@ -1,0 +1,160 @@
+syntax = "proto3";
+
+package agent.v1;
+
+// Version 1 of the agent/control-plane contract.
+//
+// Every envelope carries protocol_version. Protobuf ignores unknown fields, so
+// the application must reject a version it does not implement. Sensitive
+// fields such as enrollment_token are one-time secrets and must never be
+// logged or persisted in plaintext.
+
+message AgentMessage {
+  uint32 protocol_version = 1;
+
+  oneof body {
+    AgentHello hello = 10;
+    Heartbeat heartbeat = 11;
+    JobProgress progress = 12;
+    JobResult result = 13;
+    AgentError error = 14;
+    JobCancellationAck cancellation_ack = 15;
+    Capabilities capabilities = 16;
+  }
+}
+
+message ServerMessage {
+  uint32 protocol_version = 1;
+
+  oneof body {
+    ServerHello hello = 10;
+    HeartbeatAck heartbeat_ack = 11;
+    JobAssignment assignment = 12;
+    JobCancellation cancellation = 13;
+    ServerError error = 14;
+    JobResultAck result_ack = 15;
+  }
+}
+
+message AgentHello {
+  string agent_id = 1;
+  string tenant_id = 2;
+  string host_id = 3;
+  string environment = 4;
+  // Single-use enrollment secret. Never log or store in plaintext.
+  string enrollment_token = 5;
+  repeated string requested_capabilities = 6;
+  string nonce = 7;
+  uint64 sent_at_unix_ms = 8;
+}
+
+message ServerHello {
+  string session_id = 1;
+  string tenant_id = 2;
+  string host_id = 3;
+  string environment = 4;
+  repeated string granted_capabilities = 5;
+  uint64 server_time_unix_ms = 6;
+  uint64 heartbeat_interval_ms = 7;
+  uint64 session_expires_at_unix_ms = 8;
+  string server_nonce = 9;
+  // Empty means the session was accepted; otherwise a bounded machine code.
+  string denial_code = 10;
+}
+
+message Capabilities {
+  repeated string operations = 1;
+  uint32 max_concurrent_jobs = 2;
+}
+
+message Heartbeat {
+  string session_id = 1;
+  uint64 sequence = 2;
+  uint64 sent_at_unix_ms = 3;
+}
+
+message HeartbeatAck {
+  string session_id = 1;
+  uint64 sequence = 2;
+  uint64 server_time_unix_ms = 3;
+}
+
+message JobAssignment {
+  string job_id = 1;
+  string operation_id = 2;
+  uint32 operation_version = 3;
+  // Lowercase 64-character SHA-256 hex digest of the canonical parameters.
+  string parameter_hash = 4;
+  // Bounded canonical JSON bytes. The receiver must treat them as untrusted.
+  bytes arguments_json = 5;
+  uint64 issued_at_unix_ms = 6;
+  uint64 expires_at_unix_ms = 7;
+  string nonce = 8;
+}
+
+message JobProgress {
+  string job_id = 1;
+  uint32 progress_percent = 2;
+  string stage_code = 3;
+  uint64 observed_at_unix_ms = 4;
+}
+
+message JobResult {
+  string job_id = 1;
+  ResultStatus status = 2;
+  uint64 observed_at_unix_ms = 3;
+  uint64 duration_ms = 4;
+  // Bounded JSON bytes. The control plane must treat them as untrusted output.
+  bytes payload_json = 5;
+  bool truncated = 6;
+  string error_code = 7;
+}
+
+enum ResultStatus {
+  RESULT_STATUS_UNSPECIFIED = 0;
+  RESULT_STATUS_OK = 1;
+  RESULT_STATUS_FAILED = 2;
+  RESULT_STATUS_DENIED = 3;
+  RESULT_STATUS_TIMEOUT = 4;
+  RESULT_STATUS_UNKNOWN_OUTCOME = 5;
+}
+
+message JobResultAck {
+  string job_id = 1;
+  bool accepted = 2;
+  string error_code = 3;
+}
+
+message JobCancellation {
+  string job_id = 1;
+  string reason_code = 2;
+  uint64 requested_at_unix_ms = 3;
+}
+
+message JobCancellationAck {
+  string job_id = 1;
+  bool accepted = 2;
+  string error_code = 3;
+}
+
+message AgentError {
+  string code = 1;
+  // Bounded, already-redacted description. Never raw telemetry or secrets.
+  string message = 2;
+  string job_id = 3;
+}
+
+message ServerError {
+  string code = 1;
+  // Bounded, already-redacted description. Never raw telemetry or secrets.
+  string message = 2;
+  string job_id = 3;
+  bool retryable = 4;
+}
+
+// Bidirectional agent transport. The agent opens the stream and sends an
+// AgentHello first; the server replies with ServerHello. All messages on the
+// stream carry the same protocol_version.
+service AgentTransport {
+  rpc Open(stream AgentMessage) returns (stream ServerMessage);
+}

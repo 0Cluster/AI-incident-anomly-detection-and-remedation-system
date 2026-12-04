@@ -1,12 +1,152 @@
 # Project Status
 
 **Snapshot date:** 2026-12-04
-**Current increment:** Day 14 — durable job journal with explicit `unknown_outcome`
-**Overall status:** Day 14 is implemented and tested locally as an append-only, file-backed job journal for the unprivileged Rust agent. It persists intent before dispatch, deduplicates assignment, locks the file, reconciles a crash as `unknown_outcome`, and refuses automatic retry of a non-idempotent unknown outcome. Agent transport, enrollment, mTLS, machine identity, privileged helper, outbox, central policy, approvals, signed grants, and MCP gateway integration are **not implemented**. Day 13 remains verified historically as an offline R0 diagnostics core. Day 12, Day 11, and Day 8 remain historical.
+**Current increment:** Day 15 — mTLS gRPC transport, single-use enrollment, and journal-wired sessions
+**Overall status:** Day 15 is implemented and tested on loopback as a Rust transport slice. It adds versioned `agent.v1` Protobuf contracts, a bidirectional tonic gRPC stream over rustls mTLS, single-use enrollment tokens stored only as SHA-256 hashes, a transport-agnostic session with heartbeat sequencing and replay checks, and assignment that is persisted in the journal before it is sent. It is a library and loopback integration test, **not a deployed control plane**. Reconnection/resume, certificate issuance/rotation/revocation, TLS-1.3-only pinning, a durable host/agent/session/job store, central policy, approvals, signed grants, an outbox, the privileged helper, and MCP remote-operation tools are **not implemented**. Day 14 remains verified historically as a durable local journal; Day 13, Day 12, Day 11, and Day 8 remain historical.
 
-This file separates what was actually verified from what is planned or unverified. Do not read a planned feature as implemented. The Day 14 tests were run on 2026-12-04. The Day 13, Day 12, Day 11, and Day 8 smokes and tests remain historical and unchanged below.
+This file separates what was actually verified from what is planned or unverified. Do not read a planned feature as implemented. The Day 15 tests were run on 2026-12-04. The Day 14, Day 13, Day 12, Day 11, and Day 8 tests and smokes remain historical and unchanged below.
 
-## Day 14 (current)
+## Day 15 (current)
+
+### What changed
+
+- Added `remote-agent/crates/agent-contracts`:
+  - Versioned `agent.v1` Protobuf `AgentMessage` and `ServerMessage`
+    envelopes for hello, capabilities, heartbeat, assignment, progress,
+    result, cancellation, and bounded errors.
+  - A bidirectional `AgentTransport` gRPC service.
+  - Closed protocol-version validation, 1 MiB encode/decode bounds, and
+    bounded ID, nonce, capability, error-code, and message validators.
+- Added `remote-agent/crates/agent-enrollment`:
+  - 256-bit OS-random tokens with an `enr_` prefix.
+  - Only the SHA-256 hash is stored; the plaintext secret is returned once.
+  - Grants bind tenant, host, environment, and a capability set.
+  - 60-second to 1-hour TTL bound, single-use consumption, and explicit
+    malformed/unknown/consumed/expired/binding/capability errors.
+  - A binding or capability mismatch does not consume the token.
+  - `Debug` redacts the plaintext secret.
+- Added `remote-agent/crates/agent-session`:
+  - Enrollment redemption and session binding to tenant, host, environment,
+    agent, and granted capabilities.
+  - Strictly increasing heartbeat sequences.
+  - Assignment expiry, future-skew, nonce replay, capability, operation
+    version, in-flight limit, and canonical empty-parameter checks.
+  - Journal-wired `accept_assignment`; only `Accepted` permits dispatch.
+  - Result mapping: `OK` to `succeeded`; `FAILED`/`DENIED` to `failed`;
+    `TIMEOUT`/`UNKNOWN_OUTCOME` to `unknown_outcome`.
+  - Per-session job ownership and idempotent duplicate assignment.
+- Added `remote-agent/crates/agent-transport`:
+  - A tonic gRPC bidirectional stream with bounded send and receive sizes.
+  - rustls mTLS helpers with a pinned CA and required client certificates.
+  - A per-connection session loop for hello, heartbeat, result, progress, and
+    error messages.
+  - A control-side `assign` path that writes the journal first and sends the
+    assignment only after a successful journal write.
+  - Bounded per-session channels and removal of disconnected sessions.
+
+### Verification environment
+
+```text
+Rust 1.99.0
+Cargo 1.99.0
+libprotoc 36.1
+Linux
+Loopback 127.0.0.1 only
+No external service, root privilege, or hosted credential used
+```
+
+### Commands and results
+
+```bash
+cd remote-agent
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+```
+
+Observed:
+
+```text
+cargo fmt --check: PASS
+cargo clippy -D warnings: PASS
+cargo test --workspace: 85 passed, 0 failed
+```
+
+Test groups:
+
+```text
+protocol 4
+diagnostics 8
+policy 6
+core 9
+CLI 5
+journal 15
+contracts 6
+enrollment 10
+session 17
+transport 5
+```
+
+The five transport tests start a real tonic server on `127.0.0.1:0` with
+rcgen-generated CA, server, and client certificates. They cover:
+
+- a full mTLS session with hello, assignment, heartbeat, result, and journal
+  state;
+- an unsupported protocol version denied before the enrollment token is
+  consumed;
+- an unknown enrollment token denied with a machine code;
+- a client without a certificate rejected before a stream is accepted;
+- a second stream unable to reuse a consumed enrollment token.
+
+### Explicitly not run / not implemented
+
+- Reconnection, session resume, and backoff: **NOT IMPLEMENTED**. A dropped
+  stream removes the in-memory session; the enrollment token is single-use.
+- Certificate issuance, rotation, revocation, CRL/OCSP, and a certificate
+  authority: **NOT IMPLEMENTED**. The transport takes caller-supplied PEM.
+- TLS-1.3-only pinning: **NOT IMPLEMENTED**. rustls negotiates TLS 1.2/1.3, and
+  the tests do not assert the negotiated version.
+- A durable host/agent/session/job store and multi-instance control plane:
+  **NOT IMPLEMENTED**. The service holds one in-memory authority, one process
+  journal, and one in-memory session map.
+- Central policy, approvals, signed execution grants, an outbox, audit, and
+  control-plane APIs: **NOT IMPLEMENTED**.
+- Privileged helper, Unix-domain socket, local grant validation, R1-R4
+  operations, remediation, and post-execution verification: **NOT IMPLEMENTED**.
+- MCP gateway remote-operation tools: **NOT IMPLEMENTED**.
+- OpenTelemetry, Langfuse, and production telemetry redaction: **NOT
+  IMPLEMENTED**.
+- Transport throughput, latency, connection churn, or long-running stability:
+  **NOT MEASURED**. No performance target is claimed.
+- Systemd sandboxing: **NOT TESTED**. The service is not installed.
+- Hosted provider, judge, or LLM calls: **NOT RUN**.
+
+### Limitations
+
+- The enrollment authority is in memory. A restart loses unconsumed tokens and
+  consumed-token history.
+- The journal is local to one process and is not a distributed job store or
+  outbox. If the transport send fails after the journal write, the record stays
+  `assigned` and the caller must retry idempotently or reconcile it.
+- Session state is in memory. A dropped stream removes the session; running jobs
+  remain in the journal and must be reconciled as `unknown_outcome` if their
+  local outcome is not known.
+- The transport service is not wired into the `node-agent` CLI and is not
+  started in production. The server binds only inside tests.
+- v1 operations accept no arguments, so the canonical parameter object is
+  exactly `{}`. A future operation with arguments needs explicit typed
+  validation and versioned canonicalization.
+- `AgentHello` carries the plaintext enrollment token. The code never logs it,
+  but callers must not log the generated message.
+- Result payloads are forwarded, not persisted by the journal. A control plane
+  must bound and treat them as untrusted.
+- The control plane has no durable grant, approval, or policy decision in this
+  increment. A connected agent is trusted to execute the typed assignment after
+  local policy checks.
+- The collectors remain Linux-specific and the diagnostics timeout still cannot
+  cancel an already-running blocking thread.
+
+## Day 14 (historical, Done)
 
 ### What changed
 
@@ -97,10 +237,12 @@ test uses a network, database, or external service.
 
 - The journal is local to one process and is not a distributed job store.
 - It has no outbox, replication, cross-system transaction, or result payload.
-- The parameter hash is validated but not computed; canonical parameter binding
-  is future work.
+- The parameter hash is validated but not computed in Day 14; canonical
+  parameter binding was future work. Day 15 later computes the canonical empty
+  `{}` hash in `agent-session`.
 - The file is not tamper-proof against a local privileged attacker.
-- No transport currently calls the journal; it is a library boundary only.
+- No transport currently calls the journal in Day 14; it is a library boundary
+  only. Day 15 later added a transport that calls it.
 - The collectors remain Linux-specific and the diagnostics timeout still cannot
   cancel an already-running blocking thread.
 
@@ -1158,7 +1300,7 @@ remains a correctness observation, not a throughput claim.
 | HA/multi-instance deployment | Not implemented | Single local dependencies |
 | Authentication/TLS | Not implemented | Day 11 has a local bearer token only; no production identity provider or TLS |
 | Prometheus/tracing | Not implemented | JSON metrics only |
-| Rust remote agent | Day 13/14 | Offline, unprivileged R0 diagnostics core; local append-only job journal with idempotent assignment and `unknown_outcome`; no transport/enrollment/helper yet |
+| Rust remote agent | Day 13/14/15 | Offline, unprivileged R0 diagnostics core; local append-only job journal with idempotent assignment and `unknown_outcome`; loopback-tested mTLS gRPC transport, single-use enrollment, sessions, and journal-wired assignment; no deployed control plane, resume, helper, or grants yet |
 | Rust LSM engine | Deferred | Earlier storage-engine idea; not part of the remote-operations claims |
 
 ## 4. Known limitations and risks
