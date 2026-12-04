@@ -1,12 +1,147 @@
 # Project Status
 
-**Snapshot date:** 2026-12-03
-**Current increment:** Day 11 — Project A AI analyst vertical slice
-**Overall status:** Day 11 is implemented and verified offline with the deterministic mock LLM, a live local Qdrant `v1.20.3`, and a live local Redis `7.4.2-alpine` for the optional quota integration. The hosted OpenAI-compatible provider and embedding adapters are implemented and tested against `httpx.MockTransport`, but no hosted request was run without credentials. Day 8 remains verified historically; incident correlation, the Rust LSM engine, retry re-drive, and production hardening remain planned.
+**Snapshot date:** 2026-12-04
+**Current increment:** Day 12 — bounded ReAct incident investigator, Platform MCP diagnostics, and RAG evaluation gate
+**Overall status:** Day 12 is implemented and verified offline with the deterministic fixture diagnostics backend and mock planner, a live local Qdrant `v1.20.3`, a real stdio MCP subprocess, and the optional Day 11 Redis quota integration. Live Kafka/MySQL adapters, hosted planner/judge calls, and Streamable HTTP were not run without services or credentials. Day 11's SSE analysis path remains verified historically. Day 8 remains verified historically; the Rust LSM engine, retry re-drive, and production hardening remain planned.
 
-This file separates what was actually verified from what is planned or unverified. Do not read a planned feature as implemented. The Day 11 live smoke and tests were run on 2026-12-03. The Day 8 live smoke and the Day 6 live smoke are historical and unchanged below.
+This file separates what was actually verified from what is planned or unverified. Do not read a planned feature as implemented. The Day 12 live smoke and tests were run on 2026-12-04. The Day 11 and Day 8 live smokes and tests remain historical and unchanged below.
 
-## Day 11 (current)
+## Day 12 (current)
+
+### What changed
+
+- Added a standalone read-only Platform MCP server using MCP Python SDK
+  `2.3.0`, with exactly three tools: `get_kafka_consumer_lag`,
+  `inspect_mysql_locks`, and `get_recent_error_events`. No generic SQL, shell,
+  write, restart, or deployment tool exists.
+- Added bounded tool contracts, read-only MCP annotations, per-tool timeouts,
+  allowlists, fixed MySQL queries, row/output caps, structured safe errors,
+  source metadata, and redaction before return. The server advertises
+  `additionalProperties: false` and rejects undeclared argument keys in
+  inbound middleware before dispatch.
+- Added deterministic fixture diagnostics and optional lazy live Kafka
+  (`confluent-kafka` 2.16.2) and MySQL (`pymysql` 1.2.4) adapters behind the
+  `platform` extra. Live calls were not run.
+- Added stdio as the default local transport and an opt-in SDK Streamable HTTP
+  server with a required static bearer token. Legacy MCP SSE is not used. HTTP
+  was not run end-to-end.
+- Added a host-owned bounded ReAct runtime using the existing provider
+  abstraction: five attempted tool hops, one shared 15-second monotonic
+  deadline, JSON Schema argument validation with extra properties rejected,
+  duplicate name/canonical-argument suppression, explicit truncation, and
+  redacted tool-hop telemetry.
+- Added a provider-backed planner and deterministic mock planner. Tool output
+  and retrieved runbook text are treated as untrusted evidence; embedded
+  instructions are not executed.
+- Added evidence IDs and source timestamps, fallback reports, explicit run
+  statuses, and a policy that a confirmed root cause requires a high-confidence
+  finding citing a successful diagnostic tool observation with usable data. A
+  no-data result cannot support confirmation.
+- Added a CLI (`ai-analyst-investigate`) that runs incident -> existing RAG
+  context -> ReAct runtime -> MCP client -> stdio/in-process server -> report.
+- Added a deterministic 20-case RAG evaluation harness with missing-evidence,
+  irrelevant-retrieval, unsupported-claim, prompt-injection, and conflicting-
+  telemetry scenarios; separate faithfulness, answer-relevance, and
+  context-relevance scores; and a 17/20 gate with no unsupported high-impact
+  claims. Timeouts and invalid judge output are inconclusive and cannot pass.
+- Added fake-only secret-redaction tests and documented pattern/key coverage
+  limits.
+
+### Verification environment
+
+```text
+Python 3.14.8 (project requires >=3.11)
+uv with committed uv.lock
+mcp 2.3.0
+jsonschema 4.26.0
+Qdrant qdrant/qdrant:v1.20.3 (live host smoke and optional integration)
+Redis redis:7.4.2-alpine (optional Day 11 quota integration)
+fixture diagnostics backend
+mock planner and mock provider
+```
+
+### Commands and results
+
+```bash
+cd services/ai-analyst
+uv sync --extra dev
+uv run ruff format --check .
+uv run ruff check .
+uv run mypy ai_analyst
+uv run pytest -q -m 'not integration'
+uv run pytest -q -m integration
+uv run pytest -q
+uv run python -m ai_analyst.evaluation
+```
+
+Observed:
+
+```text
+ruff format --check: PASS (68 files)
+ruff check: PASS
+mypy: PASS (44 source files)
+offline pytest: 121 passed, 4 deselected
+integration pytest: 4 passed
+full pytest: 125 passed, 0 failures
+evaluation: 20 cases, 17 passed, 3 failed, 0 inconclusive,
+            gate_passed=true
+evaluation averages: faithfulness 4.55, answer relevance 4.60,
+                     context relevance 4.30
+```
+
+The 4 integration tests are the existing Day 11 Qdrant/Redis tests. The
+offline suite includes in-process MCP discovery/calls, a real bounded stdio MCP
+subprocess smoke, all ReAct behavior cases, redaction, and the evaluation gate.
+No new default test requires Kafka, MySQL, Flink, Qdrant, MinIO, Trino, Redis,
+or a hosted LLM.
+
+A real host-run CLI smoke used Qdrant, the local corpus, fixture diagnostics,
+the mock planner, and a real stdio MCP subprocess:
+
+```text
+status=completed, hops=3, dispatched=3, timed_out=false
+retrieval_mode=hybrid, degraded=false
+context sources S1..S3
+observations: get_recent_error_events ok E1,
+              get_kafka_consumer_lag ok E2,
+              inspect_mysql_locks ok E3
+root_cause_status=not_confirmed
+report evidence: 3 runbook sources + 3 tool observations with timestamps
+```
+
+### Explicitly not run
+
+- Live Kafka consumer-lag calls: **NOT RUN**, no running broker or credentials.
+- Live MySQL lock/error-event queries: **NOT RUN**, no running database or
+  restricted read-only account.
+- Hosted OpenAI-compatible planner/judge calls: **NOT RUN**, no credentials.
+- Streamable HTTP end-to-end: **NOT RUN**; only construction/configuration was
+  tested.
+- Production load/benchmark, semantic retrieval quality, or hosted-judge
+  calibration: **NOT RUN**.
+
+### Limitations
+
+- Fixture diagnostics prove protocol, policy, and redaction behavior, not real
+  telemetry correctness.
+- The MCP process is single-tenant local configuration. The SQL diagnostics do
+  not add a tenant predicate because the existing `events` table has no tenant
+  column; this is not a shared multi-tenant isolation claim.
+- The MySQL read-only account is a deployment requirement, not a proven grant
+  policy. The fixed query uses `information_schema.innodb_trx` because Compose
+  disables `performance_schema`.
+- A Python thread already inside the Kafka client cannot be forcibly stopped;
+  client/runtime timeouts bound the caller but are not process-wide kill
+  guarantees.
+- Structural evidence checks cannot prove every sentence of an LLM report.
+- The 20 RAG cases are synthetic and the fixture judge is reviewed data, not a
+  hosted-model benchmark. No 50-case suite or composite threshold exists in the
+  repository.
+- Full details are in
+  [docs/architecture/day-12-mcp-react.md](architecture/day-12-mcp-react.md) and
+  [services/ai-analyst/README.md](../services/ai-analyst/README.md).
+
+## Day 11 (historical)
 
 ### What changed
 

@@ -5,12 +5,14 @@ build-backend = "hatchling.build"
 [project]
 name = "ai-analyst"
 version = "0.1.0"
-description = "Day 11 FastAPI AI analyst vertical slice for the incident intelligence platform"
+description = "AI analyst and read-only platform diagnostics for the incident intelligence platform"
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
   "fastapi==0.165.0",
   "httpx==0.29.0",
+  "jsonschema==4.26.0",
+  "mcp==2.3.0",
   "pydantic==2.14.4",
   "pydantic-settings==2.16.3",
   "qdrant-client==1.20.0",
@@ -25,9 +27,16 @@ dev = [
   "pytest-asyncio==1.5.0",
   "ruff==0.17.6",
 ]
+platform = [
+  "confluent-kafka==2.16.2",
+  "pymysql==1.2.4",
+]
 
 [project.scripts]
+ai-analyst-eval = "ai_analyst.evaluation.__main__:main"
 ai-analyst-ingest = "ai_analyst.ingest:main"
+ai-analyst-investigate = "ai_analyst.investigate:main"
+ai-analyst-mcp = "ai_analyst.platform_mcp.__main__:main"
 
 [tool.hatch.build.targets.wheel]
 packages = ["ai_analyst"]
@@ -39,6 +48,7 @@ testpaths = ["tests"]
 addopts = "-ra"
 markers = [
   "integration: requires a live local Qdrant or Redis service",
+  "mcp_transport: spawns a local stdio MCP subprocess using fixture diagnostics",
 ]
 
 [tool.ruff]

@@ -5,7 +5,7 @@ A 15-day capstone monorepo with two resume projects:
 1. **Distributed AI incident platform**: event ingestion, incident persistence, lakehouse analytics, and an AI-assisted investigation workflow.
 2. **Rust LSM-tree key-value engine**: a storage engine written from first principles.
 
-The repository is built in small, verifiable increments. The current increment is **Day 11: the Project A AI analyst vertical slice**, with tenant-scoped Qdrant dense + BM25 runbook retrieval, RRF fusion, bounded grounded context, and SSE streaming through a mock or hosted OpenAI-compatible provider. Day 8's Iceberg/Trino baseline, Day 7's Flink job, and Day 6's bounded Kafka consumer remain in the repository. The Rust LSM engine work is deferred.
+The repository is built in small, verifiable increments. The current increment is **Day 12: bounded ReAct incident investigation and read-only Platform MCP diagnostics**, building on the Day 11 tenant-scoped Qdrant dense + BM25 runbook retrieval, RRF fusion, bounded grounded context, and mock/hosted OpenAI-compatible provider. Day 12 adds three fixed diagnostic tools, a five-hop shared-deadline runtime, and a deterministic 20-case RAG evaluation gate. Day 8's Iceberg/Trino baseline, Day 7's Flink job, and Day 6's bounded Kafka consumer remain in the repository. The Rust LSM engine work is deferred.
 
 > **202 still means queued only.** A worker may persist accepted events to MySQL and publish them to Kafka after the response, but `202` does not wait for either the database commit or a broker acknowledgement. A crash can still lose an accepted-but-unprocessed event. There is no outbox or exactly-once claim.
 >
@@ -23,9 +23,39 @@ The repository is built in small, verifiable increments. The current increment i
 >
 > **The local REST catalog is a development fixture.** It is not a production catalog service, and the server is 1.10.1 while the client/runtime is 1.11.0. No snapshot expiration, orphan-file deletion, HA, TLS, or authentication is implemented for this slice.
 >
-> **The Day 11 AI analyst is a local read-only slice.** Tenant identity comes from a single configured bearer token, not a production identity provider. The default path uses a deterministic mock LLM and lexical hash embeddings; the hosted OpenAI-compatible adapters were not exercised without credentials. The service does not execute tools, query Kafka/MySQL/lakehouse telemetry, remediate systems, or claim production retrieval quality.
+> **The Day 11/12 AI analyst is a local read-only slice.** Tenant identity comes from a single configured bearer token, not a production identity provider. The default path uses deterministic hash embeddings, fixture diagnostics, and a mock LLM/planner; hosted and live adapters were not exercised without credentials or services. The original SSE analysis endpoint does not execute tools. The Day 12 investigation path exposes only three fixed read-only diagnostics and no arbitrary SQL, shell, write, restart, or deployment path. It does not remediate systems or claim production retrieval/model quality. The MCP process is single-tenant local configuration; its SQL diagnostics do not add a tenant predicate because the existing `events` table has no tenant column.
 
 ## Current status
+
+### Day 12 (current)
+
+Day 12 was verified on 2026-12-04 with Python 3.14.8, MCP SDK `2.3.0`,
+`jsonschema` 4.26.0, Qdrant `v1.20.3`, Redis `7.4.2-alpine` for the optional
+Day 11 quota integration, the fixture diagnostics backend, and the mock
+planner:
+
+- `uv run ruff format --check .`: **PASS** (68 files).
+- `uv run ruff check .`: **PASS**.
+- `uv run mypy ai_analyst`: **PASS**, 44 source files.
+- `uv run pytest -q -m 'not integration'`: **121 passed, 4 deselected**.
+- `uv run pytest -q -m integration`: **4 passed** with live local Qdrant and
+  Redis.
+- `uv run pytest -q`: **125 passed, 0 failures**.
+- `uv run python -m ai_analyst.evaluation`: **20 cases, 17 passed, 3 failed,
+  0 inconclusive, gate passed**. Average faithfulness 4.55, answer relevance
+  4.60, context relevance 4.30.
+- A real stdio MCP subprocess smoke ran incident -> Qdrant retrieval ->
+  bounded ReAct -> MCP tools -> report. It completed in 3 hops with three
+  observations (`E1`–`E3`), three runbook sources (`S1`–`S3`), and
+  `root_cause_status=not_confirmed`.
+- Live Kafka/MySQL diagnostics, hosted planner/judge calls, and Streamable
+  HTTP were **NOT RUN** because services or credentials were unavailable.
+
+Full details are in
+[docs/architecture/day-12-mcp-react.md](docs/architecture/day-12-mcp-react.md)
+and [services/ai-analyst/README.md](services/ai-analyst/README.md).
+
+### Day 11 (historical)
 
 Day 11 was verified on 2026-12-03 with Python 3.14.8, FastAPI 0.165.0,
 Pydantic 2.14.4, `qdrant-client` 1.20.0, Qdrant `v1.20.3`, and Redis
@@ -111,6 +141,51 @@ Hosted OpenAI-compatible adapters are configured through environment variables
 and were not run without credentials. Full configuration, ingestion semantics,
 limits, and test commands are in
 [services/ai-analyst/README.md](services/ai-analyst/README.md).
+
+### Day 12 bounded investigation smoke (fixture diagnostics + mock planner)
+
+This reuses Qdrant and the local runbook corpus, then launches the standalone
+Platform MCP server as a real stdio subprocess. Kafka and MySQL are not needed
+with the fixture backend.
+
+```bash
+# Keep the Qdrant container from the Day 11 smoke running.
+cd services/ai-analyst
+uv sync --extra dev
+uv run python -m ai_analyst.ingest --dry-run
+uv run python -m ai_analyst.ingest
+
+cat > /tmp/incident.json <<'JSON'
+{"incident_id":"inc-day12-demo","title":"Checkout errors with ingestion lag","summary":"Checkout payment failures increased while ingestion lag and lock waits rose.","severity":"high","service":"checkout-api","event_type":"payment.failed","signals":["consumer lag rising","checkout lock wait"]}
+JSON
+
+uv run python -m ai_analyst.investigate \
+  --incident-file /tmp/incident.json \
+  --tenant tenant-alpha \
+  --planner mock \
+  --transport stdio
+```
+
+The output is one JSON `InvestigationRun` with observations, evidence IDs and
+timestamps, a report, uncertainty, next checks, and run metadata. The runtime
+caps the run at five attempted tool hops and one shared 15-second deadline.
+Only `get_kafka_consumer_lag`, `inspect_mysql_locks`, and
+`get_recent_error_events` are callable. No SQL, shell, write, restart, or
+deployment tool exists. The server rejects undeclared argument keys before
+dispatch, so a direct client cannot smuggle an extra `sql` field.
+
+Evaluate the deterministic RAG regression gate:
+
+```bash
+uv run python -m ai_analyst.evaluation
+```
+
+It uses 20 synthetic cases and reviewed fixture judge outputs. The gate requires
+at least 17/20 passes, faithfulness >= 4/5, no unsupported high-impact claim,
+and zero inconclusive results. The fixture judge is not a hosted-model quality
+claim. See
+[docs/architecture/day-12-mcp-react.md](docs/architecture/day-12-mcp-react.md)
+for tool contracts, limits, security boundaries, and unverified items.
 
 ### Day 8 Iceberg + Trino smoke
 
@@ -448,6 +523,35 @@ own environment. The default hash embedding and mock LLM run offline. See
 | `AI_ANALYST_QUOTA_ENABLED` | `false` | Optional token quota |
 | `AI_ANALYST_QUOTA_BACKEND` | `memory` | `memory` or `redis` when enabled |
 
+### Day 12 diagnostic and ReAct configuration
+
+The Platform MCP server and ReAct runtime use separate prefixes. They are not
+auto-loaded from `.env`; export them in the shell. Defaults use the deterministic
+fixture and keep the hard caps at five attempted hops and fifteen seconds.
+
+| Environment variable | Default | Meaning |
+|---|---:|---|
+| `PLATFORM_MCP_BACKEND` | `fixture` | `fixture` or `live` |
+| `PLATFORM_MCP_SCOPE_TENANT` | `tenant-alpha` | Trusted process tenant; never a tool argument |
+| `PLATFORM_MCP_ALLOWED_CONSUMER_GROUPS` | `ingestion-service-consumer,detection-engine` | Kafka allowlist |
+| `PLATFORM_MCP_ALLOWED_ERROR_SOURCES` | `checkout-api,payment-api,ingestion-service` | Configured error-source subset |
+| `PLATFORM_MCP_TOOL_TIMEOUT_SECONDS` | `4` | MCP server per-tool timeout |
+| `PLATFORM_MCP_MAX_KAFKA_PARTITIONS` | `50` | Kafka partition cap |
+| `PLATFORM_MCP_MAX_LOCK_ROWS` | `25` | MySQL lock-row cap |
+| `PLATFORM_MCP_MAX_ERROR_ROWS` | `100` | Error-event row cap |
+| `PLATFORM_MCP_MAX_OUTPUT_CHARS` | `12000` | Tool response cap |
+| `PLATFORM_MCP_HTTP_AUTH_TOKEN` | unset | Required static bearer for HTTP |
+| `AI_ANALYST_REACT_MAX_TOOL_HOPS` | `5` | Hard maximum 5 |
+| `AI_ANALYST_REACT_DEADLINE_SECONDS` | `15` | Hard maximum 15 seconds |
+| `AI_ANALYST_REACT_TOOL_TIMEOUT_SECONDS` | `3` | Runtime per-tool cap |
+| `AI_ANALYST_REACT_MAX_OBSERVATION_CHARS` | `4000` | Observation preview cap |
+| `AI_ANALYST_REACT_MAX_PROMPT_CHARS` | `24000` | Planner prompt cap |
+
+`PLATFORM_MCP_MYSQL_USER` and `PLATFORM_MCP_MYSQL_PASSWORD` are required only
+for live diagnostics. Install optional client libraries with
+`uv sync --extra dev --extra platform`; the MySQL account must be restricted to
+read-only metadata. Live Kafka/MySQL and Streamable HTTP were not run.
+
 The local MySQL, Redis, Kafka, MinIO, REST catalog, Trino, Flink, and Qdrant
 services have resource bounds in `compose.yaml`: MySQL 512 MiB / 1 CPU with a
 128 MiB InnoDB buffer pool, Redis 128 MiB / 0.5 CPU with no disk persistence,
@@ -688,14 +792,16 @@ The version increment and the epoch are deliberately separate. A new version doe
 ├── services/ingestion-service/     # Java 21 service
 │   └── src/main/resources/db/migration/
 ├── services/detection-engine/      # Flink 2.0 detection and Iceberg sink
-├── services/ai-analyst/            # Day 11 FastAPI AI analyst slice
-│   ├── ai_analyst/                 # API, retrieval, context, providers, quota
+├── services/ai-analyst/            # Day 11/12 FastAPI AI analyst and investigation slice
+│   ├── ai_analyst/                 # API, retrieval, providers, quota, MCP, ReAct, evaluation
 │   ├── data/runbooks/              # Tenant-scoped local corpus
-│   └── tests/                      # Offline and live integration tests
+│   ├── data/diagnostics/           # Deterministic fixture diagnostics
+│   ├── data/eval/                  # 20 RAG cases and fixture judge outputs
+│   └── tests/                      # Offline, MCP transport, and live integration tests
 ├── tools/virtual-thread-benchmark/ # Standalone thread microbenchmark
 ├── tools/http-ingestion-benchmark/ # Bounded host-only Day 2 HTTP check
 ├── docs/
-│   ├── architecture/               # Day 2 through Day 11 design notes
+│   ├── architecture/               # Day 2 through Day 12 design notes
 │   ├── learning/                   # Walkthroughs and measurements
 │   ├── day-01-readiness.md
 │   └── project-status.md
@@ -751,23 +857,37 @@ mvn -Dday3.it=true verify
 # Historical thread microbenchmark.
 ./tools/virtual-thread-benchmark/run.sh
 
-# Day 11 AI analyst checks (offline by default).
+# Day 11/12 AI analyst checks (offline by default; no external services).
 cd services/ai-analyst
+uv sync --extra dev
 uv run ruff format --check .
 uv run ruff check .
 uv run mypy ai_analyst
-uv run pytest -q
+uv run pytest -q -m 'not integration'
 
-# Day 11 live integration tests; start only Qdrant, plus Redis if testing quota.
+# Day 11/12 optional live integration tests; start only Qdrant, plus Redis
+# for the quota test.
 cd ../..
 docker compose --profile ai up -d qdrant
-# Optional: start Redis separately for tests/integration/test_redis_quota.py.
+docker compose --profile db up -d redis
 cd services/ai-analyst
 uv run pytest -q -m integration
+uv run pytest -q
+
+# Deterministic RAG gate; no hosted judge required.
+uv run python -m ai_analyst.evaluation
 ```
 
-The Day 11 suite was **80 passed, 0 failures, 0 skipped** while Qdrant
-`v1.20.3` and Redis `7.4.2-alpine` were running. Four tests were live
+The Day 12 offline suite was **121 passed, 4 deselected**; the optional
+integration subset was **4 passed** with Qdrant `v1.20.3` and Redis
+`7.4.2-alpine`; the full suite was **125 passed**. A real stdio MCP subprocess
+smoke completed in 3 hops with three diagnostic observations and three runbook
+sources, and the deterministic evaluation gate passed **17/20** with zero
+inconclusive cases. Hosted provider/planner/judge calls, live Kafka/MySQL, and
+Streamable HTTP were **NOT RUN** without credentials or services.
+
+The Day 11 suite was historically **80 passed, 0 failures, 0 skipped** while
+Qdrant `v1.20.3` and Redis `7.4.2-alpine` were running. Four tests were live
 integration tests; the rest were offline. A host-run mock-provider `curl -N`
 smoke returned ordered `meta`, 31 `token`, `usage`, and `done` events with
 `retrieval_mode=hybrid`, `degraded=false`, three distinct runbook sources, and
@@ -800,6 +920,7 @@ duplicate rows from two runs because the sink is append-only.
 
 ## Documentation
 
+- [Architecture: Day 12 bounded ReAct and Platform MCP](docs/architecture/day-12-mcp-react.md)
 - [Architecture: Day 11 AI analyst vertical slice](docs/architecture/day-11-ai-analyst.md)
 - [AI analyst service README](services/ai-analyst/README.md)
 - [Architecture: Day 8 Iceberg lakehouse and Trino verification](docs/architecture/day-08-iceberg-lakehouse.md)
@@ -819,4 +940,4 @@ duplicate rows from two runs because the sink is append-only.
 
 ## What is intentionally absent
 
-The Day 6 consumer group exists, but the following remain future work: a retry **re-drive consumer**, delay scheduler, tiered retry families, outbox, and cross-system exactly-once claim. Day 7's Flink job uses Kafka transactions for `incidents.v1` only; it does not make MySQL or Redis exactly-once. Day 8's Iceberg sink is append-only and checkpoint-committed; it does not make Kafka or MySQL exactly-once. Day 11 adds tenant-scoped Qdrant runbook retrieval and a mock/hosted LLM adapter, but not incident correlation, tool execution, autonomous remediation, AIRS, ReAct/MCP, semantic caching, cross-encoder reranking, or a heavy local embedding model. The default hash embedding is lexical; no retrieval-quality or benchmark claim is made. The hosted OpenAI-compatible adapters were not exercised without credentials. The Iceberg/Trino baseline exists, but snapshot expiration, orphan-file cleanup, Parquet/Hadoop runtime support, and an end-to-end Kafka -> Flink -> Iceberg exactly-once test do not. No production app container, multi-instance deployment, replication, failover, HA, TLS, production identity provider, per-tenant authorization beyond the single configured token, or Prometheus/tracing is implemented. MySQL, Redis, Kafka, MinIO, the REST catalog, Trino, and Qdrant are single local containers on loopback. Event persistence and Kafka publishing are asynchronous behind the bounded queue; `202` is still only queue admission. Kafka idempotence covers producer retries, not repeated business events. Epoch fencing is database-enforced, but no distributed epoch issuer, leader election, or lease service exists. The incident write circuit breaker, Kafka producer, consumer, Flink job, Iceberg sink, and AI analyst are process-local or single-node.
+The Day 6 consumer group exists, but the following remain future work: a retry **re-drive consumer**, delay scheduler, tiered retry families, outbox, and cross-system exactly-once claim. Day 7's Flink job uses Kafka transactions for `incidents.v1` only; it does not make MySQL or Redis exactly-once. Day 8's Iceberg sink is append-only and checkpoint-committed; it does not make Kafka or MySQL exactly-once. Day 11 adds tenant-scoped Qdrant runbook retrieval and a mock/hosted LLM adapter. Day 12 adds three fixed read-only MCP diagnostics, a five-hop shared-deadline ReAct runtime, and a synthetic 20-case RAG gate, but not arbitrary SQL/shell tools, autonomous remediation, incident correlation, AIRS, a live Kafka/MySQL verification, a 50-case evaluation suite, or production semantic/model-quality claims. The default hash embedding is lexical; no retrieval-quality or benchmark claim is made. The hosted OpenAI-compatible adapters were not exercised without credentials. The MCP process is single-tenant local configuration; SQL diagnostics do not add a tenant predicate because the existing `events` table has no tenant column. Live Kafka/MySQL and Streamable HTTP were not exercised. The Iceberg/Trino baseline exists, but snapshot expiration, orphan-file cleanup, Parquet/Hadoop runtime support, and an end-to-end Kafka -> Flink -> Iceberg exactly-once test do not. No production app container, multi-instance deployment, replication, failover, HA, TLS, production identity provider, per-tenant authorization beyond the single configured token, or Prometheus/tracing is implemented. MySQL, Redis, Kafka, MinIO, the REST catalog, Trino, and Qdrant are single local containers on loopback. Event persistence and Kafka publishing are asynchronous behind the bounded queue; `202` is still only queue admission. Kafka idempotence covers producer retries, not repeated business events. Epoch fencing is database-enforced, but no distributed epoch issuer, leader election, or lease service exists. The incident write circuit breaker, Kafka producer, consumer, Flink job, Iceberg sink, and AI analyst are process-local or single-node.

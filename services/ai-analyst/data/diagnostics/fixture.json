@@ -1,0 +1,111 @@
+{
+  "kafka": {
+    "ingestion-service-consumer": {
+      "state": "STABLE",
+      "member_count": 3,
+      "partitions": [
+        {
+          "topic": "platform.events.v1",
+          "partition": 0,
+          "committed_offset": 184220,
+          "latest_offset": 184980,
+          "lag": 760
+        },
+        {
+          "topic": "platform.events.v1",
+          "partition": 1,
+          "committed_offset": 184101,
+          "latest_offset": 184930,
+          "lag": 829
+        },
+        {
+          "topic": "platform.events.v1",
+          "partition": 2,
+          "committed_offset": 184044,
+          "latest_offset": 184611,
+          "lag": 567
+        }
+      ]
+    },
+    "detection-engine": {
+      "state": "STABLE",
+      "member_count": 2,
+      "partitions": [
+        {
+          "topic": "platform.events.v1",
+          "partition": 0,
+          "committed_offset": 184900,
+          "latest_offset": 184980,
+          "lag": 80
+        },
+        {
+          "topic": "platform.events.v1",
+          "partition": 1,
+          "committed_offset": 184870,
+          "latest_offset": 184930,
+          "lag": 60
+        }
+      ]
+    }
+  },
+  "mysql_locks": [
+    {
+      "transaction_id": "trx-10042",
+      "state": "LOCK WAIT",
+      "started_at": "2026-12-03T09:14:58Z",
+      "wait_started_at": "2026-12-03T09:15:02Z",
+      "age_seconds": 8.2,
+      "wait_seconds": 4.2,
+      "rows_locked": 12,
+      "rows_modified": 8
+    },
+    {
+      "transaction_id": "trx-10039",
+      "state": "RUNNING",
+      "started_at": "2026-12-03T09:14:51Z",
+      "wait_started_at": null,
+      "age_seconds": 15.4,
+      "wait_seconds": null,
+      "rows_locked": 3,
+      "rows_modified": 2
+    }
+  ],
+  "error_events": {
+    "checkout-api": [
+      {
+        "event_id": "evt-9f21",
+        "event_type": "payment.failed",
+        "event_timestamp": "2026-12-03T09:15:01Z"
+      },
+      {
+        "event_id": "evt-9f20",
+        "event_type": "checkout.timeout",
+        "event_timestamp": "2026-12-03T09:14:52Z"
+      },
+      {
+        "event_id": "evt-9f19",
+        "event_type": "payment.failed",
+        "event_timestamp": "2026-12-03T09:14:47Z"
+      },
+      {
+        "event_id": "evt-9f18",
+        "event_type": "webhook.error token=sk-test-not-a-real-key-0001",
+        "event_timestamp": "2026-12-03T09:14:31Z"
+      }
+    ],
+    "payment-api": [
+      {
+        "event_id": "evt-a101",
+        "event_type": "payment.timeout",
+        "event_timestamp": "2026-12-03T09:14:59Z"
+      }
+    ],
+    "ingestion-service": [
+      {
+        "event_id": "evt-b220",
+        "event_type": "validation.failed",
+        "event_timestamp": "2026-12-03T09:14:40Z"
+      }
+    ]
+  }
+}

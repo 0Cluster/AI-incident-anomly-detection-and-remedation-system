@@ -1,14 +1,18 @@
-# AI Analyst (Day 11)
+# AI Analyst (Day 12)
 
 FastAPI vertical slice for tenant-scoped incident analysis over Qdrant hybrid
-retrieval with a configurable streaming LLM adapter.
+retrieval, plus a bounded ReAct investigator that calls a standalone read-only
+Platform MCP server.
 
-This is a local, read-only demonstration. It does not execute tools, change
-systems, or call Kafka/MySQL/lakehouse diagnostics. The default path is fully
-offline: deterministic hash embeddings plus a deterministic mock LLM. A hosted
-OpenAI-compatible provider and embedding endpoint can be configured but were
-not exercised in this repository's verification because no credentials were
-available.
+This is a local, read-only demonstration. It does not mutate systems. The
+original Day 11 `POST /v1/incidents/analyze` SSE path never executes tools. The
+Day 12 investigation CLI reuses its retrieval/context/provider setup, then
+allows only three fixed read-only diagnostic tools. The default path is fully
+offline: deterministic hash embeddings, a deterministic fixture diagnostics
+backend, and a deterministic mock planner or mock LLM. Hosted
+OpenAI-compatible planner/judge adapters and live Kafka/MySQL adapters are
+implemented but were not exercised without a hosted provider, services, and
+restricted credentials.
 
 ## What the slice does
 
@@ -42,6 +46,149 @@ Key properties:
 - Provider streams are closed on completion, cancellation, timeout, and
   errors. The service does not retry with a different provider after any
   downstream text has been sent.
+
+## Day 12 bounded investigation path
+
+```text
+incident JSON
+  -> existing tenant-scoped Qdrant retrieval and bounded runbook context
+  -> host-owned ReAct runtime
+       -> MCP client (stdio subprocess or in-process)
+       -> standalone Platform MCP server
+       -> fixture or live read-only diagnostics
+  -> structured observations with evidence IDs and source timestamps
+  -> evidence-limited report with uncertainty and suggested next checks
+```
+
+The three exposed tools are:
+
+- `get_kafka_consumer_lag(consumer_group)` — allowlisted group and partition-level
+  lag, bounded to 50 partitions.
+- `inspect_mysql_locks()` — fixed `information_schema.innodb_trx` metadata,
+  bounded to 25 rows. It returns no SQL text or parameters.
+- `get_recent_error_events(source, limit)` — explicit source allowlist, limit
+  1–100, redacted diagnostic metadata only, never the event payload.
+
+The host runtime owns the policy. A run has at most five attempted tool hops,
+one shared 15-second monotonic deadline, a 3-second per-tool client cap, a
+4-second server cap, 4,000-character observation previews, and a 24,000-character
+planner prompt. It validates every argument against the discovered JSON Schema
+with `additionalProperties: false`, blocks repeated name + canonical-argument
+calls, and denies unknown names without fuzzy matching. The server also
+advertises `additionalProperties: false` and rejects undeclared argument keys
+in inbound middleware, so a direct MCP client cannot rely on the SDK's
+permissive unknown-key handling. Tool output, runbook text, and incident fields
+are treated as untrusted data.
+
+A final report can be `completed`, `incomplete`, `timeout`, `planner_error`, or
+`toolbox_error`. Failures always produce a report with observations or explicit
+uncertainty; they never become empty success. A confirmed root cause requires a
+high-confidence finding that cites a successful diagnostic tool observation
+with usable data. A no-data result cannot support confirmation. Runbook evidence
+alone is not enough.
+
+### Run the investigation demo
+
+The default fixture backend does not require Kafka or MySQL. It does use Qdrant
+for the existing retrieval step, because the flow must reuse real RAG context.
+
+```bash
+cd services/ai-analyst
+uv sync --extra dev
+docker compose -f ../../compose.yaml --profile ai up -d qdrant
+uv run python -m ai_analyst.ingest --dry-run
+uv run python -m ai_analyst.ingest
+
+cat > /tmp/incident.json <<'JSON'
+{
+  "incident_id": "inc-day12-demo",
+  "title": "Checkout errors with ingestion lag",
+  "summary": "Checkout payment failures increased while ingestion lag and lock waits rose.",
+  "severity": "high",
+  "service": "checkout-api",
+  "event_type": "payment.failed",
+  "signals": ["consumer lag rising", "checkout lock wait"]
+}
+JSON
+
+uv run python -m ai_analyst.investigate \
+  --incident-file /tmp/incident.json \
+  --tenant tenant-alpha \
+  --planner mock \
+  --transport stdio
+```
+
+`--transport stdio` launches `python -m ai_analyst.platform_mcp` as a real MCP
+subprocess. `--transport in-process` skips the subprocess and is useful for
+tests. `--planner provider` uses the existing
+`AI_ANALYST_LLM_PROVIDER`/`AI_ANALYST_LLM_MODEL` adapter and remains bounded by
+the same runtime.
+
+The command prints one JSON `InvestigationRun`. Logs go to stderr and contain
+only run/tenant hashes, tool names, statuses, latency, hop counts, and
+durations.
+
+### Standalone MCP server
+
+```bash
+# Default local transport:
+uv run ai-analyst-mcp --transport stdio
+
+# Optional SDK Streamable HTTP. Requires a configured static bearer token:
+PLATFORM_MCP_HTTP_AUTH_TOKEN="replace-with-at-least-16-character-token" \
+  uv run ai-analyst-mcp --transport streamable-http
+```
+
+stdio is the verified local transport. Legacy MCP SSE is not used. The HTTP
+path uses the SDK's Streamable HTTP app, requires a bearer token, and defaults
+to loopback; it was not exercised end-to-end in this increment. The static
+bearer is not OAuth.
+
+The MCP process is launched for one trusted tenant. Tenant IDs are not tool
+arguments. The SQL fixtures and event queries do not add a tenant predicate
+because the existing `events` schema has no tenant column, so this remains a
+single-tenant local deployment rather than a shared multi-tenant isolation
+claim.
+
+Install the optional live client libraries only when needed:
+
+```bash
+uv sync --extra dev --extra platform
+export PLATFORM_MCP_BACKEND=live
+export PLATFORM_MCP_KAFKA_BOOTSTRAP_SERVERS=127.0.0.1:9092
+export PLATFORM_MCP_MYSQL_HOST=127.0.0.1
+export PLATFORM_MCP_MYSQL_USER=replace-with-read-only-user
+export PLATFORM_MCP_MYSQL_PASSWORD=replace-with-read-only-password
+```
+
+Live Kafka/MySQL calls are **NOT RUN** in the recorded verification. The MySQL
+account must be restricted and read-only; the Python process uses a fixed
+query and a read-only transaction but cannot prove the database grant policy.
+
+### RAG evaluation gate
+
+```bash
+uv run python -m ai_analyst.evaluation
+```
+
+The deterministic fixture harness loads 20 synthetic cases and reviewed
+fixture judge outputs. It reports faithfulness, answer relevance, and context
+relevance separately. A case passes only at faithfulness ≥ 4/5 with no
+unsupported high-impact claim. The gate requires at least 17/20 passes and zero
+inconclusive cases. Judge timeouts, unavailable providers, malformed JSON,
+out-of-range scores, and unknown evidence IDs are inconclusive and never pass.
+
+Recorded fixture result:
+
+```text
+20 cases, 17 passed, 3 failed, 0 inconclusive, gate_passed=true
+average faithfulness 4.55, answer relevance 4.60, context relevance 4.30
+```
+
+The fixture judge is a regression harness, not a hosted-judge quality claim.
+There is no existing 50-case suite or composite threshold in this repository.
+`--judge provider` uses the same strict harness through the existing provider
+adapter; it requires credentials and was **NOT RUN**.
 
 ## Prerequisites
 
@@ -148,6 +295,33 @@ most important settings:
 | `AI_ANALYST_QUOTA_ENABLED` | `false` | Optional token quota |
 | `AI_ANALYST_QUOTA_BACKEND` | `memory` | `memory` or `redis` when enabled |
 
+Day 12 settings use separate prefixes and are not loaded from `.env`
+automatically; export them in the shell:
+
+| Setting | Default | Purpose |
+|---|---|---|
+| `PLATFORM_MCP_BACKEND` | `fixture` | `fixture` or `live` |
+| `PLATFORM_MCP_SCOPE_TENANT` | `tenant-alpha` | Trusted process tenant; not a tool argument |
+| `PLATFORM_MCP_ALLOWED_CONSUMER_GROUPS` | `ingestion-service-consumer,detection-engine` | Comma-separated Kafka allowlist |
+| `PLATFORM_MCP_ALLOWED_ERROR_SOURCES` | `checkout-api,payment-api,ingestion-service` | Configured subset of the static source enum |
+| `PLATFORM_MCP_TOOL_TIMEOUT_SECONDS` | `4` | MCP server per-tool timeout |
+| `PLATFORM_MCP_MAX_KAFKA_PARTITIONS` | `50` | Partition response cap |
+| `PLATFORM_MCP_MAX_LOCK_ROWS` | `25` | Lock-row response cap |
+| `PLATFORM_MCP_MAX_ERROR_ROWS` | `100` | Error-event row cap |
+| `PLATFORM_MCP_MAX_OUTPUT_CHARS` | `12000` | Tool JSON response cap |
+| `PLATFORM_MCP_HTTP_AUTH_TOKEN` | unset | Required static bearer for HTTP transport |
+| `AI_ANALYST_REACT_MAX_TOOL_HOPS` | `5` | Hard maximum 5 |
+| `AI_ANALYST_REACT_DEADLINE_SECONDS` | `15` | Hard maximum 15 seconds |
+| `AI_ANALYST_REACT_TOOL_TIMEOUT_SECONDS` | `3` | Runtime per-tool cap |
+| `AI_ANALYST_REACT_MAX_OBSERVATION_CHARS` | `4000` | Observation preview bound |
+| `AI_ANALYST_REACT_MAX_PROMPT_CHARS` | `24000` | Planner prompt bound |
+
+`PLATFORM_MCP_MYSQL_USER` and `PLATFORM_MCP_MYSQL_PASSWORD` are required only
+for `PLATFORM_MCP_BACKEND=live`. The MySQL account must be separately restricted
+to read-only metadata. `PLATFORM_MCP_KAFKA_BOOTSTRAP_SERVERS`,
+`PLATFORM_MCP_MYSQL_HOST`, `PLATFORM_MCP_MYSQL_DATABASE`, and related values
+also have local defaults; see `platform_mcp/settings.py`.
+
 ### Hosted provider example
 
 ```bash
@@ -245,25 +419,45 @@ model/dimension/distance fails clearly instead of silently mixing vectors.
 
 ```bash
 cd services/ai-analyst
+uv sync --extra dev
 uv run ruff format --check .
 uv run ruff check .
 uv run mypy ai_analyst
-uv run pytest -q
+uv run pytest -q -m 'not integration'
 uv run pytest -q -m integration
+uv run python -m ai_analyst.evaluation
 ```
 
-The default suite is offline. Integration tests require local Qdrant at
-`127.0.0.1:6333` and, for the optional quota test, Redis at
-`127.0.0.1:6379`; they skip when those services are unavailable. The
-verification performed for this increment used Qdrant `v1.20.3` and Redis
-`7.4.2-alpine` containers and the mock LLM path. Hosted provider and hosted
-embedding requests were **not run** because no credentials were available.
+The default/offline suite requires no Kafka, MySQL, Flink, Qdrant, MinIO,
+Trino, Redis, or hosted LLM. Integration tests are the Day 11 Qdrant/Redis
+tests; they skip when those services are unavailable. The recorded Day 12
+verification used Qdrant `v1.20.3`, Redis `7.4.2-alpine`, the fixture
+diagnostics backend, and the mock planner:
+
+```text
+ruff format --check: PASS
+ruff check: PASS
+mypy: PASS (44 source files)
+offline pytest -m 'not integration': 121 passed, 4 deselected
+integration pytest -m integration: 4 passed
+full pytest: 125 passed
+evaluation gate: 20 cases, 17 passed, 3 failed, 0 inconclusive,
+                 gate_passed=true
+```
+
+The stdio smoke launches a real Platform MCP subprocess; the in-process tests
+use the SDK `Client(MCPServer)` API. Live Kafka/MySQL diagnostics, hosted
+planner/judge calls, and Streamable HTTP were **NOT RUN** because services or
+credentials were unavailable.
 
 ## Deliberately absent
 
-This slice does not add AIRS, ReAct/MCP, Kafka/MySQL/lakehouse diagnostic
-tools, autonomous remediation, semantic caching, a heavy local embedding model,
-a cross-encoder, an LLM-as-Judge CI gate, or production benchmark claims. The
-hash embedding is lexical and is not a semantic model. The app is a local
-single-process service with one bearer token mapped to one tenant; it is not a
-production identity, HA, TLS, or multi-tenant SaaS deployment.
+This slice still does not add AIRS, arbitrary SQL/shell tools, autonomous
+remediation, Kafka/Flink deployment, a MySQL schema redesign, Kubernetes,
+semantic caching, a heavy local embedding model, a cross-encoder, a vector
+database change, or production benchmark claims. The hash embedding is lexical
+and is not a semantic model. The app is a local single-process service with one
+bearer token mapped to one tenant; it is not a production identity, HA, TLS, or
+multi-tenant SaaS deployment. The MCP diagnostic process is single-tenant local
+configuration; its SQL queries do not add a tenant predicate because the
+existing `events` table has no tenant column.

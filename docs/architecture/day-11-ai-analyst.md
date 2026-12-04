@@ -1,5 +1,10 @@
 # Day 11: Project A AI Analyst Vertical Slice
 
+> **Historical note:** This document describes the Day 11 slice. Day 12 adds a
+> separate bounded ReAct/MCP investigation path and a RAG evaluation gate; see
+> [day-12-mcp-react.md](day-12-mcp-react.md). The statements below about ReAct,
+> MCP, tool execution, and judge gates being absent apply to Day 11 only.
+
 **Status:** Implemented and verified offline with the deterministic mock provider,
 a live local Qdrant `v1.20.3`, and a live local Redis `7.4.2-alpine` for the
 optional quota integration test. Hosted OpenAI-compatible provider/embedding
