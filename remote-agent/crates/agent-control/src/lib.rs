@@ -1,0 +1,2396 @@
+//! Durable control-plane state for the remote operations platform.
+//!
+//! This crate is the first durable control-plane boundary. It records:
+//!
+//! - tenant-scoped host and agent registrations,
+//! - single-use enrollment grants (token hashes only),
+//! - durable job intent before dispatch, and
+//! - job dispatch and terminal state transitions.
+//!
+//! The store is one append-only JSON Lines file with one exclusive advisory
+//! lock. Every mutation is appended and `sync_data`d before the in-memory
+//! projection changes. Reopening replays the log, truncates a torn tail, and
+//! fails closed on a corrupt complete record or an unsupported schema version.
+//!
+//! This is **not** a complete control plane. It has no central policy engine,
+//! approval binding, signed execution grants, certificate authority, session
+//! store, HTTP/gRPC control API, or outbox dispatcher. A job is persisted here
+//! before dispatch, but a caller must supply a valid grant before dispatch once
+//! that boundary exists. Plaintext enrollment tokens are returned once and are
+//! never written to the log; only SHA-256 hashes and public keys are stored.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+use std::fs::{File, OpenOptions};
+use std::io::{self, BufRead, BufReader, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+
+use agent_contracts::{ResultStatus, validate_capabilities, validate_error_code, validate_id};
+use agent_enrollment::{
+    EnrollmentBinding, EnrollmentIdentity, MAX_TTL_MS, MIN_TTL_MS, TOKEN_CHARS, TOKEN_PREFIX,
+};
+use agent_protocol::OperationId;
+use getrandom::fill;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+pub const CONTROL_SCHEMA_VERSION: u32 = 1;
+pub const MAX_LINE_BYTES: usize = 256 * 1024;
+pub const MAX_RECORDS: usize = 1_000_000;
+pub const MAX_SESSION_ID_CHARS: usize = 128;
+
+/// A registered host. A host ID is scoped to a tenant.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostRecord {
+    pub tenant_id: String,
+    pub host_id: String,
+    pub environment: String,
+    pub registered_at_unix_ms: u64,
+}
+
+/// A registered agent. The public key is shape-validated here; it is not yet
+/// used for certificate issuance or grant verification.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentRecord {
+    pub tenant_id: String,
+    pub host_id: String,
+    pub agent_id: String,
+    pub environment: String,
+    /// Lowercase 64-character Ed25519 public key bytes in hex.
+    pub public_key_hex: String,
+    pub registered_at_unix_ms: u64,
+}
+
+/// A persisted single-use enrollment grant. It never contains the plaintext
+/// token.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EnrollmentGrant {
+    pub token_hash: String,
+    pub tenant_id: String,
+    pub host_id: String,
+    pub environment: String,
+    pub agent_id: String,
+    pub capabilities: BTreeSet<String>,
+    pub issued_at_unix_ms: u64,
+    pub expires_at_unix_ms: u64,
+    pub consumed_at_unix_ms: Option<u64>,
+    pub consumed_by_session_id: Option<String>,
+}
+
+impl EnrollmentGrant {
+    pub fn is_consumed(&self) -> bool {
+        self.consumed_at_unix_ms.is_some()
+    }
+
+    pub fn is_expired(&self, now_ms: u64) -> bool {
+        now_ms >= self.expires_at_unix_ms
+    }
+}
+
+/// The one-time plaintext token plus its persisted record.
+pub struct IssuedEnrollment {
+    secret: String,
+    record: EnrollmentGrant,
+}
+
+impl IssuedEnrollment {
+    /// Explicitly expose the plaintext token. Hand it directly to the enrolling
+    /// agent and never log or persist it.
+    pub fn expose_secret(&self) -> &str {
+        &self.secret
+    }
+
+    pub fn record(&self) -> &EnrollmentGrant {
+        &self.record
+    }
+
+    pub fn token_hash(&self) -> &str {
+        &self.record.token_hash
+    }
+}
+
+impl fmt::Debug for IssuedEnrollment {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("IssuedEnrollment")
+            .field("token_hash", &self.record.token_hash)
+            .field("secret", &"<redacted>")
+            .finish()
+    }
+}
+
+/// Control-plane lifecycle of one durable job.
+///
+/// `Dispatched` means the assignment was handed to a transport. It does not
+/// mean the agent started it. `UnknownOutcome` means the operation may have
+/// reached the host and is never treated as success.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ControlJobState {
+    Created,
+    Dispatched,
+    Succeeded,
+    Failed,
+    Cancelled,
+    UnknownOutcome,
+}
+
+impl ControlJobState {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Created => "created",
+            Self::Dispatched => "dispatched",
+            Self::Succeeded => "succeeded",
+            Self::Failed => "failed",
+            Self::Cancelled => "cancelled",
+            Self::UnknownOutcome => "unknown_outcome",
+        }
+    }
+
+    pub const fn is_terminal(self) -> bool {
+        matches!(
+            self,
+            Self::Succeeded | Self::Failed | Self::Cancelled | Self::UnknownOutcome
+        )
+    }
+}
+
+impl fmt::Display for ControlJobState {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
+/// Durable job intent and state at the control-plane boundary.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlJob {
+    pub tenant_id: String,
+    pub host_id: String,
+    pub agent_id: String,
+    pub job_id: String,
+    pub operation_id: String,
+    pub operation_version: u32,
+    pub parameter_hash: String,
+    pub state: ControlJobState,
+    pub created_at_unix_ms: u64,
+    pub dispatched_at_unix_ms: Option<u64>,
+    pub session_id: Option<String>,
+    pub finished_at_unix_ms: Option<u64>,
+    pub error_code: Option<String>,
+}
+
+impl ControlJob {
+    pub fn is_dispatched(&self) -> bool {
+        self.state == ControlJobState::Dispatched
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum ControlError {
+    #[error("control store I/O failed: {0}")]
+    Io(#[from] io::Error),
+    #[error("control record could not be serialized: {0}")]
+    Serialization(#[from] serde_json::Error),
+    #[error("control store is already locked: {0}")]
+    LockedAt(PathBuf),
+    #[error("control store schema version {0} is not supported")]
+    SchemaUnsupported(u32),
+    #[error("control store is corrupt: {0}")]
+    Corrupt(String),
+    #[error("control record is {0} bytes, above the {MAX_LINE_BYTES}-byte bound")]
+    RecordTooLarge(usize),
+    #[error("control store exceeds the supported record count")]
+    StoreTooLarge,
+    #[error("invalid control-plane field: {0}")]
+    InvalidField(&'static str),
+    #[error("secure randomness is unavailable")]
+    Randomness,
+    #[error("host `{0}` is already registered with a different environment")]
+    HostConflict(String),
+    #[error("agent `{0}` is already registered with a different identity")]
+    AgentConflict(String),
+    #[error("{kind} `{id}` was not found")]
+    NotFound { kind: &'static str, id: String },
+    #[error("enrollment token is unknown")]
+    EnrollmentUnknown,
+    #[error("enrollment token was already consumed")]
+    EnrollmentConsumed,
+    #[error("enrollment token expired")]
+    EnrollmentExpired,
+    #[error("enrollment binding does not match the issued grant")]
+    EnrollmentBindingMismatch,
+    #[error("requested capability is not granted: {0}")]
+    EnrollmentCapabilityNotGranted(String),
+    #[error("job `{0}` already exists with a different intent")]
+    JobConflict(String),
+    #[error("job `{job_id}` cannot move from {from} to {to}")]
+    InvalidTransition {
+        job_id: String,
+        from: ControlJobState,
+        to: ControlJobState,
+    },
+    #[error("invalid operation `{0}`")]
+    InvalidOperation(String),
+    #[error("operation `{operation_id}` has no version {version}")]
+    InvalidOperationVersion { operation_id: String, version: u32 },
+    #[error("parameter hash must be a lowercase 64-character SHA-256 digest")]
+    InvalidParameterHash,
+    #[error("public key must be lowercase 64-character hex")]
+    InvalidPublicKey,
+}
+
+impl ControlError {
+    /// Stable machine code for logs and API responses.
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::Io(_) => "io_error",
+            Self::Serialization(_) => "serialization_error",
+            Self::LockedAt(_) => "store_locked",
+            Self::SchemaUnsupported(_) => "schema_unsupported",
+            Self::Corrupt(_) => "store_corrupt",
+            Self::RecordTooLarge(_) => "record_too_large",
+            Self::StoreTooLarge => "store_too_large",
+            Self::InvalidField(_) => "invalid_field",
+            Self::Randomness => "randomness_unavailable",
+            Self::HostConflict(_) => "host_conflict",
+            Self::AgentConflict(_) => "agent_conflict",
+            Self::NotFound { .. } => "not_found",
+            Self::EnrollmentUnknown => "enrollment_unknown_token",
+            Self::EnrollmentConsumed => "enrollment_already_consumed",
+            Self::EnrollmentExpired => "enrollment_expired",
+            Self::EnrollmentBindingMismatch => "enrollment_binding_mismatch",
+            Self::EnrollmentCapabilityNotGranted(_) => "enrollment_capability_not_granted",
+            Self::JobConflict(_) => "job_conflict",
+            Self::InvalidTransition { .. } => "invalid_transition",
+            Self::InvalidOperation(_) => "invalid_operation",
+            Self::InvalidOperationVersion { .. } => "unsupported_version",
+            Self::InvalidParameterHash => "invalid_parameter_hash",
+            Self::InvalidPublicKey => "invalid_public_key",
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct State {
+    hosts: BTreeMap<(String, String), HostRecord>,
+    agents: BTreeMap<(String, String), AgentRecord>,
+    enrollments: BTreeMap<String, EnrollmentGrant>,
+    jobs: BTreeMap<(String, String), ControlJob>,
+}
+
+/// File-backed control-plane store. Dropping it releases the exclusive lock.
+#[derive(Debug)]
+pub struct ControlStore {
+    file: File,
+    path: PathBuf,
+    state: State,
+    next_seq: u64,
+}
+
+impl ControlStore {
+    /// Open or create a store, acquire its exclusive lock, and replay entries.
+    ///
+    /// A trailing partial line without a newline is treated as a torn append,
+    /// truncated, and not replayed. Any complete but malformed line, invalid
+    /// transition, or unsupported schema version fails closed.
+    pub fn open(path: impl AsRef<Path>) -> Result<Self, ControlError> {
+        let path = path.as_ref().to_path_buf();
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)?;
+        }
+
+        let existed = path.exists();
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&path)?;
+        lock_exclusive(&file, &path)?;
+        let (state, next_seq, torn_tail) = replay(&file)?;
+        if let Some(valid_len) = torn_tail {
+            file.set_len(valid_len)?;
+            file.sync_data()?;
+        }
+        if !existed {
+            sync_parent(&path)?;
+        }
+        Ok(Self {
+            file,
+            path,
+            state,
+            next_seq,
+        })
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn last_sequence(&self) -> u64 {
+        self.next_seq
+    }
+
+    pub fn host(&self, tenant_id: &str, host_id: &str) -> Option<&HostRecord> {
+        self.state
+            .hosts
+            .get(&(tenant_id.to_owned(), host_id.to_owned()))
+    }
+
+    pub fn agent(&self, tenant_id: &str, agent_id: &str) -> Option<&AgentRecord> {
+        self.state
+            .agents
+            .get(&(tenant_id.to_owned(), agent_id.to_owned()))
+    }
+
+    pub fn job(&self, tenant_id: &str, job_id: &str) -> Option<&ControlJob> {
+        self.state
+            .jobs
+            .get(&(tenant_id.to_owned(), job_id.to_owned()))
+    }
+
+    /// Look up an enrollment grant by its SHA-256 hash. The hash is not secret.
+    pub fn enrollment_by_hash(&self, token_hash: &str) -> Option<&EnrollmentGrant> {
+        self.state.enrollments.get(token_hash)
+    }
+
+    pub fn host_count(&self) -> usize {
+        self.state.hosts.len()
+    }
+
+    pub fn agent_count(&self) -> usize {
+        self.state.agents.len()
+    }
+
+    pub fn enrollment_count(&self) -> usize {
+        self.state.enrollments.len()
+    }
+
+    pub fn job_count(&self) -> usize {
+        self.state.jobs.len()
+    }
+
+    /// Durable jobs that have never been handed to a transport, oldest first.
+    /// This is the retry set after a restart; it is not an outbox dispatcher.
+    pub fn pending_jobs(&self, tenant_id: &str) -> Vec<ControlJob> {
+        let mut jobs: Vec<_> = self
+            .state
+            .jobs
+            .values()
+            .filter(|job| job.tenant_id == tenant_id && job.state == ControlJobState::Created)
+            .cloned()
+            .collect();
+        jobs.sort_by(|left, right| {
+            left.created_at_unix_ms
+                .cmp(&right.created_at_unix_ms)
+                .then_with(|| left.job_id.cmp(&right.job_id))
+        });
+        jobs
+    }
+
+    /// Register a host. Re-registering the same tenant/host/environment is
+    /// idempotent; changing the environment is a conflict.
+    pub fn register_host(
+        &mut self,
+        tenant_id: impl Into<String>,
+        host_id: impl Into<String>,
+        environment: impl Into<String>,
+        now_ms: u64,
+    ) -> Result<HostRecord, ControlError> {
+        let record = HostRecord {
+            tenant_id: tenant_id.into(),
+            host_id: host_id.into(),
+            environment: environment.into(),
+            registered_at_unix_ms: now_ms,
+        };
+        validate_host_record(&record)?;
+        if let Some(existing) = self.host(&record.tenant_id, &record.host_id) {
+            if existing.environment == record.environment {
+                return Ok(existing.clone());
+            }
+            return Err(ControlError::HostConflict(record.host_id));
+        }
+        self.append(Event::HostRegistered(record.clone()), now_ms)?;
+        Ok(record)
+    }
+
+    /// Register an agent on an already-registered host. Re-registering the same
+    /// host and public key is idempotent; changing either is a conflict.
+    pub fn register_agent(
+        &mut self,
+        tenant_id: impl Into<String>,
+        host_id: impl Into<String>,
+        agent_id: impl Into<String>,
+        public_key_hex: impl Into<String>,
+        now_ms: u64,
+    ) -> Result<AgentRecord, ControlError> {
+        let tenant_id = tenant_id.into();
+        let host_id = host_id.into();
+        let agent_id = agent_id.into();
+        let public_key_hex = public_key_hex.into();
+        let host = self
+            .host(&tenant_id, &host_id)
+            .ok_or_else(|| ControlError::NotFound {
+                kind: "host",
+                id: host_id.clone(),
+            })?
+            .clone();
+        let record = AgentRecord {
+            tenant_id,
+            host_id,
+            agent_id,
+            environment: host.environment,
+            public_key_hex,
+            registered_at_unix_ms: now_ms,
+        };
+        validate_agent_record(&record)?;
+        if let Some(existing) = self.agent(&record.tenant_id, &record.agent_id) {
+            if existing.host_id == record.host_id
+                && existing.public_key_hex == record.public_key_hex
+            {
+                return Ok(existing.clone());
+            }
+            return Err(ControlError::AgentConflict(record.agent_id));
+        }
+        self.append(Event::AgentRegistered(record.clone()), now_ms)?;
+        Ok(record)
+    }
+
+    /// Issue a single-use enrollment token bound to a registered agent, its
+    /// host, its environment, and an explicit capability subset. The plaintext
+    /// token is returned once; only its SHA-256 hash is persisted.
+    pub fn issue_enrollment(
+        &mut self,
+        tenant_id: &str,
+        host_id: &str,
+        agent_id: &str,
+        capabilities: BTreeSet<String>,
+        ttl_ms: u64,
+        now_ms: u64,
+    ) -> Result<IssuedEnrollment, ControlError> {
+        validate_timestamp(now_ms)?;
+        let host = self
+            .host(tenant_id, host_id)
+            .ok_or_else(|| ControlError::NotFound {
+                kind: "host",
+                id: host_id.to_owned(),
+            })?
+            .clone();
+        let agent = self
+            .agent(tenant_id, agent_id)
+            .ok_or_else(|| ControlError::NotFound {
+                kind: "agent",
+                id: agent_id.to_owned(),
+            })?
+            .clone();
+        if agent.host_id != host_id {
+            return Err(ControlError::EnrollmentBindingMismatch);
+        }
+        validate_capability_set(&capabilities)?;
+        validate_ttl(ttl_ms)?;
+        let expires_at_unix_ms = now_ms
+            .checked_add(ttl_ms)
+            .ok_or(ControlError::InvalidField("ttl_ms"))?;
+
+        let secret = generate_token()?;
+        let record = EnrollmentGrant {
+            token_hash: sha256_hex(secret.as_bytes()),
+            tenant_id: host.tenant_id,
+            host_id: host.host_id,
+            environment: host.environment,
+            agent_id: agent.agent_id,
+            capabilities,
+            issued_at_unix_ms: now_ms,
+            expires_at_unix_ms,
+            consumed_at_unix_ms: None,
+            consumed_by_session_id: None,
+        };
+        validate_enrollment_record(&record)?;
+        if self.state.enrollments.contains_key(&record.token_hash) {
+            // A 256-bit collision is effectively impossible. Fail closed rather
+            // than overwrite an existing grant.
+            return Err(ControlError::Corrupt(
+                "enrollment token hash collision".to_owned(),
+            ));
+        }
+        self.append(Event::EnrollmentIssued(record.clone()), now_ms)?;
+        Ok(IssuedEnrollment { secret, record })
+    }
+
+    /// Redeem an enrollment token exactly once. A binding or capability
+    /// mismatch does not consume the token, so a legitimate agent can retry.
+    pub fn consume_enrollment(
+        &mut self,
+        token: &str,
+        binding: &EnrollmentBinding,
+        session_id: &str,
+        now_ms: u64,
+    ) -> Result<EnrollmentIdentity, ControlError> {
+        validate_timestamp(now_ms)?;
+        validate_session_id(session_id)?;
+        if !token_is_well_formed(token) {
+            return Err(ControlError::EnrollmentUnknown);
+        }
+        validate_id(&binding.tenant_id, "tenant_id")
+            .map_err(|_| ControlError::InvalidField("tenant_id"))?;
+        validate_id(&binding.host_id, "host_id")
+            .map_err(|_| ControlError::InvalidField("host_id"))?;
+        validate_id(&binding.environment, "environment")
+            .map_err(|_| ControlError::InvalidField("environment"))?;
+        validate_id(&binding.agent_id, "agent_id")
+            .map_err(|_| ControlError::InvalidField("agent_id"))?;
+        if binding.requested_capabilities.is_empty() {
+            return Err(ControlError::InvalidField("capabilities"));
+        }
+        let requested: Vec<String> = binding.requested_capabilities.iter().cloned().collect();
+        validate_capabilities(&requested)
+            .map_err(|_| ControlError::InvalidField("capabilities"))?;
+        let token_hash = sha256_hex(token.as_bytes());
+        let grant = self
+            .state
+            .enrollments
+            .get(&token_hash)
+            .ok_or(ControlError::EnrollmentUnknown)?
+            .clone();
+        if grant.is_consumed() {
+            return Err(ControlError::EnrollmentConsumed);
+        }
+        if now_ms >= grant.expires_at_unix_ms {
+            return Err(ControlError::EnrollmentExpired);
+        }
+        if now_ms < grant.issued_at_unix_ms {
+            return Err(ControlError::InvalidField("consumed_at_unix_ms"));
+        }
+        if grant.tenant_id != binding.tenant_id
+            || grant.host_id != binding.host_id
+            || grant.environment != binding.environment
+            || grant.agent_id != binding.agent_id
+        {
+            return Err(ControlError::EnrollmentBindingMismatch);
+        }
+        for capability in &binding.requested_capabilities {
+            if !grant.capabilities.contains(capability) {
+                return Err(ControlError::EnrollmentCapabilityNotGranted(
+                    capability.clone(),
+                ));
+            }
+        }
+
+        self.append(
+            Event::EnrollmentConsumed(EnrollmentConsumption {
+                token_hash: token_hash.clone(),
+                agent_id: grant.agent_id.clone(),
+                session_id: session_id.to_owned(),
+                consumed_at_unix_ms: now_ms,
+            }),
+            now_ms,
+        )?;
+
+        Ok(EnrollmentIdentity {
+            tenant_id: grant.tenant_id,
+            host_id: grant.host_id,
+            environment: grant.environment,
+            agent_id: grant.agent_id,
+            capabilities: grant.capabilities,
+        })
+    }
+
+    /// Persist a job intent before any dispatch. A duplicate with the same
+    /// immutable intent is idempotent; a conflicting intent is rejected.
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_job(
+        &mut self,
+        tenant_id: &str,
+        host_id: &str,
+        agent_id: &str,
+        job_id: &str,
+        operation_id: &str,
+        operation_version: u32,
+        parameter_hash: &str,
+        now_ms: u64,
+    ) -> Result<ControlJob, ControlError> {
+        let host = self
+            .host(tenant_id, host_id)
+            .ok_or_else(|| ControlError::NotFound {
+                kind: "host",
+                id: host_id.to_owned(),
+            })?
+            .clone();
+        let agent = self
+            .agent(tenant_id, agent_id)
+            .ok_or_else(|| ControlError::NotFound {
+                kind: "agent",
+                id: agent_id.to_owned(),
+            })?
+            .clone();
+        if agent.host_id != host.host_id {
+            return Err(ControlError::NotFound {
+                kind: "agent on host",
+                id: agent_id.to_owned(),
+            });
+        }
+        let operation = OperationId::parse(operation_id)
+            .ok_or_else(|| ControlError::InvalidOperation(operation_id.to_owned()))?;
+        let spec = operation.spec();
+        if spec.version != operation_version {
+            return Err(ControlError::InvalidOperationVersion {
+                operation_id: operation_id.to_owned(),
+                version: operation_version,
+            });
+        }
+        if !is_lower_hex_64(parameter_hash) {
+            return Err(ControlError::InvalidParameterHash);
+        }
+        validate_id(job_id, "job_id").map_err(|_| ControlError::InvalidField("job_id"))?;
+        validate_timestamp(now_ms)?;
+
+        if let Some(existing) = self.job(tenant_id, job_id) {
+            if existing.host_id == host_id
+                && existing.agent_id == agent_id
+                && existing.operation_id == operation_id
+                && existing.operation_version == operation_version
+                && existing.parameter_hash == parameter_hash
+            {
+                return Ok(existing.clone());
+            }
+            return Err(ControlError::JobConflict(job_id.to_owned()));
+        }
+
+        let job = ControlJob {
+            tenant_id: tenant_id.to_owned(),
+            host_id: host_id.to_owned(),
+            agent_id: agent_id.to_owned(),
+            job_id: job_id.to_owned(),
+            operation_id: operation_id.to_owned(),
+            operation_version,
+            parameter_hash: parameter_hash.to_owned(),
+            state: ControlJobState::Created,
+            created_at_unix_ms: now_ms,
+            dispatched_at_unix_ms: None,
+            session_id: None,
+            finished_at_unix_ms: None,
+            error_code: None,
+        };
+        validate_job_record(&job)?;
+        self.append(Event::JobCreated(job.clone()), now_ms)?;
+        Ok(job)
+    }
+
+    /// Record that a job was handed to a transport for a specific session. The
+    /// job must already be durable in `Created`. Repeating the same dispatch is
+    /// idempotent; a different session is rejected.
+    pub fn mark_dispatched(
+        &mut self,
+        tenant_id: &str,
+        job_id: &str,
+        session_id: &str,
+        now_ms: u64,
+    ) -> Result<ControlJob, ControlError> {
+        validate_timestamp(now_ms)?;
+        validate_session_id(session_id)?;
+        let job = self
+            .job(tenant_id, job_id)
+            .ok_or_else(|| ControlError::NotFound {
+                kind: "job",
+                id: job_id.to_owned(),
+            })?
+            .clone();
+        match job.state {
+            ControlJobState::Created => {}
+            ControlJobState::Dispatched if job.session_id.as_deref() == Some(session_id) => {
+                return Ok(job);
+            }
+            ControlJobState::Dispatched => {
+                return Err(ControlError::JobConflict(job_id.to_owned()));
+            }
+            state => {
+                return Err(ControlError::InvalidTransition {
+                    job_id: job_id.to_owned(),
+                    from: state,
+                    to: ControlJobState::Dispatched,
+                });
+            }
+        }
+        if now_ms < job.created_at_unix_ms {
+            return Err(ControlError::InvalidField("dispatched_at_unix_ms"));
+        }
+        self.append(
+            Event::JobDispatched(JobDispatch {
+                tenant_id: tenant_id.to_owned(),
+                job_id: job_id.to_owned(),
+                session_id: session_id.to_owned(),
+                dispatched_at_unix_ms: now_ms,
+            }),
+            now_ms,
+        )?;
+        self.job(tenant_id, job_id)
+            .cloned()
+            .ok_or_else(|| ControlError::Corrupt("dispatched job missing".to_owned()))
+    }
+
+    /// Record a terminal result. `OK` becomes `succeeded`; `FAILED`/`DENIED`
+    /// become `failed`; `TIMEOUT`/`UNKNOWN_OUTCOME` become `unknown_outcome`.
+    /// A timeout is never recorded as a clean failure or success.
+    pub fn record_result(
+        &mut self,
+        tenant_id: &str,
+        job_id: &str,
+        status: ResultStatus,
+        error_code: Option<&str>,
+        now_ms: u64,
+    ) -> Result<ControlJob, ControlError> {
+        validate_timestamp(now_ms)?;
+        let (state, code) = result_transition(status, error_code)?;
+        self.transition(tenant_id, job_id, state, code, now_ms)
+    }
+
+    /// Cancel a job that has not produced a terminal result. Cancellation before
+    /// dispatch is allowed; cancelling an already terminal job is rejected.
+    pub fn cancel_job(
+        &mut self,
+        tenant_id: &str,
+        job_id: &str,
+        reason_code: Option<&str>,
+        now_ms: u64,
+    ) -> Result<ControlJob, ControlError> {
+        validate_timestamp(now_ms)?;
+        let code = match reason_code {
+            Some(code) => {
+                validate_error_code(code, "error_code")
+                    .map_err(|_| ControlError::InvalidField("error_code"))?;
+                Some(code.to_owned())
+            }
+            None => None,
+        };
+        self.transition(tenant_id, job_id, ControlJobState::Cancelled, code, now_ms)
+    }
+
+    fn transition(
+        &mut self,
+        tenant_id: &str,
+        job_id: &str,
+        target: ControlJobState,
+        error_code: Option<String>,
+        now_ms: u64,
+    ) -> Result<ControlJob, ControlError> {
+        let job = self
+            .job(tenant_id, job_id)
+            .ok_or_else(|| ControlError::NotFound {
+                kind: "job",
+                id: job_id.to_owned(),
+            })?
+            .clone();
+        if job.state == target {
+            if job.error_code == error_code {
+                return Ok(job);
+            }
+            return Err(ControlError::InvalidTransition {
+                job_id: job_id.to_owned(),
+                from: job.state,
+                to: target,
+            });
+        }
+        let allowed = match job.state {
+            ControlJobState::Dispatched => true,
+            ControlJobState::Created => target == ControlJobState::Cancelled,
+            _ => false,
+        };
+        if !allowed {
+            return Err(ControlError::InvalidTransition {
+                job_id: job_id.to_owned(),
+                from: job.state,
+                to: target,
+            });
+        }
+        let earliest = job.dispatched_at_unix_ms.unwrap_or(job.created_at_unix_ms);
+        if now_ms < earliest {
+            return Err(ControlError::InvalidField("finished_at_unix_ms"));
+        }
+        self.append(
+            Event::JobStateChanged(JobTransition {
+                tenant_id: tenant_id.to_owned(),
+                job_id: job_id.to_owned(),
+                state: target,
+                finished_at_unix_ms: now_ms,
+                error_code,
+            }),
+            now_ms,
+        )?;
+        self.job(tenant_id, job_id)
+            .cloned()
+            .ok_or_else(|| ControlError::Corrupt("transitioned job missing".to_owned()))
+    }
+
+    fn append(&mut self, event: Event, now_ms: u64) -> Result<(), ControlError> {
+        if self.next_seq >= MAX_RECORDS as u64 {
+            return Err(ControlError::StoreTooLarge);
+        }
+        self.state.validate_event(&event)?;
+        let entry = LogEntry {
+            schema_version: CONTROL_SCHEMA_VERSION,
+            seq: self.next_seq,
+            recorded_at_unix_ms: now_ms,
+            event,
+        };
+        let mut line = serde_json::to_vec(&entry)?;
+        if line.len() > MAX_LINE_BYTES {
+            return Err(ControlError::RecordTooLarge(line.len()));
+        }
+        line.push(b'\n');
+        self.file.seek(SeekFrom::End(0))?;
+        self.file.write_all(&line)?;
+        self.file.flush()?;
+        self.file.sync_data()?;
+        self.state.apply_event(&entry.event)?;
+        self.next_seq += 1;
+        Ok(())
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct LogEntry {
+    schema_version: u32,
+    seq: u64,
+    recorded_at_unix_ms: u64,
+    event: Event,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", content = "data", rename_all = "snake_case")]
+enum Event {
+    HostRegistered(HostRecord),
+    AgentRegistered(AgentRecord),
+    EnrollmentIssued(EnrollmentGrant),
+    EnrollmentConsumed(EnrollmentConsumption),
+    JobCreated(ControlJob),
+    JobDispatched(JobDispatch),
+    JobStateChanged(JobTransition),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct EnrollmentConsumption {
+    token_hash: String,
+    agent_id: String,
+    session_id: String,
+    consumed_at_unix_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct JobDispatch {
+    tenant_id: String,
+    job_id: String,
+    session_id: String,
+    dispatched_at_unix_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct JobTransition {
+    tenant_id: String,
+    job_id: String,
+    state: ControlJobState,
+    finished_at_unix_ms: u64,
+    error_code: Option<String>,
+}
+
+impl State {
+    fn validate_event(&self, event: &Event) -> Result<(), ControlError> {
+        match event {
+            Event::HostRegistered(record) => {
+                validate_host_record(record)?;
+                if let Some(existing) = self
+                    .hosts
+                    .get(&(record.tenant_id.clone(), record.host_id.clone()))
+                    && existing != record
+                {
+                    return Err(ControlError::HostConflict(record.host_id.clone()));
+                }
+                Ok(())
+            }
+            Event::AgentRegistered(record) => {
+                validate_agent_record(record)?;
+                let host = self
+                    .hosts
+                    .get(&(record.tenant_id.clone(), record.host_id.clone()))
+                    .ok_or_else(|| ControlError::NotFound {
+                        kind: "host",
+                        id: record.host_id.clone(),
+                    })?;
+                if host.environment != record.environment {
+                    return Err(ControlError::AgentConflict(record.agent_id.clone()));
+                }
+                if let Some(existing) = self
+                    .agents
+                    .get(&(record.tenant_id.clone(), record.agent_id.clone()))
+                    && existing != record
+                {
+                    return Err(ControlError::AgentConflict(record.agent_id.clone()));
+                }
+                Ok(())
+            }
+            Event::EnrollmentIssued(record) => {
+                validate_enrollment_record(record)?;
+                if let Some(existing) = self.enrollments.get(&record.token_hash) {
+                    if existing != record {
+                        return Err(ControlError::Corrupt(format!(
+                            "conflicting enrollment record {}",
+                            record.token_hash
+                        )));
+                    }
+                    return Ok(());
+                }
+                let host = self
+                    .hosts
+                    .get(&(record.tenant_id.clone(), record.host_id.clone()))
+                    .ok_or_else(|| ControlError::NotFound {
+                        kind: "host",
+                        id: record.host_id.clone(),
+                    })?;
+                if host.environment != record.environment {
+                    return Err(ControlError::EnrollmentBindingMismatch);
+                }
+                let agent = self
+                    .agents
+                    .get(&(record.tenant_id.clone(), record.agent_id.clone()))
+                    .ok_or_else(|| ControlError::NotFound {
+                        kind: "agent",
+                        id: record.agent_id.clone(),
+                    })?;
+                if agent.host_id != record.host_id {
+                    return Err(ControlError::EnrollmentBindingMismatch);
+                }
+                Ok(())
+            }
+            Event::EnrollmentConsumed(consumption) => {
+                validate_session_id(&consumption.session_id)?;
+                validate_timestamp(consumption.consumed_at_unix_ms)?;
+                let grant = self
+                    .enrollments
+                    .get(&consumption.token_hash)
+                    .ok_or(ControlError::EnrollmentUnknown)?;
+                if grant.agent_id != consumption.agent_id {
+                    return Err(ControlError::EnrollmentBindingMismatch);
+                }
+                if grant.is_consumed() {
+                    if grant.consumed_at_unix_ms == Some(consumption.consumed_at_unix_ms)
+                        && grant.consumed_by_session_id.as_deref()
+                            == Some(consumption.session_id.as_str())
+                    {
+                        return Ok(());
+                    }
+                    return Err(ControlError::EnrollmentConsumed);
+                }
+                if consumption.consumed_at_unix_ms >= grant.expires_at_unix_ms {
+                    return Err(ControlError::EnrollmentExpired);
+                }
+                if consumption.consumed_at_unix_ms < grant.issued_at_unix_ms {
+                    return Err(ControlError::InvalidField("consumed_at_unix_ms"));
+                }
+                Ok(())
+            }
+            Event::JobCreated(job) => {
+                validate_job_record(job)?;
+                if !self
+                    .hosts
+                    .contains_key(&(job.tenant_id.clone(), job.host_id.clone()))
+                {
+                    return Err(ControlError::NotFound {
+                        kind: "host",
+                        id: job.host_id.clone(),
+                    });
+                }
+                let agent = self
+                    .agents
+                    .get(&(job.tenant_id.clone(), job.agent_id.clone()))
+                    .ok_or_else(|| ControlError::NotFound {
+                        kind: "agent",
+                        id: job.agent_id.clone(),
+                    })?;
+                if agent.host_id != job.host_id {
+                    return Err(ControlError::NotFound {
+                        kind: "agent on host",
+                        id: job.agent_id.clone(),
+                    });
+                }
+                if let Some(existing) = self.jobs.get(&(job.tenant_id.clone(), job.job_id.clone()))
+                    && existing != job
+                {
+                    return Err(ControlError::JobConflict(job.job_id.clone()));
+                }
+                Ok(())
+            }
+            Event::JobDispatched(dispatch) => {
+                validate_session_id(&dispatch.session_id)?;
+                validate_timestamp(dispatch.dispatched_at_unix_ms)?;
+                let job = self
+                    .jobs
+                    .get(&(dispatch.tenant_id.clone(), dispatch.job_id.clone()))
+                    .ok_or_else(|| ControlError::NotFound {
+                        kind: "job",
+                        id: dispatch.job_id.clone(),
+                    })?;
+                match job.state {
+                    ControlJobState::Created => {}
+                    ControlJobState::Dispatched
+                        if job.session_id.as_deref() == Some(dispatch.session_id.as_str())
+                            && job.dispatched_at_unix_ms
+                                == Some(dispatch.dispatched_at_unix_ms) =>
+                    {
+                        return Ok(());
+                    }
+                    state => {
+                        return Err(ControlError::InvalidTransition {
+                            job_id: dispatch.job_id.clone(),
+                            from: state,
+                            to: ControlJobState::Dispatched,
+                        });
+                    }
+                }
+                if dispatch.dispatched_at_unix_ms < job.created_at_unix_ms {
+                    return Err(ControlError::InvalidField("dispatched_at_unix_ms"));
+                }
+                Ok(())
+            }
+            Event::JobStateChanged(transition) => {
+                validate_timestamp(transition.finished_at_unix_ms)?;
+                if let Some(code) = &transition.error_code {
+                    validate_error_code(code, "error_code")
+                        .map_err(|_| ControlError::InvalidField("error_code"))?;
+                }
+                let job = self
+                    .jobs
+                    .get(&(transition.tenant_id.clone(), transition.job_id.clone()))
+                    .ok_or_else(|| ControlError::NotFound {
+                        kind: "job",
+                        id: transition.job_id.clone(),
+                    })?;
+                if !transition.state.is_terminal() {
+                    return Err(ControlError::InvalidField("state"));
+                }
+                if job.state == transition.state
+                    && job.finished_at_unix_ms == Some(transition.finished_at_unix_ms)
+                    && job.error_code == transition.error_code
+                {
+                    return Ok(());
+                }
+                if job.state.is_terminal() {
+                    return Err(ControlError::InvalidTransition {
+                        job_id: transition.job_id.clone(),
+                        from: job.state,
+                        to: transition.state,
+                    });
+                }
+                if job.state == ControlJobState::Created
+                    && transition.state != ControlJobState::Cancelled
+                {
+                    return Err(ControlError::InvalidTransition {
+                        job_id: transition.job_id.clone(),
+                        from: job.state,
+                        to: transition.state,
+                    });
+                }
+                let earliest = job.dispatched_at_unix_ms.unwrap_or(job.created_at_unix_ms);
+                if transition.finished_at_unix_ms < earliest {
+                    return Err(ControlError::InvalidField("finished_at_unix_ms"));
+                }
+                validate_terminal_code(transition.state, transition.error_code.as_deref())?;
+                Ok(())
+            }
+        }
+    }
+
+    fn apply_event(&mut self, event: &Event) -> Result<(), ControlError> {
+        match event {
+            Event::HostRegistered(record) => {
+                self.hosts.insert(
+                    (record.tenant_id.clone(), record.host_id.clone()),
+                    record.clone(),
+                );
+            }
+            Event::AgentRegistered(record) => {
+                self.agents.insert(
+                    (record.tenant_id.clone(), record.agent_id.clone()),
+                    record.clone(),
+                );
+            }
+            Event::EnrollmentIssued(record) => {
+                self.enrollments
+                    .insert(record.token_hash.clone(), record.clone());
+            }
+            Event::EnrollmentConsumed(consumption) => {
+                let grant = self
+                    .enrollments
+                    .get_mut(&consumption.token_hash)
+                    .ok_or(ControlError::EnrollmentUnknown)?;
+                grant.consumed_at_unix_ms = Some(consumption.consumed_at_unix_ms);
+                grant.consumed_by_session_id = Some(consumption.session_id.clone());
+            }
+            Event::JobCreated(job) => {
+                self.jobs
+                    .insert((job.tenant_id.clone(), job.job_id.clone()), job.clone());
+            }
+            Event::JobDispatched(dispatch) => {
+                let job = self
+                    .jobs
+                    .get_mut(&(dispatch.tenant_id.clone(), dispatch.job_id.clone()))
+                    .ok_or_else(|| ControlError::NotFound {
+                        kind: "job",
+                        id: dispatch.job_id.clone(),
+                    })?;
+                job.state = ControlJobState::Dispatched;
+                job.session_id = Some(dispatch.session_id.clone());
+                job.dispatched_at_unix_ms = Some(dispatch.dispatched_at_unix_ms);
+            }
+            Event::JobStateChanged(transition) => {
+                let job = self
+                    .jobs
+                    .get_mut(&(transition.tenant_id.clone(), transition.job_id.clone()))
+                    .ok_or_else(|| ControlError::NotFound {
+                        kind: "job",
+                        id: transition.job_id.clone(),
+                    })?;
+                job.state = transition.state;
+                job.finished_at_unix_ms = Some(transition.finished_at_unix_ms);
+                job.error_code = transition.error_code.clone();
+            }
+        }
+        Ok(())
+    }
+}
+
+fn validate_host_record(record: &HostRecord) -> Result<(), ControlError> {
+    validate_id(&record.tenant_id, "tenant_id")
+        .map_err(|_| ControlError::InvalidField("tenant_id"))?;
+    validate_id(&record.host_id, "host_id").map_err(|_| ControlError::InvalidField("host_id"))?;
+    validate_id(&record.environment, "environment")
+        .map_err(|_| ControlError::InvalidField("environment"))?;
+    validate_timestamp(record.registered_at_unix_ms)
+}
+
+fn validate_agent_record(record: &AgentRecord) -> Result<(), ControlError> {
+    validate_id(&record.tenant_id, "tenant_id")
+        .map_err(|_| ControlError::InvalidField("tenant_id"))?;
+    validate_id(&record.host_id, "host_id").map_err(|_| ControlError::InvalidField("host_id"))?;
+    validate_id(&record.agent_id, "agent_id")
+        .map_err(|_| ControlError::InvalidField("agent_id"))?;
+    validate_id(&record.environment, "environment")
+        .map_err(|_| ControlError::InvalidField("environment"))?;
+    if !is_lower_hex_64(&record.public_key_hex) {
+        return Err(ControlError::InvalidPublicKey);
+    }
+    validate_timestamp(record.registered_at_unix_ms)
+}
+
+fn validate_enrollment_record(record: &EnrollmentGrant) -> Result<(), ControlError> {
+    if !is_lower_hex_64(&record.token_hash) {
+        return Err(ControlError::InvalidField("token_hash"));
+    }
+    validate_id(&record.tenant_id, "tenant_id")
+        .map_err(|_| ControlError::InvalidField("tenant_id"))?;
+    validate_id(&record.host_id, "host_id").map_err(|_| ControlError::InvalidField("host_id"))?;
+    validate_id(&record.environment, "environment")
+        .map_err(|_| ControlError::InvalidField("environment"))?;
+    validate_id(&record.agent_id, "agent_id")
+        .map_err(|_| ControlError::InvalidField("agent_id"))?;
+    validate_capability_set(&record.capabilities)?;
+    validate_timestamp(record.issued_at_unix_ms)?;
+    if record.expires_at_unix_ms <= record.issued_at_unix_ms {
+        return Err(ControlError::InvalidField("expires_at_unix_ms"));
+    }
+    let ttl_ms = record.expires_at_unix_ms - record.issued_at_unix_ms;
+    if !(MIN_TTL_MS..=MAX_TTL_MS).contains(&ttl_ms) {
+        return Err(ControlError::InvalidField("expires_at_unix_ms"));
+    }
+    if let Some(consumed_at) = record.consumed_at_unix_ms {
+        validate_timestamp(consumed_at)?;
+        if consumed_at < record.issued_at_unix_ms || consumed_at >= record.expires_at_unix_ms {
+            return Err(ControlError::InvalidField("consumed_at_unix_ms"));
+        }
+        if record.consumed_by_session_id.is_none() {
+            return Err(ControlError::InvalidField("consumed_by_session_id"));
+        }
+    }
+    if let Some(session_id) = &record.consumed_by_session_id {
+        validate_session_id(session_id)?;
+    }
+    Ok(())
+}
+
+fn validate_job_record(job: &ControlJob) -> Result<(), ControlError> {
+    validate_id(&job.tenant_id, "tenant_id")
+        .map_err(|_| ControlError::InvalidField("tenant_id"))?;
+    validate_id(&job.host_id, "host_id").map_err(|_| ControlError::InvalidField("host_id"))?;
+    validate_id(&job.agent_id, "agent_id").map_err(|_| ControlError::InvalidField("agent_id"))?;
+    validate_id(&job.job_id, "job_id").map_err(|_| ControlError::InvalidField("job_id"))?;
+    let operation = OperationId::parse(&job.operation_id)
+        .ok_or_else(|| ControlError::InvalidOperation(job.operation_id.clone()))?;
+    if operation.spec().version != job.operation_version {
+        return Err(ControlError::InvalidOperationVersion {
+            operation_id: job.operation_id.clone(),
+            version: job.operation_version,
+        });
+    }
+    if !is_lower_hex_64(&job.parameter_hash) {
+        return Err(ControlError::InvalidParameterHash);
+    }
+    validate_timestamp(job.created_at_unix_ms)?;
+    if let Some(dispatched_at) = job.dispatched_at_unix_ms {
+        validate_timestamp(dispatched_at)?;
+        if dispatched_at < job.created_at_unix_ms {
+            return Err(ControlError::InvalidField("dispatched_at_unix_ms"));
+        }
+    }
+    if let Some(session_id) = &job.session_id {
+        validate_session_id(session_id)?;
+    }
+    if let Some(finished_at) = job.finished_at_unix_ms {
+        validate_timestamp(finished_at)?;
+        let earliest = job.dispatched_at_unix_ms.unwrap_or(job.created_at_unix_ms);
+        if finished_at < earliest {
+            return Err(ControlError::InvalidField("finished_at_unix_ms"));
+        }
+    }
+    if let Some(code) = &job.error_code {
+        validate_error_code(code, "error_code")
+            .map_err(|_| ControlError::InvalidField("error_code"))?;
+    }
+    match job.state {
+        ControlJobState::Created => {
+            if job.dispatched_at_unix_ms.is_some()
+                || job.session_id.is_some()
+                || job.finished_at_unix_ms.is_some()
+                || job.error_code.is_some()
+            {
+                return Err(ControlError::InvalidField("state"));
+            }
+        }
+        ControlJobState::Dispatched => {
+            if job.dispatched_at_unix_ms.is_none()
+                || job.session_id.is_none()
+                || job.finished_at_unix_ms.is_some()
+                || job.error_code.is_some()
+            {
+                return Err(ControlError::InvalidField("state"));
+            }
+        }
+        ControlJobState::Cancelled => {
+            if job.finished_at_unix_ms.is_none() {
+                return Err(ControlError::InvalidField("finished_at_unix_ms"));
+            }
+            if job.dispatched_at_unix_ms.is_some() != job.session_id.is_some() {
+                return Err(ControlError::InvalidField("session_id"));
+            }
+        }
+        state => {
+            if job.finished_at_unix_ms.is_none() {
+                return Err(ControlError::InvalidField("finished_at_unix_ms"));
+            }
+            if job.dispatched_at_unix_ms.is_none() || job.session_id.is_none() {
+                return Err(ControlError::InvalidField("dispatched_at_unix_ms"));
+            }
+            validate_terminal_code(state, job.error_code.as_deref())?;
+        }
+    }
+    Ok(())
+}
+
+fn validate_terminal_code(
+    state: ControlJobState,
+    error_code: Option<&str>,
+) -> Result<(), ControlError> {
+    match state {
+        ControlJobState::Succeeded | ControlJobState::Cancelled => Ok(()),
+        ControlJobState::Failed | ControlJobState::UnknownOutcome => {
+            let code = error_code.ok_or(ControlError::InvalidField("error_code"))?;
+            validate_error_code(code, "error_code")
+                .map_err(|_| ControlError::InvalidField("error_code"))
+        }
+        ControlJobState::Created | ControlJobState::Dispatched => {
+            Err(ControlError::InvalidField("state"))
+        }
+    }
+}
+
+fn result_transition(
+    status: ResultStatus,
+    error_code: Option<&str>,
+) -> Result<(ControlJobState, Option<String>), ControlError> {
+    match status {
+        ResultStatus::Ok => {
+            if error_code.is_some() {
+                return Err(ControlError::InvalidField("error_code"));
+            }
+            Ok((ControlJobState::Succeeded, None))
+        }
+        ResultStatus::Failed => {
+            let code = error_code.ok_or(ControlError::InvalidField("error_code"))?;
+            validate_error_code(code, "error_code")
+                .map_err(|_| ControlError::InvalidField("error_code"))?;
+            Ok((ControlJobState::Failed, Some(code.to_owned())))
+        }
+        ResultStatus::Denied => {
+            let code = error_code.unwrap_or("policy_denied");
+            validate_error_code(code, "error_code")
+                .map_err(|_| ControlError::InvalidField("error_code"))?;
+            Ok((ControlJobState::Failed, Some(code.to_owned())))
+        }
+        ResultStatus::Timeout => {
+            let code = error_code.unwrap_or("timeout");
+            validate_error_code(code, "error_code")
+                .map_err(|_| ControlError::InvalidField("error_code"))?;
+            Ok((ControlJobState::UnknownOutcome, Some(code.to_owned())))
+        }
+        ResultStatus::UnknownOutcome => {
+            let code = error_code.unwrap_or("unknown_outcome");
+            validate_error_code(code, "error_code")
+                .map_err(|_| ControlError::InvalidField("error_code"))?;
+            Ok((ControlJobState::UnknownOutcome, Some(code.to_owned())))
+        }
+        ResultStatus::Unspecified => Err(ControlError::InvalidField("status")),
+    }
+}
+
+fn validate_capability_set(capabilities: &BTreeSet<String>) -> Result<(), ControlError> {
+    if capabilities.is_empty() {
+        return Err(ControlError::InvalidField("capabilities"));
+    }
+    let values: Vec<String> = capabilities.iter().cloned().collect();
+    validate_capabilities(&values).map_err(|_| ControlError::InvalidField("capabilities"))?;
+    for capability in capabilities {
+        if OperationId::parse(capability).is_none() {
+            return Err(ControlError::InvalidOperation(capability.clone()));
+        }
+    }
+    Ok(())
+}
+
+fn validate_ttl(ttl_ms: u64) -> Result<(), ControlError> {
+    if (MIN_TTL_MS..=MAX_TTL_MS).contains(&ttl_ms) {
+        Ok(())
+    } else {
+        Err(ControlError::InvalidField("ttl_ms"))
+    }
+}
+
+fn validate_timestamp(value: u64) -> Result<(), ControlError> {
+    if value == 0 {
+        Err(ControlError::InvalidField("unix_ms"))
+    } else {
+        Ok(())
+    }
+}
+
+fn validate_session_id(value: &str) -> Result<(), ControlError> {
+    if value.trim().is_empty()
+        || value.chars().count() > MAX_SESSION_ID_CHARS
+        || value.chars().any(char::is_control)
+    {
+        return Err(ControlError::InvalidField("session_id"));
+    }
+    Ok(())
+}
+
+fn is_lower_hex_64(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+fn token_is_well_formed(token: &str) -> bool {
+    token.len() == TOKEN_CHARS
+        && token.starts_with(TOKEN_PREFIX)
+        && token[TOKEN_PREFIX.len()..]
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+fn generate_token() -> Result<String, ControlError> {
+    let mut bytes = [0u8; 32];
+    fill(&mut bytes).map_err(|_| ControlError::Randomness)?;
+    let mut token = String::with_capacity(TOKEN_CHARS);
+    token.push_str(TOKEN_PREFIX);
+    for byte in bytes {
+        use std::fmt::Write as _;
+        write!(&mut token, "{byte:02x}").map_err(|_| ControlError::Randomness)?;
+    }
+    Ok(token)
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    let mut output = String::with_capacity(64);
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut output, "{byte:02x}");
+    }
+    output
+}
+
+fn replay(file: &File) -> Result<(State, u64, Option<u64>), ControlError> {
+    let mut reader = BufReader::new(file.try_clone()?);
+    let mut state = State::default();
+    let mut next_seq = 0u64;
+    let mut offset = 0u64;
+    let mut valid_len = 0u64;
+    let mut line_number = 0usize;
+    let mut buffer = Vec::new();
+
+    loop {
+        match read_bounded_line(&mut reader, &mut buffer)? {
+            LineRead::Eof => break,
+            LineRead::Line { complete } => {
+                line_number += 1;
+                let length = buffer.len() as u64;
+                if !complete {
+                    // A trailing partial record is a torn append. Discard it.
+                    return Ok((state, next_seq, Some(valid_len)));
+                }
+                offset += length;
+                let content = &buffer[..buffer.len().saturating_sub(1)];
+                if content.is_empty() {
+                    return Err(ControlError::Corrupt(format!(
+                        "line {line_number} is empty"
+                    )));
+                }
+                let entry: LogEntry = serde_json::from_slice(content).map_err(|error| {
+                    ControlError::Corrupt(format!("line {line_number}: {error}"))
+                })?;
+                if entry.schema_version != CONTROL_SCHEMA_VERSION {
+                    return Err(ControlError::SchemaUnsupported(entry.schema_version));
+                }
+                if entry.seq != next_seq {
+                    return Err(ControlError::Corrupt(format!(
+                        "line {line_number}: expected seq {next_seq}, found {}",
+                        entry.seq
+                    )));
+                }
+                validate_timestamp(entry.recorded_at_unix_ms)?;
+                state.validate_event(&entry.event).map_err(|error| {
+                    ControlError::Corrupt(format!(
+                        "line {line_number}: {} ({})",
+                        error,
+                        error.code()
+                    ))
+                })?;
+                state.apply_event(&entry.event)?;
+                next_seq += 1;
+                valid_len = offset;
+            }
+        }
+    }
+    Ok((state, next_seq, None))
+}
+
+enum LineRead {
+    Eof,
+    Line { complete: bool },
+}
+
+fn read_bounded_line(
+    reader: &mut impl BufRead,
+    buffer: &mut Vec<u8>,
+) -> Result<LineRead, ControlError> {
+    buffer.clear();
+    loop {
+        let available = reader.fill_buf()?;
+        if available.is_empty() {
+            if buffer.is_empty() {
+                return Ok(LineRead::Eof);
+            }
+            return Ok(LineRead::Line { complete: false });
+        }
+        if let Some(position) = available.iter().position(|byte| *byte == b'\n') {
+            let take = position + 1;
+            if buffer.len() + take > MAX_LINE_BYTES + 1 {
+                return Err(ControlError::RecordTooLarge(buffer.len() + take));
+            }
+            buffer.extend_from_slice(&available[..take]);
+            reader.consume(take);
+            return Ok(LineRead::Line { complete: true });
+        }
+        if buffer.len() + available.len() > MAX_LINE_BYTES + 1 {
+            return Err(ControlError::RecordTooLarge(buffer.len() + available.len()));
+        }
+        buffer.extend_from_slice(available);
+        let take = available.len();
+        reader.consume(take);
+    }
+}
+
+fn lock_exclusive(file: &File, path: &Path) -> Result<(), ControlError> {
+    use std::os::unix::io::AsRawFd;
+
+    // SAFETY: `flock` only inspects the valid descriptor and retains no pointer.
+    let result = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    if result == 0 {
+        return Ok(());
+    }
+    let error = io::Error::last_os_error();
+    if error.kind() == io::ErrorKind::WouldBlock {
+        Err(ControlError::LockedAt(path.to_path_buf()))
+    } else {
+        Err(ControlError::Io(error))
+    }
+}
+
+#[cfg(not(unix))]
+fn lock_exclusive(_file: &File, _path: &Path) -> Result<(), ControlError> {
+    Ok(())
+}
+
+fn sync_parent(path: &Path) -> Result<(), ControlError> {
+    #[cfg(unix)]
+    {
+        let Some(parent) = path.parent() else {
+            return Ok(());
+        };
+        if parent.as_os_str().is_empty() {
+            return Ok(());
+        }
+        let directory = File::open(parent)?;
+        directory.sync_all()?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use super::*;
+
+    static NEXT_DIR: AtomicU64 = AtomicU64::new(0);
+
+    struct TempDir {
+        path: PathBuf,
+    }
+
+    impl TempDir {
+        fn new() -> Self {
+            let unique = NEXT_DIR.fetch_add(1, Ordering::Relaxed);
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos();
+            let path = std::env::temp_dir().join(format!(
+                "agent-control-test-{}-{}-{}",
+                std::process::id(),
+                nanos,
+                unique
+            ));
+            std::fs::create_dir_all(&path).expect("temp dir");
+            Self { path }
+        }
+
+        fn store_path(&self) -> PathBuf {
+            self.path.join("control.jsonl")
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+
+    const NOW: u64 = 1_000_000;
+    const PARAM_HASH: &str = "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a";
+
+    fn public_key() -> String {
+        "a".repeat(64)
+    }
+
+    fn capabilities(values: &[&str]) -> BTreeSet<String> {
+        values.iter().map(|value| (*value).to_owned()).collect()
+    }
+
+    fn binding(
+        tenant: &str,
+        host: &str,
+        environment: &str,
+        agent: &str,
+        caps: &[&str],
+    ) -> EnrollmentBinding {
+        EnrollmentBinding::new(tenant, host, environment, agent, capabilities(caps))
+            .expect("binding")
+    }
+
+    fn seed(store: &mut ControlStore) {
+        store
+            .register_host("tenant-a", "host-1", "prod", NOW)
+            .expect("host");
+        store
+            .register_agent("tenant-a", "host-1", "agent-1", public_key(), NOW + 1)
+            .expect("agent");
+    }
+
+    fn issue(store: &mut ControlStore) -> IssuedEnrollment {
+        store
+            .issue_enrollment(
+                "tenant-a",
+                "host-1",
+                "agent-1",
+                capabilities(&["host.uptime.inspect"]),
+                MIN_TTL_MS,
+                NOW,
+            )
+            .expect("issue")
+    }
+
+    fn create_job(store: &mut ControlStore, tenant: &str, job_id: &str) -> ControlJob {
+        store
+            .create_job(
+                tenant,
+                "host-1",
+                "agent-1",
+                job_id,
+                "host.uptime.inspect",
+                1,
+                PARAM_HASH,
+                NOW + 10,
+            )
+            .expect("job")
+    }
+
+    #[test]
+    fn hosts_and_agents_survive_reopen() {
+        let dir = TempDir::new();
+        let path = dir.store_path();
+        {
+            let mut store = ControlStore::open(&path).expect("open");
+            seed(&mut store);
+            assert_eq!(store.host_count(), 1);
+            assert_eq!(store.agent_count(), 1);
+        }
+
+        let store = ControlStore::open(&path).expect("reopen");
+        let host = store.host("tenant-a", "host-1").expect("host");
+        assert_eq!(host.environment, "prod");
+        let agent = store.agent("tenant-a", "agent-1").expect("agent");
+        assert_eq!(agent.host_id, "host-1");
+        assert_eq!(agent.public_key_hex, public_key());
+        assert_eq!(store.last_sequence(), 2);
+    }
+
+    #[test]
+    fn registration_is_idempotent_and_conflicts_fail() {
+        let dir = TempDir::new();
+        let mut store = ControlStore::open(dir.store_path()).expect("open");
+
+        let first = store
+            .register_host("tenant-a", "host-1", "prod", NOW)
+            .expect("host");
+        let second = store
+            .register_host("tenant-a", "host-1", "prod", NOW + 500)
+            .expect("idempotent host");
+        assert_eq!(first, second);
+        assert_eq!(first.registered_at_unix_ms, NOW);
+
+        let conflict = store
+            .register_host("tenant-a", "host-1", "staging", NOW + 600)
+            .expect_err("conflicting environment");
+        assert!(matches!(conflict, ControlError::HostConflict(_)));
+
+        let agent = store
+            .register_agent("tenant-a", "host-1", "agent-1", public_key(), NOW + 700)
+            .expect("agent");
+        let same = store
+            .register_agent("tenant-a", "host-1", "agent-1", public_key(), NOW + 800)
+            .expect("idempotent agent");
+        assert_eq!(agent, same);
+
+        let conflict = store
+            .register_agent("tenant-a", "host-1", "agent-1", "b".repeat(64), NOW + 900)
+            .expect_err("conflicting key");
+        assert!(matches!(conflict, ControlError::AgentConflict(_)));
+
+        let missing = store
+            .register_agent("tenant-a", "host-9", "agent-9", public_key(), NOW + 1_000)
+            .expect_err("unknown host");
+        assert!(matches!(
+            missing,
+            ControlError::NotFound { kind: "host", .. }
+        ));
+    }
+
+    #[test]
+    fn enrollment_is_hashed_single_use_and_durable() {
+        let dir = TempDir::new();
+        let path = dir.store_path();
+        let secret;
+        let token_hash;
+        {
+            let mut store = ControlStore::open(&path).expect("open");
+            seed(&mut store);
+            let issued = issue(&mut store);
+            secret = issued.expose_secret().to_owned();
+            token_hash = issued.token_hash().to_owned();
+            assert_eq!(issued.record().agent_id, "agent-1");
+            assert!(!issued.record().is_consumed());
+        }
+
+        let raw = std::fs::read_to_string(&path).expect("read log");
+        assert!(raw.contains(&token_hash));
+        assert!(!raw.contains(&secret));
+        assert!(!raw.contains("enr_"));
+
+        let mut store = ControlStore::open(&path).expect("reopen");
+        let identity = store
+            .consume_enrollment(
+                &secret,
+                &binding(
+                    "tenant-a",
+                    "host-1",
+                    "prod",
+                    "agent-1",
+                    &["host.uptime.inspect"],
+                ),
+                "ses_1",
+                NOW + 1,
+            )
+            .expect("consume");
+        assert_eq!(identity.tenant_id, "tenant-a");
+        assert_eq!(
+            identity.capabilities,
+            capabilities(&["host.uptime.inspect"])
+        );
+
+        let second = store
+            .consume_enrollment(
+                &secret,
+                &binding(
+                    "tenant-a",
+                    "host-1",
+                    "prod",
+                    "agent-1",
+                    &["host.uptime.inspect"],
+                ),
+                "ses_2",
+                NOW + 2,
+            )
+            .expect_err("single use");
+        assert!(matches!(second, ControlError::EnrollmentConsumed));
+        drop(store);
+
+        let mut store = ControlStore::open(&path).expect("reopen consumed");
+        let record = store.enrollment_by_hash(&token_hash).expect("record");
+        assert_eq!(record.consumed_by_session_id.as_deref(), Some("ses_1"));
+        let third = store
+            .consume_enrollment(
+                &secret,
+                &binding(
+                    "tenant-a",
+                    "host-1",
+                    "prod",
+                    "agent-1",
+                    &["host.uptime.inspect"],
+                ),
+                "ses_3",
+                NOW + 3,
+            )
+            .expect_err("durable single use");
+        assert!(matches!(third, ControlError::EnrollmentConsumed));
+    }
+
+    #[test]
+    fn binding_or_capability_mismatch_does_not_consume_the_token() {
+        let dir = TempDir::new();
+        let mut store = ControlStore::open(dir.store_path()).expect("open");
+        seed(&mut store);
+        let issued = issue(&mut store);
+        let secret = issued.expose_secret();
+
+        let wrong_host = store
+            .consume_enrollment(
+                secret,
+                &binding(
+                    "tenant-a",
+                    "host-2",
+                    "prod",
+                    "agent-1",
+                    &["host.uptime.inspect"],
+                ),
+                "ses_1",
+                NOW + 1,
+            )
+            .expect_err("wrong host");
+        assert!(matches!(
+            wrong_host,
+            ControlError::EnrollmentBindingMismatch
+        ));
+
+        let wrong_agent = store
+            .consume_enrollment(
+                secret,
+                &binding(
+                    "tenant-a",
+                    "host-1",
+                    "prod",
+                    "agent-2",
+                    &["host.uptime.inspect"],
+                ),
+                "ses_1",
+                NOW + 2,
+            )
+            .expect_err("wrong agent");
+        assert!(matches!(
+            wrong_agent,
+            ControlError::EnrollmentBindingMismatch
+        ));
+
+        let wrong_capability = store
+            .consume_enrollment(
+                secret,
+                &binding(
+                    "tenant-a",
+                    "host-1",
+                    "prod",
+                    "agent-1",
+                    &["host.memory.inspect"],
+                ),
+                "ses_1",
+                NOW + 3,
+            )
+            .expect_err("wrong capability");
+        assert!(matches!(
+            wrong_capability,
+            ControlError::EnrollmentCapabilityNotGranted(_)
+        ));
+
+        let unknown = store
+            .consume_enrollment(
+                &format!("{TOKEN_PREFIX}{}", "0".repeat(64)),
+                &binding(
+                    "tenant-a",
+                    "host-1",
+                    "prod",
+                    "agent-1",
+                    &["host.uptime.inspect"],
+                ),
+                "ses_1",
+                NOW + 4,
+            )
+            .expect_err("unknown token");
+        assert!(matches!(unknown, ControlError::EnrollmentUnknown));
+
+        store
+            .consume_enrollment(
+                secret,
+                &binding(
+                    "tenant-a",
+                    "host-1",
+                    "prod",
+                    "agent-1",
+                    &["host.uptime.inspect"],
+                ),
+                "ses_ok",
+                NOW + 5,
+            )
+            .expect("legitimate retry succeeds");
+    }
+
+    #[test]
+    fn expired_enrollment_is_rejected() {
+        let dir = TempDir::new();
+        let mut store = ControlStore::open(dir.store_path()).expect("open");
+        seed(&mut store);
+        let issued = issue(&mut store);
+        let error = store
+            .consume_enrollment(
+                issued.expose_secret(),
+                &binding(
+                    "tenant-a",
+                    "host-1",
+                    "prod",
+                    "agent-1",
+                    &["host.uptime.inspect"],
+                ),
+                "ses_1",
+                NOW + MIN_TTL_MS,
+            )
+            .expect_err("expired");
+        assert!(matches!(error, ControlError::EnrollmentExpired));
+    }
+
+    #[test]
+    fn enrollment_requires_a_registered_agent_and_known_capabilities() {
+        let dir = TempDir::new();
+        let mut store = ControlStore::open(dir.store_path()).expect("open");
+        seed(&mut store);
+
+        let missing = store
+            .issue_enrollment(
+                "tenant-a",
+                "host-1",
+                "agent-9",
+                capabilities(&["host.uptime.inspect"]),
+                MIN_TTL_MS,
+                NOW,
+            )
+            .expect_err("unknown agent");
+        assert!(matches!(
+            missing,
+            ControlError::NotFound { kind: "agent", .. }
+        ));
+
+        let unknown_operation = store
+            .issue_enrollment(
+                "tenant-a",
+                "host-1",
+                "agent-1",
+                capabilities(&["shell.exec"]),
+                MIN_TTL_MS,
+                NOW,
+            )
+            .expect_err("unknown capability");
+        assert!(matches!(
+            unknown_operation,
+            ControlError::InvalidOperation(_)
+        ));
+
+        let empty = store
+            .issue_enrollment(
+                "tenant-a",
+                "host-1",
+                "agent-1",
+                BTreeSet::new(),
+                MIN_TTL_MS,
+                NOW,
+            )
+            .expect_err("empty capabilities");
+        assert!(matches!(empty, ControlError::InvalidField("capabilities")));
+
+        let ttl = store
+            .issue_enrollment(
+                "tenant-a",
+                "host-1",
+                "agent-1",
+                capabilities(&["host.uptime.inspect"]),
+                MIN_TTL_MS - 1,
+                NOW,
+            )
+            .expect_err("ttl too small");
+        assert!(matches!(ttl, ControlError::InvalidField("ttl_ms")));
+    }
+
+    #[test]
+    fn job_is_persisted_before_dispatch_and_survives_reopen() {
+        let dir = TempDir::new();
+        let path = dir.store_path();
+        {
+            let mut store = ControlStore::open(&path).expect("open");
+            seed(&mut store);
+            let job = create_job(&mut store, "tenant-a", "job-1");
+            assert_eq!(job.state, ControlJobState::Created);
+            assert_eq!(store.pending_jobs("tenant-a").len(), 1);
+        }
+
+        let mut store = ControlStore::open(&path).expect("reopen");
+        let pending = store.pending_jobs("tenant-a");
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].job_id, "job-1");
+
+        let dispatched = store
+            .mark_dispatched("tenant-a", "job-1", "ses_1", NOW + 20)
+            .expect("dispatch");
+        assert_eq!(dispatched.state, ControlJobState::Dispatched);
+        assert_eq!(dispatched.session_id.as_deref(), Some("ses_1"));
+        assert!(store.pending_jobs("tenant-a").is_empty());
+        drop(store);
+
+        let store = ControlStore::open(&path).expect("reopen dispatched");
+        let job = store.job("tenant-a", "job-1").expect("job");
+        assert_eq!(job.state, ControlJobState::Dispatched);
+        assert_eq!(job.dispatched_at_unix_ms, Some(NOW + 20));
+        assert_eq!(store.pending_jobs("tenant-a").len(), 0);
+    }
+
+    #[test]
+    fn job_creation_validates_intent_and_is_idempotent() {
+        let dir = TempDir::new();
+        let mut store = ControlStore::open(dir.store_path()).expect("open");
+        seed(&mut store);
+        let first = create_job(&mut store, "tenant-a", "job-1");
+        let second = create_job(&mut store, "tenant-a", "job-1");
+        assert_eq!(first, second);
+
+        let conflict = store
+            .create_job(
+                "tenant-a",
+                "host-1",
+                "agent-1",
+                "job-1",
+                "host.uptime.inspect",
+                1,
+                &"b".repeat(64),
+                NOW + 30,
+            )
+            .expect_err("conflicting intent");
+        assert!(matches!(conflict, ControlError::JobConflict(_)));
+
+        let unknown_operation = store
+            .create_job(
+                "tenant-a",
+                "host-1",
+                "agent-1",
+                "job-2",
+                "shell.exec",
+                1,
+                PARAM_HASH,
+                NOW + 30,
+            )
+            .expect_err("unknown operation");
+        assert!(matches!(
+            unknown_operation,
+            ControlError::InvalidOperation(_)
+        ));
+
+        let version = store
+            .create_job(
+                "tenant-a",
+                "host-1",
+                "agent-1",
+                "job-2",
+                "host.uptime.inspect",
+                2,
+                PARAM_HASH,
+                NOW + 30,
+            )
+            .expect_err("bad version");
+        assert!(matches!(
+            version,
+            ControlError::InvalidOperationVersion { .. }
+        ));
+
+        let hash = store
+            .create_job(
+                "tenant-a",
+                "host-1",
+                "agent-1",
+                "job-2",
+                "host.uptime.inspect",
+                1,
+                "not-a-hash",
+                NOW + 30,
+            )
+            .expect_err("bad hash");
+        assert!(matches!(hash, ControlError::InvalidParameterHash));
+    }
+
+    #[test]
+    fn result_mapping_is_explicit_and_terminal() {
+        let dir = TempDir::new();
+        let mut store = ControlStore::open(dir.store_path()).expect("open");
+        seed(&mut store);
+        create_job(&mut store, "tenant-a", "job-ok");
+        create_job(&mut store, "tenant-a", "job-timeout");
+        create_job(&mut store, "tenant-a", "job-denied");
+
+        let early = store
+            .record_result("tenant-a", "job-ok", ResultStatus::Ok, None, NOW + 20)
+            .expect_err("result before dispatch");
+        assert!(matches!(early, ControlError::InvalidTransition { .. }));
+
+        store
+            .mark_dispatched("tenant-a", "job-ok", "ses_1", NOW + 20)
+            .expect("dispatch");
+        store
+            .mark_dispatched("tenant-a", "job-timeout", "ses_1", NOW + 20)
+            .expect("dispatch");
+        store
+            .mark_dispatched("tenant-a", "job-denied", "ses_1", NOW + 20)
+            .expect("dispatch");
+
+        let ok = store
+            .record_result("tenant-a", "job-ok", ResultStatus::Ok, None, NOW + 30)
+            .expect("ok");
+        assert_eq!(ok.state, ControlJobState::Succeeded);
+        assert!(ok.error_code.is_none());
+        let duplicate = store
+            .record_result("tenant-a", "job-ok", ResultStatus::Ok, None, NOW + 31)
+            .expect("idempotent terminal result");
+        assert_eq!(duplicate.state, ControlJobState::Succeeded);
+
+        let conflicting = store
+            .record_result(
+                "tenant-a",
+                "job-ok",
+                ResultStatus::Failed,
+                Some("probe_failed"),
+                NOW + 32,
+            )
+            .expect_err("conflicting terminal state");
+        assert!(matches!(
+            conflicting,
+            ControlError::InvalidTransition { .. }
+        ));
+
+        let missing_code = store
+            .record_result(
+                "tenant-a",
+                "job-timeout",
+                ResultStatus::Failed,
+                None,
+                NOW + 33,
+            )
+            .expect_err("failed requires a code");
+        assert!(matches!(
+            missing_code,
+            ControlError::InvalidField("error_code")
+        ));
+
+        let timeout = store
+            .record_result(
+                "tenant-a",
+                "job-timeout",
+                ResultStatus::Timeout,
+                None,
+                NOW + 34,
+            )
+            .expect("timeout");
+        assert_eq!(timeout.state, ControlJobState::UnknownOutcome);
+        assert_eq!(timeout.error_code.as_deref(), Some("timeout"));
+
+        let denied = store
+            .record_result(
+                "tenant-a",
+                "job-denied",
+                ResultStatus::Denied,
+                None,
+                NOW + 35,
+            )
+            .expect("denied");
+        assert_eq!(denied.state, ControlJobState::Failed);
+        assert_eq!(denied.error_code.as_deref(), Some("policy_denied"));
+
+        let unspecified = store
+            .record_result(
+                "tenant-a",
+                "job-denied",
+                ResultStatus::Unspecified,
+                None,
+                NOW + 36,
+            )
+            .expect_err("unspecified status");
+        assert!(matches!(unspecified, ControlError::InvalidField("status")));
+    }
+
+    #[test]
+    fn cancel_is_allowed_before_dispatch_and_rejected_after_terminal() {
+        let dir = TempDir::new();
+        let mut store = ControlStore::open(dir.store_path()).expect("open");
+        seed(&mut store);
+        create_job(&mut store, "tenant-a", "job-1");
+        create_job(&mut store, "tenant-a", "job-2");
+        create_job(&mut store, "tenant-a", "job-3");
+
+        let cancelled = store
+            .cancel_job("tenant-a", "job-1", Some("operator_cancelled"), NOW + 20)
+            .expect("cancel created");
+        assert_eq!(cancelled.state, ControlJobState::Cancelled);
+
+        store
+            .mark_dispatched("tenant-a", "job-2", "ses_1", NOW + 20)
+            .expect("dispatch");
+        store
+            .record_result("tenant-a", "job-2", ResultStatus::Ok, None, NOW + 21)
+            .expect("success");
+        let late = store
+            .cancel_job("tenant-a", "job-2", None, NOW + 22)
+            .expect_err("terminal job");
+        assert!(matches!(late, ControlError::InvalidTransition { .. }));
+
+        store
+            .mark_dispatched("tenant-a", "job-3", "ses_1", NOW + 20)
+            .expect("dispatch");
+        let cancelled = store
+            .cancel_job("tenant-a", "job-3", None, NOW + 22)
+            .expect("cancel dispatched");
+        assert_eq!(cancelled.state, ControlJobState::Cancelled);
+    }
+
+    #[test]
+    fn pending_jobs_are_ordered_and_tenant_scoped() {
+        let dir = TempDir::new();
+        let mut store = ControlStore::open(dir.store_path()).expect("open");
+        store
+            .register_host("tenant-a", "host-1", "prod", NOW)
+            .expect("host a");
+        store
+            .register_agent("tenant-a", "host-1", "agent-1", public_key(), NOW + 1)
+            .expect("agent a");
+        store
+            .register_host("tenant-b", "host-1", "prod", NOW)
+            .expect("host b");
+        store
+            .register_agent("tenant-b", "host-1", "agent-1", public_key(), NOW + 1)
+            .expect("agent b");
+
+        store
+            .create_job(
+                "tenant-a",
+                "host-1",
+                "agent-1",
+                "later",
+                "host.uptime.inspect",
+                1,
+                PARAM_HASH,
+                NOW + 100,
+            )
+            .expect("later");
+        store
+            .create_job(
+                "tenant-a",
+                "host-1",
+                "agent-1",
+                "earlier",
+                "host.uptime.inspect",
+                1,
+                PARAM_HASH,
+                NOW + 50,
+            )
+            .expect("earlier");
+        create_job(&mut store, "tenant-b", "other");
+
+        let pending = store.pending_jobs("tenant-a");
+        assert_eq!(
+            pending
+                .iter()
+                .map(|job| job.job_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["earlier", "later"]
+        );
+        assert_eq!(store.pending_jobs("tenant-b").len(), 1);
+        assert_eq!(store.pending_jobs("tenant-c").len(), 0);
+        assert_eq!(store.job("tenant-b", "earlier"), None);
+    }
+
+    #[test]
+    fn torn_tail_is_truncated_and_corrupt_line_fails_closed() {
+        let dir = TempDir::new();
+        let path = dir.store_path();
+        {
+            let mut store = ControlStore::open(&path).expect("open");
+            store
+                .register_host("tenant-a", "host-1", "prod", NOW)
+                .expect("host");
+        }
+
+        let mut file = OpenOptions::new().append(true).open(&path).expect("append");
+        file.write_all(b"{\"schema_version\":1").expect("torn");
+        file.sync_all().expect("sync");
+        drop(file);
+
+        {
+            let mut store = ControlStore::open(&path).expect("reopen torn");
+            assert_eq!(store.last_sequence(), 1);
+            store
+                .register_agent("tenant-a", "host-1", "agent-1", public_key(), NOW + 1)
+                .expect("append after truncate");
+        }
+        let raw = std::fs::read_to_string(&path).expect("read");
+        assert!(raw.ends_with('\n'));
+        assert!(!raw.contains("{\"schema_version\":1\"schema_version\""));
+
+        let corrupt_path = dir.path.join("corrupt.jsonl");
+        std::fs::write(
+            &corrupt_path,
+            "{\"schema_version\":1,\"seq\":0,\"recorded_at_unix_ms\":1,\"event\":{\"type\":\"host_registered\",\"data\":{}}}\n",
+        )
+        .expect("write corrupt");
+        let error = ControlStore::open(&corrupt_path).expect_err("corrupt line");
+        assert!(matches!(error, ControlError::Corrupt(_)));
+    }
+
+    #[test]
+    fn unsupported_schema_version_fails_closed() {
+        let dir = TempDir::new();
+        let path = dir.store_path();
+        {
+            let mut store = ControlStore::open(&path).expect("open");
+            store
+                .register_host("tenant-a", "host-1", "prod", NOW)
+                .expect("host");
+        }
+        let raw = std::fs::read_to_string(&path).expect("read");
+        let upgraded = raw.replace("\"schema_version\":1", "\"schema_version\":2");
+        assert_ne!(raw, upgraded);
+        std::fs::write(&path, upgraded).expect("write");
+        let error = ControlStore::open(&path).expect_err("schema");
+        assert!(matches!(error, ControlError::SchemaUnsupported(2)));
+    }
+
+    #[test]
+    fn duplicate_event_replay_is_idempotent_but_conflicts_fail() {
+        let dir = TempDir::new();
+        let path = dir.store_path();
+        {
+            let mut store = ControlStore::open(&path).expect("open");
+            store
+                .register_host("tenant-a", "host-1", "prod", NOW)
+                .expect("host");
+        }
+
+        let raw = std::fs::read_to_string(&path).expect("read");
+        let mut entry: serde_json::Value =
+            serde_json::from_str(raw.trim_end()).expect("parse line");
+        entry["seq"] = serde_json::json!(1);
+        let mut duplicate = serde_json::to_string(&entry).expect("serialize");
+        duplicate.push('\n');
+        std::fs::write(&path, format!("{raw}{duplicate}")).expect("write duplicate");
+
+        let store = ControlStore::open(&path).expect("idempotent replay");
+        assert_eq!(store.host_count(), 1);
+        assert_eq!(store.last_sequence(), 2);
+        drop(store);
+
+        entry["event"]["data"]["environment"] = serde_json::json!("staging");
+        let mut conflicting = serde_json::to_string(&entry).expect("serialize");
+        conflicting.push('\n');
+        std::fs::write(&path, format!("{raw}{conflicting}")).expect("write conflict");
+        let error = ControlStore::open(&path).expect_err("conflicting replay");
+        assert!(matches!(error, ControlError::Corrupt(_)));
+    }
+
+    #[test]
+    fn exclusive_lock_rejects_a_second_open() {
+        let dir = TempDir::new();
+        let path = dir.store_path();
+        let _store = ControlStore::open(&path).expect("open");
+        let error = ControlStore::open(&path).expect_err("second open");
+        assert!(matches!(error, ControlError::LockedAt(_)));
+    }
+
+    #[test]
+    fn host_and_agent_ids_are_tenant_scoped() {
+        let dir = TempDir::new();
+        let mut store = ControlStore::open(dir.store_path()).expect("open");
+        store
+            .register_host("tenant-a", "host-1", "prod", NOW)
+            .expect("host a");
+        store
+            .register_host("tenant-b", "host-1", "prod", NOW)
+            .expect("host b");
+        store
+            .register_agent("tenant-a", "host-1", "agent-1", public_key(), NOW + 1)
+            .expect("agent a");
+        store
+            .register_agent("tenant-b", "host-1", "agent-1", public_key(), NOW + 1)
+            .expect("agent b");
+
+        assert_eq!(store.host_count(), 2);
+        assert_eq!(store.agent_count(), 2);
+        assert_eq!(
+            store.host("tenant-a", "host-1").expect("a").tenant_id,
+            "tenant-a"
+        );
+        assert_eq!(
+            store.host("tenant-b", "host-1").expect("b").tenant_id,
+            "tenant-b"
+        );
+        assert_eq!(store.host("tenant-c", "host-1"), None);
+    }
+}

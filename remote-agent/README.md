@@ -1,18 +1,20 @@
 # Remote Agent Workspace
 
 This workspace is the Rust track of the remote infrastructure operations work.
-It is deliberately unprivileged. It currently contains three independently
+It is deliberately unprivileged. It currently contains four independently
 testable pieces:
 
 1. A typed R0 host-diagnostics core with a local allowlist.
 2. A durable, append-only job journal with an explicit `unknown_outcome` state.
 3. A versioned mTLS gRPC transport with single-use enrollment and
    journal-wired sessions.
+4. A durable control-plane store for hosts, agents, enrollment hashes, and jobs.
 
 It is **not** a deployable remote agent or control plane. The transport is a
-library with a loopback integration test; it is not started by the CLI. There is
-no certificate authority, durable session/job store, reconnection, privileged
-helper, central policy, approval, signed grant, or audit layer.
+library with a loopback integration test; it is not started by the CLI and is
+not wired to the control store. There is no certificate authority, durable
+session store, reconnection, privileged helper, central policy, approval,
+signed grant, outbox dispatcher, or audit layer.
 
 ## Current scope
 
@@ -39,15 +41,21 @@ Implemented:
   sizes.
 - Assignment that is written to the journal before it is sent; a timeout is
   journaled as `unknown_outcome`.
-- Unit, journal, session, transport, and CLI tests. No live service, root
-  privilege, hosted credential, or external network is required.
+- A tenant-scoped control-plane store for host and agent registration,
+  single-use enrollment hashes, durable job intent before dispatch, dispatch
+  records, and terminal job state.
+- Unit, journal, session, control, transport, and CLI tests. No live service,
+  root privilege, hosted credential, or external network is required.
 
 Not implemented in this increment:
 
-- Reconnection/resume, certificate issuance, rotation, revocation, and
-  TLS-1.3-only pinning.
-- A durable control plane, host/agent registry, session store, certificate
-  authority, central policy, approvals, signed grants, outbox, or audit.
+- Transport integration with the control store; the transport still uses its
+  in-memory enrollment authority.
+- A deployed control-plane API, durable session store, session resume, or
+  reconnection.
+- Certificate issuance, rotation, revocation, and TLS-1.3-only pinning.
+- Central policy, approval binding, signed execution grants, an outbox
+  dispatcher, audit export, or reconciliation.
 - A privileged helper process or Unix-domain-socket boundary.
 - Remote dispatch from the CLI, cross-process transactions, or replication.
 - MCP gateway integration for remote operations.
@@ -70,6 +78,7 @@ remote-agent/
 │   ├── agent-diagnostics/  # bounded /proc and statvfs collectors
 │   ├── agent-journal/      # durable job intent and state machine
 │   ├── agent-session/      # enrollment, heartbeat, assignment, result mapping
+│   ├── agent-control/      # durable hosts, agents, enrollment hashes, and jobs
 │   ├── agent-transport/    # tonic gRPC mTLS server/client and journal wiring
 │   └── agent-core/         # validation, policy, timeout, output bound
 ├── apps/
@@ -212,6 +221,38 @@ TLS-1.3-only pinning, durable session state, or an outbox. A dropped stream
 removes the in-memory session; running jobs remain in the journal and must be
 reconciled explicitly.
 
+## Control-plane store (R1a)
+
+`agent-control` is the first durable control-plane boundary. It keeps one
+append-only JSON Lines file behind an exclusive advisory lock and records:
+
+```text
+host registration   -> tenant, host, environment
+agent registration  -> tenant, host, agent, Ed25519 public key (shape only)
+enrollment grant    -> SHA-256 token hash, tenant, host, environment, agent,
+                       capabilities, issue/expiry, session on consumption
+job intent          -> tenant, host, agent, job, operation, version,
+                       parameter hash, created
+dispatch            -> session ID and dispatch time
+terminal state      -> succeeded | failed | cancelled | unknown_outcome
+```
+
+Every mutation is validated against the current projection, appended to the
+file, flushed, and `sync_data`d before the in-memory projection changes. A
+reopen replays the log, truncates only a trailing partial record, requires
+monotonic sequence numbers, and fails closed on a corrupt complete record or an
+unsupported schema version.
+
+Enrollment tokens use the same 256-bit `enr_` format as `agent-enrollment`.
+Only the hash is written. A binding or capability mismatch does not consume the
+token. `pending_jobs(tenant)` returns never-dispatched jobs oldest first; it is
+the restart retry set, **not** an outbox dispatcher.
+
+The store is not wired to the transport, and it does not yet enforce a policy
+decision, approval, or signed grant before a job can be created. It stores no
+result payload, certificate, or durable session record. See
+[docs/architecture/r1-control-plane-state.md](../docs/architecture/r1-control-plane-state.md).
+
 ## Safety properties
 
 - No shell, SQL, filesystem path, URL, tenant ID, or arbitrary command is
@@ -234,6 +275,14 @@ reconciled explicitly.
 - The protocol version and wire message size are bounded and closed.
 - Assignment is persisted before it is sent; a timeout is never recorded as a
   clean success.
+- Control-plane hosts, agents, enrollment hashes, and jobs are persisted in
+  one append-only file with an exclusive lock and fsync before in-memory state
+  changes.
+- Control-plane replay fails closed on a corrupt complete record, bad sequence,
+  illegal transition, or unsupported schema version; only a torn tail is
+  truncated.
+- Control-plane accessors are tenant-scoped, and enrollment tokens are stored
+  only as hashes.
 
 ## Build, test, and run
 
@@ -244,16 +293,16 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 
 cargo test -p agent-journal
-cargo test -p agent-enrollment -p agent-session -p agent-transport
+cargo test -p agent-enrollment -p agent-session -p agent-control -p agent-transport
 cargo run -q -p node-agent -- \
   --operation host.memory.inspect \
   --request-id local-smoke-1 \
   --pretty
 ```
 
-Full workspace suite: **85 passed, 0 failed** (protocol 4, diagnostics 8, policy
-6, core 9, CLI 5, journal 15, contracts 6, enrollment 10, session 17, transport
-4).
+Full workspace suite: **101 passed, 0 failed** (protocol 4, diagnostics 8,
+policy 6, core 9, CLI 5, journal 15, contracts 6, enrollment 10, session 17,
+transport 5, control 16).
 
 Unknown operation and extra-argument behavior:
 
@@ -284,14 +333,15 @@ short-lived here; a future operation with cancellable or subprocess work must
 use a real kill or cancellation path rather than relying on the timeout alone.
 
 The transport proves a versioned mTLS handshake, single-use enrollment, session
-checks, and journal-before-send ordering on loopback. It is not a control plane
-and has no durable session, certificate lifecycle, resume/reconnection, central
-policy, approval, signed grant, or outbox.
+checks, and journal-before-send ordering on loopback. R1a adds a durable
+control-plane store, but the transport is still not wired to it. There is no
+durable session, certificate lifecycle, resume/reconnection, central policy,
+approval, signed grant, or outbox dispatcher.
 
-The next increment should add the durable control-plane boundary: persist hosts,
-agents, enrollment hashes, certificate metadata, sessions, and jobs; add
-certificate issuance/rotation/revocation and a TLS-version decision; add session
-resume with bounded backoff without reusing the enrollment token; then add
-central policy, approval binding, signed grants, and an outbox. The privileged
-helper and any R1+ operation must not be added before the local authorization
-and grant-validation boundary is designed and tested.
+The next increment should wire the control store into the transport, add
+durable session identity and resume with bounded backoff without reusing the
+enrollment token, add central policy and approval binding, and add Ed25519-signed
+execution grants plus an outbox dispatcher. Certificate issuance/rotation and a
+TLS-version decision follow. The privileged helper and any R1+ operation must
+not be added before the local authorization and grant-validation boundary is
+designed and tested.

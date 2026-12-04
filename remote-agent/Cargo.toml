@@ -5,6 +5,7 @@ members = [
   "crates/agent-contracts",
   "crates/agent-enrollment",
   "crates/agent-session",
+  "crates/agent-control",
   "crates/agent-transport",
   "crates/agent-policy",
   "crates/agent-diagnostics",
@@ -20,6 +21,7 @@ license = "Apache-2.0"
 
 [workspace.dependencies]
 agent-contracts = { path = "crates/agent-contracts" }
+agent-control = { path = "crates/agent-control" }
 agent-core = { path = "crates/agent-core" }
 agent-diagnostics = { path = "crates/agent-diagnostics" }
 agent-enrollment = { path = "crates/agent-enrollment" }

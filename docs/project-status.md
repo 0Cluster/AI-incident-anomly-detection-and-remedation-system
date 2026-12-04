@@ -1,12 +1,139 @@
 # Project Status
 
 **Snapshot date:** 2026-12-04
-**Current increment:** Day 15 — mTLS gRPC transport, single-use enrollment, and journal-wired sessions
-**Overall status:** Day 15 is implemented and tested on loopback as a Rust transport slice. It adds versioned `agent.v1` Protobuf contracts, a bidirectional tonic gRPC stream over rustls mTLS, single-use enrollment tokens stored only as SHA-256 hashes, a transport-agnostic session with heartbeat sequencing and replay checks, and assignment that is persisted in the journal before it is sent. It is a library and loopback integration test, **not a deployed control plane**. Reconnection/resume, certificate issuance/rotation/revocation, TLS-1.3-only pinning, a durable host/agent/session/job store, central policy, approvals, signed grants, an outbox, the privileged helper, and MCP remote-operation tools are **not implemented**. Day 14 remains verified historically as a durable local journal; Day 13, Day 12, Day 11, and Day 8 remain historical.
+**Current increment:** R1a — durable control-plane state for hosts, agents, enrollment hashes, and jobs
+**Overall status:** R1a is implemented and tested as a local Rust library. It adds `agent-control`, a tenant-scoped, append-only, fsynced store for host and agent registration, single-use enrollment hashes, durable job intent before dispatch, dispatch records, and explicit terminal state. It is **not wired to the transport** and is **not a deployed control plane**. Durable sessions, transport-store integration, certificate issuance/rotation/revocation, central policy, approval binding, signed execution grants, an outbox dispatcher, the privileged helper, and MCP remote-operation tools are **not implemented**. Day 15 remains verified historically as the loopback mTLS transport and session slice; Day 14, Day 13, Day 12, Day 11, and Day 8 remain historical.
 
-This file separates what was actually verified from what is planned or unverified. Do not read a planned feature as implemented. The Day 15 tests were run on 2026-12-04. The Day 14, Day 13, Day 12, Day 11, and Day 8 tests and smokes remain historical and unchanged below.
+This file separates what was actually verified from what is planned or unverified. Do not read a planned feature as implemented. The R1a tests were run on 2026-12-04. The Day 15, Day 14, Day 13, Day 12, Day 11, and Day 8 tests and smokes remain historical and unchanged below.
 
-## Day 15 (current)
+## R1a (current)
+
+### What changed
+
+- Added `remote-agent/crates/agent-control`:
+  - Tenant-scoped host registration bound to an environment.
+  - Agent registration on a registered host with a shape-validated Ed25519
+    public key.
+  - Single-use enrollment grants bound to tenant, host, environment, agent, and
+    a capability subset. Only the SHA-256 token hash is persisted; the
+    plaintext token is returned once and is redacted from `Debug`.
+  - Durable job intent (`created`) before dispatch, a dispatch record bound to a
+    session ID, and terminal states (`succeeded`, `failed`, `cancelled`,
+    `unknown_outcome`).
+  - `pending_jobs(tenant)` returns never-dispatched jobs in creation order. It
+    is a restart retry set, not an outbox dispatcher.
+  - Idempotent registration, duplicate job intent, duplicate dispatch, and
+    duplicate terminal results. Conflicting intents and illegal transitions are
+    rejected.
+  - One append-only JSON Lines file with one exclusive advisory lock. Every
+    mutation is appended, flushed, and `sync_data`d before the in-memory
+    projection changes.
+  - Replay truncates only a trailing partial record, rejects a corrupt complete
+    record, requires monotonic sequence numbers, and fails closed on an
+    unsupported schema version.
+  - Tenant-scoped lookups and a stable machine error code for each failure.
+  - 16 tests.
+
+### Verification environment
+
+```text
+Rust 1.99.0
+Cargo 1.99.0
+Linux
+Local temporary files only
+No external service, root privilege, or hosted credential used
+```
+
+### Commands and results
+
+```bash
+cd remote-agent
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+```
+
+Observed:
+
+```text
+cargo fmt --check: PASS
+cargo clippy -D warnings: PASS
+cargo test --workspace: 101 passed, 0 failed
+```
+
+Test groups:
+
+```text
+protocol 4
+diagnostics 8
+policy 6
+core 9
+CLI 5
+journal 15
+contracts 6
+enrollment 10
+session 17
+transport 5
+control 16
+```
+
+The 16 control tests use real temporary files and cover:
+
+- host and agent persistence across reopen;
+- tenant-scoped IDs and lookups;
+- idempotent registration and conflicts;
+- enrollment hash-only persistence and single-use redemption across reopen;
+- binding and capability mismatches that do not consume the token;
+- expiry, unknown tokens, and invalid capabilities/TTL;
+- durable job intent, ordered pending jobs, dispatch, and reopen;
+- idempotent and conflicting job intents;
+- explicit result mapping and terminal idempotency;
+- cancellation before dispatch and refusal after a terminal state;
+- torn-tail truncation, corrupt-line rejection, schema-version rejection,
+  exclusive locking, and idempotent duplicate-event replay.
+
+### Explicitly not run / not implemented
+
+- Transport integration with the control store: **NOT IMPLEMENTED**. The mTLS
+  transport still uses the in-memory enrollment authority.
+- Durable session records, session resume, and reconnection: **NOT IMPLEMENTED**.
+- Certificate issuance, rotation, revocation, CRL/OCSP, and a certificate
+  authority: **NOT IMPLEMENTED**. The public key is stored only as a
+  shape-validated hex string.
+- Central policy, approval binding, signed execution grants, an outbox
+  dispatcher, a control-plane HTTP/gRPC API, audit export, and reconciliation:
+  **NOT IMPLEMENTED**.
+- Privileged helper, Unix-domain socket, local grant validation, R1-R4
+  operations, remediation, and post-execution verification: **NOT IMPLEMENTED**.
+- MCP gateway remote-operation tools: **NOT IMPLEMENTED**.
+- OpenTelemetry, Langfuse, and production telemetry redaction: **NOT
+  IMPLEMENTED**.
+- Throughput, latency, disk growth, crash-injection, long-running stability, and
+  multi-process contention: **NOT MEASURED**.
+- Hosted provider, judge, or LLM calls: **NOT RUN**.
+
+### Limitations
+
+- The store is a single local file for one process. It is not a database, a
+  distributed store, an outbox dispatcher, or a replication layer.
+- It has no encryption at rest and no tamper-proofing against a local privileged
+  attacker. Tenant isolation is logical, not cryptographic.
+- The enrollment authority in the transport is still in memory. Restarting the
+  transport loses unconsumed tokens and consumed-token history even though the
+  control store can persist them.
+- Job results and diagnostic payloads are not stored. The control store records
+  state and machine error codes only.
+- An assignment is not yet guarded by a policy decision, approval, or signed
+  grant. A caller with direct store access can create a job for a registered
+  agent.
+- The stored public key is not used for certificate issuance or grant
+  verification yet.
+- If a dispatch send fails after `mark_dispatched`, the job remains
+  `dispatched`; there is no outbox dispatcher or automatic reconciliation.
+- The log grows without compaction. No rotation or archival policy exists.
+- No performance or long-running stability measurement was run.
+
+## Day 15 (historical, Done)
 
 ### What changed
 
@@ -107,8 +234,10 @@ rcgen-generated CA, server, and client certificates. They cover:
 - TLS-1.3-only pinning: **NOT IMPLEMENTED**. rustls negotiates TLS 1.2/1.3, and
   the tests do not assert the negotiated version.
 - A durable host/agent/session/job store and multi-instance control plane:
-  **NOT IMPLEMENTED**. The service holds one in-memory authority, one process
-  journal, and one in-memory session map.
+  **NOT IMPLEMENTED in Day 15**. The service held one in-memory authority, one
+  process journal, and one in-memory session map. R1a later added a durable
+  host/agent/enrollment/job store as a separate local library, but the Day 15
+  transport is still not wired to it.
 - Central policy, approvals, signed execution grants, an outbox, audit, and
   control-plane APIs: **NOT IMPLEMENTED**.
 - Privileged helper, Unix-domain socket, local grant validation, R1-R4
