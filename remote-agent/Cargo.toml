@@ -4,6 +4,7 @@ members = [
   "crates/agent-protocol",
   "crates/agent-policy",
   "crates/agent-diagnostics",
+  "crates/agent-journal",
   "crates/agent-core",
   "apps/node-agent",
 ]
@@ -16,6 +17,7 @@ license = "Apache-2.0"
 [workspace.dependencies]
 agent-core = { path = "crates/agent-core" }
 agent-diagnostics = { path = "crates/agent-diagnostics" }
+agent-journal = { path = "crates/agent-journal" }
 agent-policy = { path = "crates/agent-policy" }
 agent-protocol = { path = "crates/agent-protocol" }
 libc = "=0.2.191"

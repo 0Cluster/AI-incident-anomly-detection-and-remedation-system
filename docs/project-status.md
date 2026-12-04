@@ -1,12 +1,110 @@
 # Project Status
 
 **Snapshot date:** 2026-12-04
-**Current increment:** Day 13 — offline Rust remote-agent foundation for R0 host diagnostics
-**Overall status:** Day 13 is implemented and tested locally as an unprivileged, offline R0 diagnostics core. It has a typed operation registry, a deterministic local allowlist, bounded `/proc`/`statvfs` collectors, a 2-second operation timeout, a 64 KiB output bound, and a CLI. Agent transport, enrollment, mTLS, privileged helper, central policy, approvals, signed grants, jobs, and MCP gateway integration are **not implemented**. Day 12 remains verified historically with the fixture diagnostics backend, mock planner, Qdrant `v1.20.3`, a real stdio MCP subprocess, and the optional Redis quota integration. Day 11 and Day 8 remain historical.
+**Current increment:** Day 14 — durable job journal with explicit `unknown_outcome`
+**Overall status:** Day 14 is implemented and tested locally as an append-only, file-backed job journal for the unprivileged Rust agent. It persists intent before dispatch, deduplicates assignment, locks the file, reconciles a crash as `unknown_outcome`, and refuses automatic retry of a non-idempotent unknown outcome. Agent transport, enrollment, mTLS, machine identity, privileged helper, outbox, central policy, approvals, signed grants, and MCP gateway integration are **not implemented**. Day 13 remains verified historically as an offline R0 diagnostics core. Day 12, Day 11, and Day 8 remain historical.
 
-This file separates what was actually verified from what is planned or unverified. Do not read a planned feature as implemented. The Day 13 tests were run on 2026-12-04. The Day 12, Day 11, and Day 8 smokes and tests remain historical and unchanged below.
+This file separates what was actually verified from what is planned or unverified. Do not read a planned feature as implemented. The Day 14 tests were run on 2026-12-04. The Day 13, Day 12, Day 11, and Day 8 smokes and tests remain historical and unchanged below.
 
-## Day 13 (current)
+## Day 14 (current)
+
+### What changed
+
+- Added `remote-agent/crates/agent-journal`, a durable append-only JSON Lines
+  journal for typed jobs:
+  - `JobIntent` binds a job ID, registered operation ID, operation version, and
+    a caller-supplied lowercase 64-character SHA-256 parameter-hash digest.
+  - `JobRecord` persists the immutable intent, idempotency flag, state, attempt
+    count, timestamps, and an optional machine error code.
+  - `Journal::assign` validates the intent, appends, flushes, and calls
+    `sync_data` before returning `Created`.
+- Made assignment idempotent by job ID: the same intent returns
+  `AlreadyAssigned`; a different intent returns `Conflict`.
+- Added the state machine `assigned -> running -> succeeded | failed |
+  unknown_outcome`. A terminal record cannot transition again.
+- Added `recover_running`, which reconciles a crash as `unknown_outcome` with the
+  machine code `agent_restarted`.
+- Added `begin_retry`, which refuses a non-idempotent job whose outcome is
+  unknown. An operator can explicitly settle it with `resolve_unknown`.
+- Added an exclusive advisory file lock, a 64 KiB line bound, a 100-attempt
+  bound, bounded machine error codes, and replay validation of sequence order,
+  immutable fields, timestamps, attempts, and transitions.
+- Added fault tests for a torn trailing line, a corrupt complete line, and a
+  second opener.
+
+### Verification environment
+
+```text
+Rust 1.99.0
+Cargo 1.99.0
+Linux
+No network service, root privilege, or credential used
+```
+
+### Commands and results
+
+```bash
+cd remote-agent
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+```
+
+Observed:
+
+```text
+cargo fmt --check: PASS
+cargo clippy -D warnings: PASS
+cargo test --workspace: 47 passed, 0 failed
+```
+
+New journal tests (15):
+
+```text
+durable assignment and reopen: 1
+duplicate/terminal idempotency and conflict: 2
+happy-path transitions and terminal immutability: 1
+unknown outcome, retry, non-idempotent refusal: 2
+restart recovery and operator resolution: 2
+cancellation: 1
+intent validation: 1
+error-code bounds: 1
+torn tail, corrupt line, file lock: 3
+deterministic listing: 1
+```
+
+The tests use real temporary files. They reopen the journal, append a torn tail
+manually, append a corrupt complete line, and contend for the advisory lock. No
+test uses a network, database, or external service.
+
+### Explicitly not run / not implemented
+
+- gRPC/Tonic transport, Protobuf contracts, TLS 1.3, mTLS, enrollment, machine
+  identity, heartbeats, reconnection, and bounded channels: **NOT IMPLEMENTED**.
+- Privileged helper, Unix-domain socket, local grant validation, and R1-R4
+  operations: **NOT IMPLEMENTED**.
+- Outbox, replication, cross-process transaction, distributed job store, and
+  result-payload storage: **NOT IMPLEMENTED**.
+- Central policy, approvals, signed execution grants, audit, control-plane
+  APIs, and MCP remote-operation tools: **NOT IMPLEMENTED**.
+- OpenTelemetry, Langfuse, and production telemetry redaction: **NOT
+  IMPLEMENTED**.
+- Journal disk-growth, throughput, or long-running performance measurement:
+  **NOT RUN**. No performance target is claimed.
+- Systemd sandboxing: **NOT TESTED**; the agent is not installed as a service.
+
+### Limitations
+
+- The journal is local to one process and is not a distributed job store.
+- It has no outbox, replication, cross-system transaction, or result payload.
+- The parameter hash is validated but not computed; canonical parameter binding
+  is future work.
+- The file is not tamper-proof against a local privileged attacker.
+- No transport currently calls the journal; it is a library boundary only.
+- The collectors remain Linux-specific and the diagnostics timeout still cannot
+  cancel an already-running blocking thread.
+
+## Day 13 (historical, Done)
 
 ### What changed
 
@@ -81,7 +179,9 @@ A local CLI smoke returned `status=ok` with structured memory data and
 - Privileged helper, Unix-domain socket, local grant validation, and R1-R4
   operations: **NOT IMPLEMENTED**.
 - Durable job journal, duplicate detection, cancellation, and result
-  acknowledgement: **NOT IMPLEMENTED**.
+  acknowledgement: **NOT IMPLEMENTED in Day 13**. Day 14 later added the local
+  journal, assignment deduplication, and assigned-job cancellation; result
+  acknowledgement over a transport is still absent.
 - Central policy, approvals, signed execution grants, audit, control-plane
   APIs, and MCP remote-operation tools: **NOT IMPLEMENTED**.
 - OpenTelemetry, Langfuse, and production telemetry redaction: **NOT
@@ -1058,7 +1158,7 @@ remains a correctness observation, not a throughput claim.
 | HA/multi-instance deployment | Not implemented | Single local dependencies |
 | Authentication/TLS | Not implemented | Day 11 has a local bearer token only; no production identity provider or TLS |
 | Prometheus/tracing | Not implemented | JSON metrics only |
-| Rust remote agent | Day 13 | Offline, unprivileged R0 diagnostics core, local allowlist, bounded execution; no transport/enrollment/helper yet |
+| Rust remote agent | Day 13/14 | Offline, unprivileged R0 diagnostics core; local append-only job journal with idempotent assignment and `unknown_outcome`; no transport/enrollment/helper yet |
 | Rust LSM engine | Deferred | Earlier storage-engine idea; not part of the remote-operations claims |
 
 ## 4. Known limitations and risks

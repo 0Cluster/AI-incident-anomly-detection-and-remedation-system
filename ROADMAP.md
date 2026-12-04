@@ -23,12 +23,25 @@ This is a scope-control plan, not a promise that every stretch item will fit. Co
 | 7 | Stream anomaly detection | Flink 2.0 stateful job, event-time windows, RocksDB checkpoints, structured alerts | **Done** |
 | 8 | Lakehouse baseline and query | Append-only Iceberg sink through the local REST catalog and MinIO; Trino snapshot/files/count/historical verification | **Done** |
 | 9 | Incident correlation and AI investigation | Correlate events into incident candidates with explainable rules and timestamps; hosted investigation plus offline mock fallback | Correlation **planned**; AI analyst slice delivered under Day 11 |
-| 10 | Retrieval | Qdrant-backed evidence retrieval; grounding and citation of retrieved artifacts | **Done** — dense + BM25/RRF runbook evidence retrieval |
-| 11 | Remote agent foundation | Rust workspace, typed R0 host diagnostics, local allowlist, bounded execution, tests | **Done** — offline R0 diagnostics only |
-| 12 | Agent transport and enrollment | gRPC/mTLS, single-use enrollment, machine identity, heartbeats, reconnection, durable journal | Planned |
-| 13 | Control plane, policy, and approvals | Host/agent registry, durable jobs, central policy, approval binding, signed execution grants | Planned |
-| 14 | MCP gateway and remediation | Remote diagnostic tools, proposal/approval flow, execution, post-execution verification | Planned |
-| 15 | Integration and final review | End-to-end demo, observability, hardening, reproducible setup, honest limitations | Planned |
+| 10 | Retrieval | Qdrant-backed evidence retrieval; grounding and citation of retrieved artifacts | **Done** (Day 11) — dense + BM25/RRF runbook evidence retrieval |
+| 11 | AI analyst vertical slice | Tenant-scoped retrieval, grounded SSE analysis, mock/hosted provider, tests | **Done** |
+| 12 | Bounded ReAct and Platform MCP | Read-only diagnostics, bounded investigation runtime, deterministic RAG evaluation | **Done** |
+| 13 | Rust remote-agent foundation | Typed R0 host diagnostics, local allowlist, bounded execution, tests | **Done** — offline R0 diagnostics only |
+| 14 | Durable job journal | Persist intent before dispatch, idempotent assignment, explicit `unknown_outcome`, crash recovery, tests | **Done** — local file only; no transport |
+| 15 | Agent transport and enrollment | Protobuf contracts, gRPC/mTLS, single-use enrollment, machine identity, heartbeats, reconnection | Planned |
+
+## Post-capstone remote operations phases
+
+The master specification is larger than the original 15-day capstone. The
+remaining boundaries are tracked honestly as planned phases, not as completed
+days:
+
+| Phase | Scope | Status |
+|---|---|---|
+| R1 | Control plane, host/agent registry, durable jobs, central policy, approval binding, signed execution grants | Planned |
+| R2 | Separate privileged helper, Unix-domain socket, local grant validation, post-execution verification | Planned |
+| R3 | MCP gateway remote-diagnostic tools and proposal/approval/remediation flow | Planned |
+| R4 | OpenTelemetry, Langfuse, production redaction, load/failure tests, end-to-end review | Planned |
 
 ## Remote operations track
 
@@ -46,13 +59,55 @@ Current state by boundary:
 | Incident correlation and public incident API | Not implemented |
 | Python RAG/ReAct investigation and read-only Platform MCP | Implemented Day 11/12; hosted paths unverified |
 | Rust node agent R0 diagnostics and local policy | Implemented Day 13 |
+| Durable job journal and `UNKNOWN_OUTCOME` handling | Implemented Day 14 |
 | Agent gRPC/mTLS transport, enrollment, machine identity | Not implemented |
 | Privileged helper and signed-grant validation | Not implemented |
 | Central policy, approvals, jobs, audit | Not implemented |
 | MCP gateway for remote operations | Not implemented |
 | OpenTelemetry, Langfuse, production redaction | Not implemented |
 
-## Current increment: Day 13 (Done)
+## Current increment: Day 14 (Done)
+
+Day 14 adds a durable, append-only job journal in
+`remote-agent/crates/agent-journal/`. It is the persistence and state-safety
+boundary that a future transport must call before dispatching an operation. It
+is not a control plane, network service, or outbox.
+
+Implemented:
+
+- A versioned JSON Lines journal with one record per append and `sync_data`
+  before a successful return.
+- Immutable job intent: job ID, registered operation ID, operation version, and
+  a lowercase SHA-256 parameter-hash digest supplied by the caller.
+- Idempotent assignment: the same intent returns `AlreadyAssigned`; a different
+  intent for the same job ID returns `Conflict`.
+- An explicit lifecycle: `assigned`, `running`, `succeeded`, `failed`,
+  `cancelled`, and `unknown_outcome`.
+- `recover_running` reconciling a crash as `unknown_outcome`.
+- `begin_retry` refusing non-idempotent jobs; only an explicit
+  `resolve_unknown` operator decision can settle them.
+- An exclusive advisory file lock, bounded line size, bounded attempts, and
+  machine-only error codes.
+- Replay validation of sequence order, immutable fields, timestamps, attempts,
+  transitions, and the non-idempotent retry prohibition.
+- Fault tests for torn tails, corrupt complete lines, and a second opener.
+
+Evidence:
+
+- `cargo fmt --all -- --check`: PASS.
+- `cargo clippy --workspace --all-targets -- -D warnings`: PASS.
+- `cargo test --workspace`: **47 passed, 0 failed**.
+- The 15 new journal tests use real temporary files and reopen the journal. No
+  network, root privilege, credential, or performance measurement was used.
+
+Not implemented: gRPC/Tonic, Protobuf, TLS/mTLS, enrollment, machine identity,
+heartbeats, reconnection, outbox, privileged helper, signed grants, central
+policy, approvals, control-plane APIs, MCP gateway, OpenTelemetry, and Langfuse.
+Details are in
+[docs/architecture/day-14-durable-job-journal.md](docs/architecture/day-14-durable-job-journal.md)
+and [remote-agent/README.md](remote-agent/README.md).
+
+## Day 13 (historical, Done)
 
 Day 13 adds the first Rust remote-agent increment in `remote-agent/`. It is an
 offline, unprivileged R0 diagnostics core, not a deployable remote agent.
@@ -81,11 +136,12 @@ Evidence:
   `policy.decision=allow`. An unknown `query_db` request returned
   `status=unsupported`, `error.code=unknown_operation`, and exit code 2.
 
-Not implemented: gRPC/Tonic, Protobuf, TLS/mTLS, enrollment, machine identity,
-heartbeats, reconnection, privileged helper, signed grants, central policy,
-approvals, jobs, MCP gateway, OpenTelemetry, and Langfuse. No network, root
-privilege, credential, or performance measurement was used or claimed. Details
-are in
+Not implemented in Day 13: gRPC/Tonic, Protobuf, TLS/mTLS, enrollment, machine
+identity, heartbeats, reconnection, privileged helper, signed grants, central
+policy, approvals, remote job transport, MCP gateway, OpenTelemetry, and
+Langfuse. Day 14 later added the local journal; remote transport is still
+absent. No network, root privilege, credential, or performance measurement was
+used or claimed. Details are in
 [docs/architecture/day-13-remote-agent-foundation.md](docs/architecture/day-13-remote-agent-foundation.md)
 and [remote-agent/README.md](remote-agent/README.md).
 
@@ -182,7 +238,7 @@ and [docs/project-status.md](docs/project-status.md).
 - **Retrieval:** Qdrant dense + BM25 with RRF and tenant filters is implemented for runbook evidence. It is not a semantic-quality claim; the default hash embedding is lexical.
 - **Report modes:** guarded mode and fast mode are measured and reported separately; do not collapse them into one headline number. No such measurement was run in Day 11.
 - **Transport:** The Kafka producer and bounded consumer boundaries now exist, but retry re-drive, delay scheduling, an outbox, and queue-survival semantics do not. Day 3 MySQL persistence, Day 5 Kafka publishing, and Day 6 consumer replay are worker-side and do not make `202` durable; 202 remains explicitly non-durable.
-- **Rust remote agent:** the master specification makes the remote Linux agent the primary Rust track. The Day 13 increment is an offline R0 diagnostics core; transport, enrollment, identity, and the privileged helper remain planned. The earlier LSM-tree idea is deferred and is not part of the remote-operations claims.
+- **Rust remote agent:** the master specification makes the remote Linux agent the primary Rust track. Day 13 added an offline R0 diagnostics core; Day 14 added a local durable job journal with explicit `unknown_outcome` handling. Transport, enrollment, identity, the privileged helper, central policy, and grants remain planned. The earlier LSM-tree idea is deferred and is not part of the remote-operations claims.
 
 ## Exit criteria for the capstone
 
@@ -203,7 +259,7 @@ The final repository should make these statements true and verifiable:
 - Training a foundation model.
 - A complete query optimizer or storage engine beyond the documented scope.
 
-## Next action after Day 13
+## Next action after Day 14
 
 Build the agent transport and enrollment boundary next:
 
@@ -212,9 +268,10 @@ Build the agent transport and enrollment boundary next:
 2. Add gRPC bidirectional streaming with TLS 1.3 and mTLS.
 3. Add short-lived single-use enrollment tokens, storing only token hashes, and
    bind each agent to tenant, host, environment, and capabilities.
-4. Add heartbeats, bounded channels, reconnection with jitter, and a durable
-   local job journal.
-5. Add the separate privileged helper only after the local grant-validation
+4. Wire the transport to `agent-journal`: assign before dispatch, mark running,
+   and record a terminal or `unknown_outcome` result.
+5. Add heartbeats, bounded channels, and reconnection with jitter.
+6. Add the separate privileged helper only after the local grant-validation
    boundary is designed and tested.
 
 The incident-correlation contract is still open: the event schema has only

@@ -25,6 +25,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "agent-journal"
+version = "0.1.0"
+dependencies = [
+ "agent-protocol",
+ "libc",
+ "serde",
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
 name = "agent-policy"
 version = "0.1.0"
 dependencies = [
