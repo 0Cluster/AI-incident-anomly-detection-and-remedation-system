@@ -1,12 +1,109 @@
 # Project Status
 
 **Snapshot date:** 2026-12-04
-**Current increment:** Day 12 — bounded ReAct incident investigator, Platform MCP diagnostics, and RAG evaluation gate
-**Overall status:** Day 12 is implemented and verified offline with the deterministic fixture diagnostics backend and mock planner, a live local Qdrant `v1.20.3`, a real stdio MCP subprocess, and the optional Day 11 Redis quota integration. Live Kafka/MySQL adapters, hosted planner/judge calls, and Streamable HTTP were not run without services or credentials. Day 11's SSE analysis path remains verified historically. Day 8 remains verified historically; the Rust LSM engine, retry re-drive, and production hardening remain planned.
+**Current increment:** Day 13 — offline Rust remote-agent foundation for R0 host diagnostics
+**Overall status:** Day 13 is implemented and tested locally as an unprivileged, offline R0 diagnostics core. It has a typed operation registry, a deterministic local allowlist, bounded `/proc`/`statvfs` collectors, a 2-second operation timeout, a 64 KiB output bound, and a CLI. Agent transport, enrollment, mTLS, privileged helper, central policy, approvals, signed grants, jobs, and MCP gateway integration are **not implemented**. Day 12 remains verified historically with the fixture diagnostics backend, mock planner, Qdrant `v1.20.3`, a real stdio MCP subprocess, and the optional Redis quota integration. Day 11 and Day 8 remain historical.
 
-This file separates what was actually verified from what is planned or unverified. Do not read a planned feature as implemented. The Day 12 live smoke and tests were run on 2026-12-04. The Day 11 and Day 8 live smokes and tests remain historical and unchanged below.
+This file separates what was actually verified from what is planned or unverified. Do not read a planned feature as implemented. The Day 13 tests were run on 2026-12-04. The Day 12, Day 11, and Day 8 smokes and tests remain historical and unchanged below.
 
-## Day 12 (current)
+## Day 13 (current)
+
+### What changed
+
+- Added a Rust workspace at `remote-agent/` with four library crates and one
+  CLI:
+  - `agent-protocol`: versioned typed requests, results, risk classes, statuses,
+    error codes, and a closed operation registry.
+  - `agent-policy`: deterministic `local-r0-v1` allowlist and denial rules.
+  - `agent-diagnostics`: fixed-path, bounded `/proc` and `statvfs` collectors.
+  - `agent-core`: request validation, policy evaluation, operation timeout, and
+    output bound.
+  - `node-agent`: offline CLI with structured JSON and distinct exit codes.
+- Registered exactly six R0 read-only operations: `host.cpu.inspect`,
+  `host.memory.inspect`, `host.disk.inspect`, `host.filesystem.inspect`,
+  `host.network.inspect`, and `host.uptime.inspect`.
+- Rejected unknown names, unsupported versions, non-empty arguments, non-R0
+  specs, and approval-required specs before diagnostics.
+- Bounded each file read to 64 KiB, each mount/interface list to 32 entries, and
+  the final JSON result to 64 KiB.
+- Added explicit statuses and error codes. Timeouts, denials, invalid
+  arguments, unsupported operations, and execution failures never return empty
+  success.
+- Added unit tests and CLI integration tests. No network, root privilege,
+  credential, Kafka, MySQL, Flink, Qdrant, or hosted model is required.
+
+### Verification environment
+
+```text
+Rust 1.99.0 (2026-09-28)
+Cargo 1.99.0
+Linux
+No network service, root privilege, or credential used
+```
+
+### Commands and results
+
+```bash
+cd remote-agent
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+```
+
+Observed:
+
+```text
+cargo fmt --check: PASS
+cargo clippy -D warnings: PASS
+cargo test --workspace: 32 passed, 0 failed
+```
+
+Test groups:
+
+```text
+protocol: 4
+policy: 6
+diagnostics: 8
+core: 9
+CLI integration: 5
+```
+
+A local CLI smoke returned `status=ok` with structured memory data and
+`policy.decision=allow`. An unknown `query_db` request returned
+`status=unsupported`, `error.code=unknown_operation`, and exit code 2. A
+`host.uptime.inspect` request with an extra `sql` argument returned
+`status=invalid_arguments` and exit code 2.
+
+### Explicitly not run / not implemented
+
+- gRPC/Tonic transport, Protobuf, TLS 1.3, mTLS, enrollment, machine identity,
+  heartbeats, reconnection, and bounded channels: **NOT IMPLEMENTED**.
+- Privileged helper, Unix-domain socket, local grant validation, and R1-R4
+  operations: **NOT IMPLEMENTED**.
+- Durable job journal, duplicate detection, cancellation, and result
+  acknowledgement: **NOT IMPLEMENTED**.
+- Central policy, approvals, signed execution grants, audit, control-plane
+  APIs, and MCP remote-operation tools: **NOT IMPLEMENTED**.
+- OpenTelemetry, Langfuse, and production telemetry redaction: **NOT
+  IMPLEMENTED**.
+- Idle-memory, CPU, or network performance measurement: **NOT RUN**. No
+  performance target is claimed.
+- Systemd sandboxing: **NOT TESTED**; the agent is not installed as a service.
+
+### Limitations
+
+- The collectors are Linux-specific and assume standard `/proc` files.
+- The timeout bounds the caller but cannot cancel an already-running blocking
+  thread. Future operations must use a real cancellation or subprocess-kill
+  path.
+- The CLI prints local host metadata to stdout; there is no transport-level
+  redaction or tenant binding yet.
+- The agent has no identity, enrollment, replay protection, or remote job
+  semantics.
+- Local policy covers only R0 diagnostics. It is not a central policy engine or
+  an OPA replacement.
+
+## Day 12 (historical, Done)
 
 ### What changed
 
@@ -961,7 +1058,8 @@ remains a correctness observation, not a throughput claim.
 | HA/multi-instance deployment | Not implemented | Single local dependencies |
 | Authentication/TLS | Not implemented | Day 11 has a local bearer token only; no production identity provider or TLS |
 | Prometheus/tracing | Not implemented | JSON metrics only |
-| Rust LSM engine | Not implemented | Separate future project |
+| Rust remote agent | Day 13 | Offline, unprivileged R0 diagnostics core, local allowlist, bounded execution; no transport/enrollment/helper yet |
+| Rust LSM engine | Deferred | Earlier storage-engine idea; not part of the remote-operations claims |
 
 ## 4. Known limitations and risks
 

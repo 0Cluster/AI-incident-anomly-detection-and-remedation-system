@@ -7,7 +7,7 @@ This is a scope-control plan, not a promise that every stretch item will fit. Co
 - One host for the early days; infrastructure is added only when the previous boundary is verified.
 - Each day must leave a runnable, documented increment.
 - Real results only: no invented test counts, latencies, startup numbers, or benchmark claims.
-- The AI incident platform and the Rust LSM engine are separate resume projects; do not blur their claims.
+- The AI incident platform and the Rust remote operations agent are the two resume projects; the earlier Rust LSM engine is deferred. Do not blur their claims.
 - Prefer correctness and observable failure behavior over feature count.
 
 ## Day-by-day plan
@@ -24,13 +24,82 @@ This is a scope-control plan, not a promise that every stretch item will fit. Co
 | 8 | Lakehouse baseline and query | Append-only Iceberg sink through the local REST catalog and MinIO; Trino snapshot/files/count/historical verification | **Done** |
 | 9 | Incident correlation and AI investigation | Correlate events into incident candidates with explainable rules and timestamps; hosted investigation plus offline mock fallback | Correlation **planned**; AI analyst slice delivered under Day 11 |
 | 10 | Retrieval | Qdrant-backed evidence retrieval; grounding and citation of retrieved artifacts | **Done** — dense + BM25/RRF runbook evidence retrieval |
-| 11 | Rust LSM engine I | Memtable, WAL, basic put/get/delete, recovery tests | **Deferred** — Project A AI analyst slice implemented instead |
-| 12 | Rust LSM engine II | SSTable flush, read path, compaction and benchmark harness | Planned |
-| 13 | Hardening | Metrics/tracing, request IDs, auth/TLS decision, load and failure tests | Planned |
-| 14 | Performance and reports | Service load test; guarded vs fast AI report modes measured separately; documented trade-offs | Planned |
-| 15 | Integration and final review | End-to-end demo: ingestion to incident to investigation; reproducible setup, benchmark evidence, limitations, interview narrative | Planned |
+| 11 | Remote agent foundation | Rust workspace, typed R0 host diagnostics, local allowlist, bounded execution, tests | **Done** — offline R0 diagnostics only |
+| 12 | Agent transport and enrollment | gRPC/mTLS, single-use enrollment, machine identity, heartbeats, reconnection, durable journal | Planned |
+| 13 | Control plane, policy, and approvals | Host/agent registry, durable jobs, central policy, approval binding, signed execution grants | Planned |
+| 14 | MCP gateway and remediation | Remote diagnostic tools, proposal/approval flow, execution, post-execution verification | Planned |
+| 15 | Integration and final review | End-to-end demo, observability, hardening, reproducible setup, honest limitations | Planned |
 
-## Current increment: Day 11 (Done)
+## Remote operations track
+
+The master product specification expands the original 15-day capstone from an
+ingestion/AI investigation platform into a unified infrastructure operations
+platform. The repository now treats the Rust remote agent as the primary Rust
+track; the earlier Rust LSM-tree idea is deferred and is not part of the remote
+operations claims.
+
+Current state by boundary:
+
+| Boundary | Status |
+|---|---|
+| Java ingestion, MySQL/Redis, Kafka, Flink, Iceberg/Trino | Implemented in earlier increments |
+| Incident correlation and public incident API | Not implemented |
+| Python RAG/ReAct investigation and read-only Platform MCP | Implemented Day 11/12; hosted paths unverified |
+| Rust node agent R0 diagnostics and local policy | Implemented Day 13 |
+| Agent gRPC/mTLS transport, enrollment, machine identity | Not implemented |
+| Privileged helper and signed-grant validation | Not implemented |
+| Central policy, approvals, jobs, audit | Not implemented |
+| MCP gateway for remote operations | Not implemented |
+| OpenTelemetry, Langfuse, production redaction | Not implemented |
+
+## Current increment: Day 13 (Done)
+
+Day 13 adds the first Rust remote-agent increment in `remote-agent/`. It is an
+offline, unprivileged R0 diagnostics core, not a deployable remote agent.
+
+Implemented:
+
+- A versioned typed protocol with six closed operation IDs:
+  `host.cpu.inspect`, `host.memory.inspect`, `host.disk.inspect`,
+  `host.filesystem.inspect`, `host.network.inspect`, and
+  `host.uptime.inspect`.
+- A deterministic `local-r0-v1` allowlist that denies unknown, version-
+  mismatched, non-R0, approval-required, and argument-bearing requests.
+- Bounded `/proc` and `statvfs` collectors with fixed paths, 64 KiB file reads,
+  32-entry list caps, and a 64 KiB final result bound.
+- A shared execution core with request validation, a 2-second operation
+  timeout, explicit failure statuses, and no empty-success path.
+- A `node-agent` CLI with structured JSON output and distinct exit codes.
+- Unit and CLI integration tests.
+
+Evidence:
+
+- `cargo fmt --all -- --check`: PASS.
+- `cargo clippy --workspace --all-targets -- -D warnings`: PASS.
+- `cargo test --workspace`: **32 passed, 0 failed**.
+- A local CLI smoke returned `status=ok` with structured memory data and
+  `policy.decision=allow`. An unknown `query_db` request returned
+  `status=unsupported`, `error.code=unknown_operation`, and exit code 2.
+
+Not implemented: gRPC/Tonic, Protobuf, TLS/mTLS, enrollment, machine identity,
+heartbeats, reconnection, privileged helper, signed grants, central policy,
+approvals, jobs, MCP gateway, OpenTelemetry, and Langfuse. No network, root
+privilege, credential, or performance measurement was used or claimed. Details
+are in
+[docs/architecture/day-13-remote-agent-foundation.md](docs/architecture/day-13-remote-agent-foundation.md)
+and [remote-agent/README.md](remote-agent/README.md).
+
+## Day 12 (historical, Done)
+
+Day 12 added the bounded ReAct incident investigator, the read-only Platform MCP
+diagnostics server, and the deterministic 20-case RAG evaluation gate. The
+recorded offline suite was **121 passed, 4 deselected**, the optional integration
+subset was **4 passed**, the full suite was **125 passed**, and the evaluation
+gate passed **17/20** with zero inconclusive cases. Hosted planner/judge calls,
+live Kafka/MySQL diagnostics, and Streamable HTTP were **NOT RUN**. Details are
+in [docs/architecture/day-12-mcp-react.md](docs/architecture/day-12-mcp-react.md).
+
+## Day 11 (historical, Done)
 
 Day 11 implements the Project A AI analyst vertical slice in
 `services/ai-analyst/`. It authenticates a request, derives the tenant from the
@@ -113,7 +182,7 @@ and [docs/project-status.md](docs/project-status.md).
 - **Retrieval:** Qdrant dense + BM25 with RRF and tenant filters is implemented for runbook evidence. It is not a semantic-quality claim; the default hash embedding is lexical.
 - **Report modes:** guarded mode and fast mode are measured and reported separately; do not collapse them into one headline number. No such measurement was run in Day 11.
 - **Transport:** The Kafka producer and bounded consumer boundaries now exist, but retry re-drive, delay scheduling, an outbox, and queue-survival semantics do not. Day 3 MySQL persistence, Day 5 Kafka publishing, and Day 6 consumer replay are worker-side and do not make `202` durable; 202 remains explicitly non-durable.
-- **Rust engine:** separate module/project with its own tests and benchmarks; do not claim LSM behavior until it exists.
+- **Rust remote agent:** the master specification makes the remote Linux agent the primary Rust track. The Day 13 increment is an offline R0 diagnostics core; transport, enrollment, identity, and the privileged helper remain planned. The earlier LSM-tree idea is deferred and is not part of the remote-operations claims.
 
 ## Exit criteria for the capstone
 
@@ -122,7 +191,7 @@ The final repository should make these statements true and verifiable:
 1. A reviewer can build and run the project from a clean checkout.
 2. The ingestion service rejects malformed/oversized/overloaded input with the documented statuses and does not silently grow memory without bound.
 3. At least one end-to-end incident investigation path is demonstrable, with evidence and a mock fallback.
-4. The Rust LSM engine has tests, recovery behavior, and honest benchmarks.
+4. The Rust remote agent has typed operations, local policy, bounded execution, transport/identity tests, and honest security/performance evidence.
 5. Documentation separates implemented, verified, and planned work.
 6. All performance claims include methodology and caveats.
 
@@ -132,19 +201,25 @@ The final repository should make these statements true and verifiable:
 - Exactly-once delivery claims without the mechanism to support them.
 - Kubernetes-scale deployment or a full security certification.
 - Training a foundation model.
-- A complete query optimizer or storage engine beyond the documented LSM scope.
+- A complete query optimizer or storage engine beyond the documented scope.
 
-## Next action after Day 11
+## Next action after Day 13
 
-Define the incident-correlation contract and decide how `service_name` is
-derived, because the current event schema still has only `source` and
-`eventType`; the Day 11 API accepts an incident request but does not correlate
-events into incidents. If the Rust LSM engine is resumed, start with the
-memtable/WAL/recovery increment and keep its claims separate from the AI
-analyst. Hosted provider/embedding verification requires credentials and an
-explicit cost decision. Still open from earlier increments: the retry re-drive
-consumer for `events.retry.v1` with a bounded delay policy and `x-handoff-id`
-dedupe; an outbox or equivalent before claiming cross-system delivery; and an
-actual epoch issuer/lease authority before any multi-node incident writer.
-Keep the current `202` wording until the admission queue can survive a process
-restart.
+Build the agent transport and enrollment boundary next:
+
+1. Define versioned Protobuf messages for agent hello, heartbeat, capabilities,
+   job assignment, progress, result, cancellation, and errors.
+2. Add gRPC bidirectional streaming with TLS 1.3 and mTLS.
+3. Add short-lived single-use enrollment tokens, storing only token hashes, and
+   bind each agent to tenant, host, environment, and capabilities.
+4. Add heartbeats, bounded channels, reconnection with jitter, and a durable
+   local job journal.
+5. Add the separate privileged helper only after the local grant-validation
+   boundary is designed and tested.
+
+The incident-correlation contract is still open: the event schema has only
+`source` and `eventType`, and no public incident API or correlation worker
+exists. Hosted provider/embedding verification still requires credentials and an
+explicit cost decision. Earlier reliability gaps remain: retry re-drive, an
+outbox, and a real epoch issuer/lease authority. Keep the current `202` wording
+until the admission queue can survive a process restart.

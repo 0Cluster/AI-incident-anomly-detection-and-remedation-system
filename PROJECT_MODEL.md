@@ -9,7 +9,18 @@ events -> bounded ingestion -> durable stream -> processing/correlation
        -> lakehouse tables -> SQL/analytics -> incident context -> AI investigation
 ```
 
-A second resume project, a Rust LSM-tree key-value engine, lives in the same 15-day capstone but is built in later increments. Day 2 built bounded, observable ingestion. Day 3 added asynchronous MySQL persistence, internal incident versioning, and a Redis admission limiter. Day 4 added database-enforced epoch fencing, transactional incident audit rollback, and a Resilience4j circuit breaker around incident writes. Day 5 added an idempotent Kafka producer. Day 6 added a bounded, resilient consumer with manual offsets, idempotent MySQL replay, and retry/DLQ handoff.
+The master product specification extends this into a unified infrastructure
+operations platform with a Rust remote agent, policy-controlled jobs, human
+approvals, signed execution grants, and verified remediation. The earlier
+Rust LSM-tree idea is deferred; the Rust track is now the remote agent. Day 2
+built bounded, observable ingestion. Day 3 added asynchronous MySQL persistence,
+internal incident versioning, and a Redis admission limiter. Day 4 added
+database-enforced epoch fencing, transactional incident audit rollback, and a
+Resilience4j circuit breaker around incident writes. Day 5 added an idempotent
+Kafka producer. Day 6 added a bounded, resilient consumer with manual offsets,
+idempotent MySQL replay, and retry/DLQ handoff. Day 13 added an offline,
+unprivileged Rust R0 diagnostics core with a local allowlist and bounded
+execution.
 
 ## What the platform is for
 
@@ -38,9 +49,17 @@ Planned capabilities, in order:
 8. **AI investigation** (planned): Groq-backed generation with a mandatory offline mock fallback; retrieval and report generation with guarded and fast modes measured separately.
 9. **Operational hardening** (planned): observability, security boundaries, load tests, failure drills.
 
-### Project B: Rust LSM-tree key-value engine
+### Project B: Rust remote operations agent
 
-Planned later: memtable, WAL, SSTable, compaction, bloom filters, snapshots, recovery, and benchmarks. It is intentionally not mixed into the Java ingestion service.
+Implemented Day 13 as an offline foundation: typed R0 host diagnostics, a
+deterministic local allowlist, bounded `/proc`/`statvfs` collectors, explicit
+failure statuses, and a CLI. Planned next: gRPC/mTLS transport, single-use
+enrollment, machine identity, heartbeats, a durable journal, a separate
+privileged helper, local grant validation, and bounded concurrency.
+
+The earlier Rust LSM-tree key-value engine is deferred and is not part of the
+remote-operations claims. It is intentionally not mixed into the Java ingestion
+service or the agent workspace.
 
 ## Day 3 through Day 6 architecture model
 
@@ -124,6 +143,33 @@ distributed epoch issuer in this repository.
 
 The Day 2 in-memory request path remains documented in [docs/architecture/day-02-ingestion.md](docs/architecture/day-02-ingestion.md).
 
+## Day 13 remote-agent model
+
+```text
+node-agent CLI
+  -> OperationRequest
+       -> request-id validation
+       -> closed OperationId lookup
+       -> version check
+       -> empty-argument check
+       -> LocalPolicy (local-r0-v1)
+       -> bounded Diagnostics collector
+       -> operation timeout
+       -> 64 KiB result bound
+  -> OperationResult JSON
+```
+
+The agent is unprivileged, offline, and exposes only R0 read-only diagnostics.
+It has no shell, SQL, path, URL, tenant, or command argument. Local policy is
+enforced independently of any future central policy. Unknown operation names
+are rejected without fuzzy matching. Denied, invalid, unsupported, timed-out,
+and failed requests never become empty success.
+
+The transport, enrollment, machine identity, privileged helper, signed grants,
+central policy, approvals, jobs, and MCP gateway are not implemented. The
+timeout bounds the caller but cannot cancel an already-running blocking thread;
+future operations must use a real cancellation or subprocess-kill path.
+
 ## Correctness invariants
 
 1. **No unbounded admission**: the queue has a fixed capacity and `offer` never waits.
@@ -177,9 +223,9 @@ The Day 2 in-memory request path remains documented in [docs/architecture/day-02
 | Durable stream | Kafka producer/consumer 3.9.0 | Implemented Day 5/6 | Idempotent publishing to `events.raw.v1`; bounded consumer with manual next-offset commits and retry/DLQ handoff. Retry re-drive, outbox, and queue survival remain planned |
 | Processing | Flink 2.0 DataStream | Implemented Day 7 | Five-minute event-time anomaly windows, RocksDB checkpoints, `incidents.v1` alerts |
 | Lakehouse | Iceberg 1.11 + Trino 476, local REST catalog + MinIO | Implemented Day 8 | Append-only alert table, checkpoint-committed snapshots, `$files`/`$snapshots` and historical reads; Paimon not implemented |
-| Retrieval | Qdrant | Planned | Evidence retrieval for AI investigation |
-| AI | Groq + offline mock fallback | Planned | Real demo path plus deterministic/offline fallback |
-| Rust engine | LSM-tree KV store | Planned | Separate resume project, later days |
+| Retrieval | Qdrant | Implemented Day 11 | Tenant-scoped dense + BM25/RRF runbook evidence; lexical hash embedding by default |
+| AI | Groq + offline mock fallback | Implemented Day 11/12; hosted unverified | RAG/ReAct investigation and read-only Platform MCP; hosted calls require credentials |
+| Rust remote agent | Rust 1.99 + Tokio + typed protocol | Implemented Day 13 (R0 only) | Offline, unprivileged diagnostics foundation; transport, identity, helper, and grants planned |
 
 ### The Spring Boot override
 
@@ -210,6 +256,11 @@ effect that rolls back with a rejected update. It is not a general audit search
 API.
 
 MySQL, Redis, and Kafka are single local containers on loopback. Their Compose limits are local-development bounds. Kafka replication factor 1 is not HA. See [ROADMAP.md](ROADMAP.md) and [docs/project-status.md](docs/project-status.md).
+
+Day 13 adds no network listener, enrollment, mTLS, privileged helper, central
+policy, approval, signed grant, remote job state, or MCP remote-operation tool.
+The agent is a local, unprivileged CLI only. It is not installed as a service
+and no systemd sandboxing claim is made.
 
 ## Performance philosophy
 
@@ -253,4 +304,6 @@ This contract is intentionally strict and preserved from Day 2. Schema evolution
 3. Decide the real epoch issuer/lease authority before any multi-node incident writer exists; the current epoch column is enforcement, not issuance.
 4. Add service-level load tests and real metrics for the DB/Redis/Kafka paths, including consumer lag, pause time, and breaker-state transitions under sustained failure.
 5. Connect incident correlation and AI investigation only after the evidence path is trustworthy; add public incident APIs only with their contract.
-6. Keep the Rust LSM project a separate, clearly scoped engine rather than an unmaintained sidecar.
+6. Add the Rust agent transport and enrollment boundary next: versioned Protobuf, gRPC bidirectional streaming, TLS 1.3/mTLS, single-use enrollment tokens, machine identity, heartbeats, reconnection, and a durable journal.
+7. Add the privileged helper only after local grant validation is designed and tested; never let the unprivileged agent or MCP layer become a root shell.
+8. Keep the earlier Rust LSM project deferred and separate from the remote-operations claims.

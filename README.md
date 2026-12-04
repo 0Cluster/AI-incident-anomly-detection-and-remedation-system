@@ -3,9 +3,9 @@
 A 15-day capstone monorepo with two resume projects:
 
 1. **Distributed AI incident platform**: event ingestion, incident persistence, lakehouse analytics, and an AI-assisted investigation workflow.
-2. **Rust LSM-tree key-value engine**: a storage engine written from first principles.
+2. **Rust infrastructure operations agent**: typed, policy-controlled remote diagnostics starting from a bounded, unprivileged R0 core. The earlier Rust LSM-tree storage-engine idea is deferred and is not part of the remote-operations claims.
 
-The repository is built in small, verifiable increments. The current increment is **Day 12: bounded ReAct incident investigation and read-only Platform MCP diagnostics**, building on the Day 11 tenant-scoped Qdrant dense + BM25 runbook retrieval, RRF fusion, bounded grounded context, and mock/hosted OpenAI-compatible provider. Day 12 adds three fixed diagnostic tools, a five-hop shared-deadline runtime, and a deterministic 20-case RAG evaluation gate. Day 8's Iceberg/Trino baseline, Day 7's Flink job, and Day 6's bounded Kafka consumer remain in the repository. The Rust LSM engine work is deferred.
+The repository is built in small, verifiable increments. The current increment is **Day 13: offline Rust remote-agent foundation for R0 host diagnostics**, building on the Day 12 bounded ReAct investigation and read-only Platform MCP slice, the Day 11 tenant-scoped Qdrant retrieval, the Day 8 Iceberg/Trino baseline, the Day 7 Flink job, and the Day 6 bounded Kafka consumer. Day 13 adds a typed operation registry, a deterministic local allowlist, bounded `/proc`/`statvfs` collectors, a timeout/output-bounded execution core, and an offline CLI. It does not add network transport, enrollment, mTLS, a privileged helper, policy service, approvals, signed grants, jobs, or MCP remote-operation tools. The earlier Rust LSM engine work is deferred.
 
 > **202 still means queued only.** A worker may persist accepted events to MySQL and publish them to Kafka after the response, but `202` does not wait for either the database commit or a broker acknowledgement. A crash can still lose an accepted-but-unprocessed event. There is no outbox or exactly-once claim.
 >
@@ -24,10 +24,33 @@ The repository is built in small, verifiable increments. The current increment i
 > **The local REST catalog is a development fixture.** It is not a production catalog service, and the server is 1.10.1 while the client/runtime is 1.11.0. No snapshot expiration, orphan-file deletion, HA, TLS, or authentication is implemented for this slice.
 >
 > **The Day 11/12 AI analyst is a local read-only slice.** Tenant identity comes from a single configured bearer token, not a production identity provider. The default path uses deterministic hash embeddings, fixture diagnostics, and a mock LLM/planner; hosted and live adapters were not exercised without credentials or services. The original SSE analysis endpoint does not execute tools. The Day 12 investigation path exposes only three fixed read-only diagnostics and no arbitrary SQL, shell, write, restart, or deployment path. It does not remediate systems or claim production retrieval/model quality. The MCP process is single-tenant local configuration; its SQL diagnostics do not add a tenant predicate because the existing `events` table has no tenant column.
+>
+> **The Day 13 Rust agent is an offline R0 diagnostics core, not a deployable remote agent.** It has no network listener, outbound connection, enrollment, machine identity, mTLS, privileged helper, central policy, approval, signed grant, job journal, or MCP remote-operation tool. It exposes only six fixed read-only host diagnostics, accepts no arguments, and runs unprivileged. No performance target is claimed or measured.
 
 ## Current status
 
-### Day 12 (current)
+### Day 13 (current)
+
+Day 13 was verified on 2026-12-04 with Rust 1.99.0 and Cargo 1.99.0. The agent
+is offline and unprivileged; no external service or credential was used.
+
+- `cargo fmt --all -- --check`: **PASS**.
+- `cargo clippy --workspace --all-targets -- -D warnings`: **PASS**.
+- `cargo test --workspace`: **32 passed, 0 failed**.
+- A local CLI smoke returned `status=ok` with structured memory data and
+  `policy.decision=allow`.
+- Unknown `query_db` and extra-argument requests returned explicit
+  `unsupported` / `invalid_arguments` results and exit code 2.
+- gRPC/mTLS, enrollment, machine identity, privileged helper, central policy,
+  approvals, signed grants, jobs, and MCP remote-operation tools were **NOT
+  IMPLEMENTED**.
+- No idle-memory, CPU, network, or systemd-sandbox measurement was run.
+
+Full details are in
+[docs/architecture/day-13-remote-agent-foundation.md](docs/architecture/day-13-remote-agent-foundation.md)
+and [remote-agent/README.md](remote-agent/README.md).
+
+### Day 12 (historical)
 
 Day 12 was verified on 2026-12-04 with Python 3.14.8, MCP SDK `2.3.0`,
 `jsonschema` 4.26.0, Qdrant `v1.20.3`, Redis `7.4.2-alpine` for the optional
@@ -96,6 +119,36 @@ Day 11.
 ## Quick start
 
 Requirements: JDK 21, Maven 3.10+, Docker Compose (or Podman with a Compose provider), and the local images named in [compose.yaml](compose.yaml). The Day 11 AI analyst additionally needs Python 3.11+ and [`uv`](https://docs.astral.sh/uv/).
+
+### Day 13 remote-agent smoke (offline R0 diagnostics)
+
+The agent is a local CLI. It does not require Docker, Kafka, MySQL, Qdrant, or
+network access.
+
+```bash
+cd remote-agent
+cargo test --workspace
+cargo run -q -p node-agent -- \
+  --operation host.memory.inspect \
+  --request-id local-smoke-1 \
+  --pretty
+```
+
+The result is one JSON `OperationResult`. The policy decision is
+`local-r0-v1`. The CLI rejects unknown operations and any non-empty arguments:
+
+```bash
+cargo run -q -p node-agent -- \
+  --operation query_db \
+  --arguments '{"sql":"SELECT 1"}'
+# exit 2, status=unsupported, error.code=unknown_operation
+```
+
+This is not a remote-agent deployment. gRPC/mTLS, enrollment, machine identity,
+the privileged helper, central policy, approvals, signed grants, jobs, and MCP
+remote-operation tools are not implemented. See
+[remote-agent/README.md](remote-agent/README.md) for the operation registry and
+limits.
 
 ### Day 11 AI analyst smoke (Qdrant + mock LLM)
 
@@ -798,10 +851,14 @@ The version increment and the epoch are deliberately separate. A new version doe
 │   ├── data/diagnostics/           # Deterministic fixture diagnostics
 │   ├── data/eval/                  # 20 RAG cases and fixture judge outputs
 │   └── tests/                      # Offline, MCP transport, and live integration tests
+├── remote-agent/                   # Day 13 Rust R0 diagnostics foundation
+│   ├── crates/                     # protocol, policy, diagnostics, core
+│   ├── apps/node-agent/            # Offline CLI
+│   └── README.md
 ├── tools/virtual-thread-benchmark/ # Standalone thread microbenchmark
 ├── tools/http-ingestion-benchmark/ # Bounded host-only Day 2 HTTP check
 ├── docs/
-│   ├── architecture/               # Day 2 through Day 12 design notes
+│   ├── architecture/               # Day 2 through Day 13 design notes
 │   ├── learning/                   # Walkthroughs and measurements
 │   ├── day-01-readiness.md
 │   └── project-status.md
@@ -857,7 +914,14 @@ mvn -Dday3.it=true verify
 # Historical thread microbenchmark.
 ./tools/virtual-thread-benchmark/run.sh
 
+# Day 13 Rust remote-agent checks (offline; no service, root, or credential).
+cd remote-agent
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+
 # Day 11/12 AI analyst checks (offline by default; no external services).
+cd ../..
 cd services/ai-analyst
 uv sync --extra dev
 uv run ruff format --check .
@@ -877,6 +941,12 @@ uv run pytest -q
 # Deterministic RAG gate; no hosted judge required.
 uv run python -m ai_analyst.evaluation
 ```
+
+The Day 13 Rust workspace suite was **32 passed, 0 failed**; `cargo fmt` and
+`cargo clippy --workspace --all-targets -- -D warnings` passed. A local CLI
+smoke returned structured `status=ok` data and denied unknown/extra-argument
+requests. No network, root privilege, credential, or performance measurement
+was used.
 
 The Day 12 offline suite was **121 passed, 4 deselected**; the optional
 integration subset was **4 passed** with Qdrant `v1.20.3` and Redis
@@ -920,6 +990,8 @@ duplicate rows from two runs because the sink is append-only.
 
 ## Documentation
 
+- [Architecture: Day 13 Rust remote-agent foundation](docs/architecture/day-13-remote-agent-foundation.md)
+- [Remote agent README](remote-agent/README.md)
 - [Architecture: Day 12 bounded ReAct and Platform MCP](docs/architecture/day-12-mcp-react.md)
 - [Architecture: Day 11 AI analyst vertical slice](docs/architecture/day-11-ai-analyst.md)
 - [AI analyst service README](services/ai-analyst/README.md)
@@ -940,4 +1012,4 @@ duplicate rows from two runs because the sink is append-only.
 
 ## What is intentionally absent
 
-The Day 6 consumer group exists, but the following remain future work: a retry **re-drive consumer**, delay scheduler, tiered retry families, outbox, and cross-system exactly-once claim. Day 7's Flink job uses Kafka transactions for `incidents.v1` only; it does not make MySQL or Redis exactly-once. Day 8's Iceberg sink is append-only and checkpoint-committed; it does not make Kafka or MySQL exactly-once. Day 11 adds tenant-scoped Qdrant runbook retrieval and a mock/hosted LLM adapter. Day 12 adds three fixed read-only MCP diagnostics, a five-hop shared-deadline ReAct runtime, and a synthetic 20-case RAG gate, but not arbitrary SQL/shell tools, autonomous remediation, incident correlation, AIRS, a live Kafka/MySQL verification, a 50-case evaluation suite, or production semantic/model-quality claims. The default hash embedding is lexical; no retrieval-quality or benchmark claim is made. The hosted OpenAI-compatible adapters were not exercised without credentials. The MCP process is single-tenant local configuration; SQL diagnostics do not add a tenant predicate because the existing `events` table has no tenant column. Live Kafka/MySQL and Streamable HTTP were not exercised. The Iceberg/Trino baseline exists, but snapshot expiration, orphan-file cleanup, Parquet/Hadoop runtime support, and an end-to-end Kafka -> Flink -> Iceberg exactly-once test do not. No production app container, multi-instance deployment, replication, failover, HA, TLS, production identity provider, per-tenant authorization beyond the single configured token, or Prometheus/tracing is implemented. MySQL, Redis, Kafka, MinIO, the REST catalog, Trino, and Qdrant are single local containers on loopback. Event persistence and Kafka publishing are asynchronous behind the bounded queue; `202` is still only queue admission. Kafka idempotence covers producer retries, not repeated business events. Epoch fencing is database-enforced, but no distributed epoch issuer, leader election, or lease service exists. The incident write circuit breaker, Kafka producer, consumer, Flink job, Iceberg sink, and AI analyst are process-local or single-node.
+The Day 6 consumer group exists, but the following remain future work: a retry **re-drive consumer**, delay scheduler, tiered retry families, outbox, and cross-system exactly-once claim. Day 7's Flink job uses Kafka transactions for `incidents.v1` only; it does not make MySQL or Redis exactly-once. Day 8's Iceberg sink is append-only and checkpoint-committed; it does not make Kafka or MySQL exactly-once. Day 11 adds tenant-scoped Qdrant runbook retrieval and a mock/hosted LLM adapter. Day 12 adds three fixed read-only MCP diagnostics, a five-hop shared-deadline ReAct runtime, and a synthetic 20-case RAG gate, but not arbitrary SQL/shell tools, autonomous remediation, incident correlation, AIRS, a live Kafka/MySQL verification, a 50-case evaluation suite, or production semantic/model-quality claims. The default hash embedding is lexical; no retrieval-quality or benchmark claim is made. The hosted OpenAI-compatible adapters were not exercised without credentials. The MCP process is single-tenant local configuration; SQL diagnostics do not add a tenant predicate because the existing `events` table has no tenant column. Live Kafka/MySQL and Streamable HTTP were not exercised. The Iceberg/Trino baseline exists, but snapshot expiration, orphan-file cleanup, Parquet/Hadoop runtime support, and an end-to-end Kafka -> Flink -> Iceberg exactly-once test do not. No production app container, multi-instance deployment, replication, failover, HA, TLS, production identity provider, per-tenant authorization beyond the single configured token, or Prometheus/tracing is implemented. MySQL, Redis, Kafka, MinIO, the REST catalog, Trino, and Qdrant are single local containers on loopback. Event persistence and Kafka publishing are asynchronous behind the bounded queue; `202` is still only queue admission. Kafka idempotence covers producer retries, not repeated business events. Epoch fencing is database-enforced, but no distributed epoch issuer, leader election, or lease service exists. The incident write circuit breaker, Kafka producer, consumer, Flink job, Iceberg sink, and AI analyst are process-local or single-node. Day 13 adds only an offline, unprivileged Rust R0 diagnostics core: there is no agent network transport, enrollment, mTLS, machine identity, privileged helper, central policy, approval, signed grant, durable job journal, control-plane API, MCP remote-operation tool, OpenTelemetry, Langfuse, or systemd sandboxing. No agent idle-memory, CPU, or network benchmark was run.
