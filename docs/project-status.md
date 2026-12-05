@@ -306,7 +306,8 @@ creation through post-execution verification. It has typed evidence, bounded
 diagnostic hops, policy/approval/grant/execution ports, separation of duties,
 prompt-injection filtering of untrusted tool output, and redacted trace events.
 A command result alone never resolves an incident. Current offline suite:
-142 passed (including local trace export).
+149 passed (including local trace export and the operations investigation
+endpoint).
 
 Details: [docs/architecture/ai-investigation-workflow.md](docs/architecture/ai-investigation-workflow.md).
 

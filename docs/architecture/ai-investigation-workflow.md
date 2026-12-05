@@ -75,7 +75,7 @@ uv run mypy ai_analyst
 uv run pytest -q -m 'not integration'
 ```
 
-Result: **142 passed, 4 deselected**. Of those, 15 are workflow tests
+Result: **149 passed, 4 deselected**. Of those, 15 are workflow tests
 covering the full allow path, approval and separation of duties, missing or
 mismatched grants, deny and additional-evidence paths, insufficient evidence,
 prompt-injection filtering, diagnostic allowlisting and hop bounds, trace
@@ -83,7 +83,27 @@ redaction, the full state sequence, and strict proposal validation.
 
 No hosted LLM, Qdrant, Kafka, MySQL, or root privilege was used.
 
-## 7. Remaining work
+## 7. FastAPI endpoint
+
+`POST /v1/operations/investigate` runs the engine with fixture ports in the
+existing FastAPI app:
+
+- tenant identity comes only from the bearer token; a body-level tenant is
+  rejected by the strict model;
+- diagnostics are allowlisted R0 operations;
+- risk policy is R0 allow, R4 deny, R1/R2 require more trusted facts when
+  scarce, R3 require approval;
+- the approval port rejects self-approval and returns an opaque grant reference
+  only after an approved, digest-matching decision;
+- execution success is reported as `unresolved` unless a separate verification
+  port returns evidence;
+- the response is labelled `fixture_ports: true` and includes the redacted trace.
+
+Seven endpoint tests cover authentication and tenant binding, awaiting
+approval, approved execution with verification, self-approval, R4 denial,
+unverified execution, allowlist rejection, and prompt-injection filtering.
+
+## 8. Remaining work
 
 - Adapters that connect the workflow to the Java incident API, the Rust MCP
   gateway, a real policy engine, an authenticated approval service, and a

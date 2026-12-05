@@ -122,7 +122,7 @@ Explicitly **NOT IMPLEMENTED OR NOT VERIFIED** in the current increment:
   and redacted traces. A successful command is not resolution; separate
   verification evidence is required.
 - `mvn -q test`: **210 Java tests, 0 failures, 0 errors** (4 MySQL and 1 Kafka integration tests skipped unless opt-in flags are set).
-- `uv run pytest -q -m 'not integration'`: **142 passed, 4 deselected**
+- `uv run pytest -q -m 'not integration'`: **149 passed, 4 deselected**
   (including 15 new workflow tests).
 - These adapters are fixtures: no hosted LLM, Qdrant, Kafka, MySQL, or root
   privilege was used. Playbook registry, Langfuse/OTel exporters, and the full
@@ -1148,7 +1148,7 @@ credential, or performance measurement was used.
 The Day 12 offline suite was **121 passed, 4 deselected**; the optional
 integration subset was **4 passed** with Qdrant `v1.20.3` and Redis
 `7.4.2-alpine`; the full suite was **125 passed**. The current offline suite,
-including the new workflow and tracing tests, is **142 passed, 4 deselected**. A real stdio MCP subprocess
+including the new workflow and tracing tests, is **149 passed, 4 deselected**. A real stdio MCP subprocess
 smoke completed in 3 hops with three diagnostic observations and three runbook
 sources, and the deterministic evaluation gate passed **17/20** with zero
 inconclusive cases. Hosted provider/planner/judge calls, live Kafka/MySQL, and

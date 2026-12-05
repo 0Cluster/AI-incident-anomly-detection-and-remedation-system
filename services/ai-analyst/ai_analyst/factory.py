@@ -25,6 +25,7 @@ from ai_analyst.errors import (
 )
 from ai_analyst.middleware import BodySizeLimitMiddleware, RequestIdMiddleware
 from ai_analyst.models import AuthContext, IncidentAnalysisRequest
+from ai_analyst.operations_api import InvestigationRequest, run_investigation
 from ai_analyst.providers import build_provider
 from ai_analyst.providers.base import LLMProvider
 from ai_analyst.quota import QuotaManager, build_quota_manager
@@ -123,6 +124,19 @@ def create_app(
             metrics.render_prometheus(),
             media_type="text/plain; version=0.0.4",
         )
+
+    @app.post(
+        "/v1/operations/investigate",
+        tags=["operations"],
+        summary="Run the explicit investigation workflow with fixture ports",
+    )
+    async def investigate_operations(
+        body: InvestigationRequest,
+        auth: Annotated[AuthContext, Depends(get_auth_context)],
+    ) -> dict[str, object]:
+        # Deterministic fixture ports only: no hosted LLM, no live MCP gateway,
+        # no signing authority. The response labels this explicitly.
+        return run_investigation(auth, body)
 
     @app.post(
         "/v1/incidents/analyze",
