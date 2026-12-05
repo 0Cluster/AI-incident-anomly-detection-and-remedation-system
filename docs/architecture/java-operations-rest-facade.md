@@ -80,25 +80,51 @@ Kafka, gRPC, or a remote host.
 `OpsApp` selects the JDBC repository when `OPS_DB_URL` is set (with
 `OPS_DB_USER`/`OPS_DB_PASSWORD`) and otherwise uses the in-memory repository.
 
-## 5. Tests
+## 5. Outbox relay
+
+`OutboxRelay` reads undispatched outbox rows in primary-key order, publishes
+each one, and marks it dispatched only after the broker acknowledges it:
+
+```text
+audit.*        -> operations.audit.v1
+job.authorized -> jobs.requested.v1
+message key    = outbox id (stable consumer dedupe key)
+```
+
+A crash between the acknowledgement and the database mark republishes the row
+on the next run. That is at-least-once delivery, not exactly-once; consumers
+must deduplicate on the key. `KafkaOutboxPublisher` uses `acks=all` and an
+idempotent producer, which prevents broker-side duplicates from producer
+retries within one session but does not make the database mark and broker ack
+atomic. There is no consumer, retry/DLQ policy, or scheduling loop in this
+increment.
+
+## 6. Tests
 
 ```bash
 mvn -q test
 ```
 
-Full Java reactor: **207 tests, 0 failures, 0 errors** (the two MySQL
-integration tests are skipped unless `OPS_IT=true`). The operations service
-contributes six loopback HTTP tests and two JDBC tests. With a local MySQL
-8.0.40 container and `OPS_IT=true`, both JDBC tests passed: job/outbox/audit
-rows commit together, intent resubmission is idempotent across a repository
-reconnect, and an approval is durable and digest-bound with separation of
-duties enforced after reload.
+Full Java reactor: **210 tests, 0 failures, 0 errors** (22 skipped by default:
+17 historical ingestion integration tests, 4 MySQL/JDBC tests, and 1 Kafka
+test). The operations service contributes six loopback HTTP tests. With local
+MySQL 8.0.40 and Kafka 3.9.0 containers and the opt-in flags set:
 
-## 6. Remaining work
+- 4 JDBC tests passed: job/outbox/audit rows commit together, intent
+  resubmission is idempotent across reconnect, approval is durable and
+  digest-bound with separation of duties enforced after reload, the relay
+  publishes in order and marks rows, and a failed mark replays at least once;
+- 1 Kafka test passed: a message published by the real producer was consumed
+  back from the broker with the same key and payload.
+
+The relay-plus-Kafka composition is covered by two separate tests (relay with a
+recording publisher, Kafka publisher round trip), not one end-to-end test.
+
+## 7. Remaining work
 
 - Derive tenant and operator identity from authenticated credentials.
 - Replace opaque grant references with signed grants from a protected authority.
 - Wire the facade to the Rust control API/gRPC transport and MCP gateway.
 - Add pagination, rate limits, request schemas, and error-code documentation.
-- Add an outbox relay that publishes committed outbox rows to Kafka with an
-  at-least-once guarantee and a consumer-side idempotency key.
+- Add an outbox relay scheduling loop, consumer, retry/DLQ policy, and a
+  combined relay-to-Kafka end-to-end test.

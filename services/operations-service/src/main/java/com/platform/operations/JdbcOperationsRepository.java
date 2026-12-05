@@ -205,20 +205,18 @@ public final class JdbcOperationsRepository implements OperationsRepository {
                 statement.setTimestamp(16, Timestamp.from(job.createdAt()));
                 statement.executeUpdate();
             }
-            try (PreparedStatement outbox = connection.prepareStatement(
-                    "INSERT INTO operation_outbox (tenant_id, job_id, event_type, payload_json, created_at) "
-                            + "VALUES (?, ?, ?, ?, ?)")) {
-                outbox.setString(1, job.request().tenantId());
-                outbox.setString(2, job.jobId());
-                outbox.setString(3, "job.authorized");
-                outbox.setString(4, mapper.writeValueAsString(Map.of(
-                        "job_id", job.jobId(),
-                        "tenant_id", job.request().tenantId(),
-                        "state", job.state(),
-                        "grant_id", job.grantId() == null ? "" : job.grantId())));
-                outbox.setTimestamp(5, Timestamp.from(job.createdAt()));
-                outbox.executeUpdate();
-            }
+            insertOutbox(
+                    connection,
+                    job.request().tenantId(),
+                    job.jobId(),
+                    "job.authorized",
+                    "job:" + job.jobId() + ":authorized",
+                    Map.of(
+                            "job_id", job.jobId(),
+                            "tenant_id", job.request().tenantId(),
+                            "state", job.state(),
+                            "grant_id", job.grantId() == null ? "" : job.grantId()),
+                    job.createdAt());
             insertAudit(connection, events);
             return null;
         });
@@ -242,20 +240,18 @@ public final class JdbcOperationsRepository implements OperationsRepository {
             }
             updateJobRow(connection, job);
             if (approval.approved()) {
-                try (PreparedStatement outbox = connection.prepareStatement(
-                        "INSERT INTO operation_outbox (tenant_id, job_id, event_type, payload_json, created_at) "
-                                + "VALUES (?, ?, ?, ?, ?) ON DUPLICATE KEY UPDATE event_type = VALUES(event_type)")) {
-                    outbox.setString(1, job.request().tenantId());
-                    outbox.setString(2, job.jobId());
-                    outbox.setString(3, "job.authorized");
-                    outbox.setString(4, mapper.writeValueAsString(Map.of(
-                            "job_id", job.jobId(),
-                            "tenant_id", job.request().tenantId(),
-                            "state", job.state(),
-                            "grant_id", job.grantId() == null ? "" : job.grantId())));
-                    outbox.setTimestamp(5, Timestamp.from(approval.decidedAt()));
-                    outbox.executeUpdate();
-                }
+                insertOutbox(
+                        connection,
+                        job.request().tenantId(),
+                        job.jobId(),
+                        "job.authorized",
+                        "job:" + job.jobId() + ":authorized",
+                        Map.of(
+                                "job_id", job.jobId(),
+                                "tenant_id", job.request().tenantId(),
+                                "state", job.state(),
+                                "grant_id", job.grantId() == null ? "" : job.grantId()),
+                        approval.decidedAt());
             }
             insertAudit(connection, events);
             return null;
@@ -310,6 +306,47 @@ public final class JdbcOperationsRepository implements OperationsRepository {
                 statement.addBatch();
             }
             statement.executeBatch();
+        }
+        for (AuditEvent event : events) {
+            insertOutbox(
+                    connection,
+                    event.tenantId(),
+                    event.jobId(),
+                    "audit." + event.type(),
+                    "audit:" + event.tenantId() + ":" + event.sequence(),
+                    Map.of(
+                            "sequence", event.sequence(),
+                            "tenant_id", event.tenantId(),
+                            "job_id", event.jobId(),
+                            "type", event.type(),
+                            "detail", event.detail() == null ? "" : event.detail(),
+                            "at", event.at().toString()),
+                    event.at());
+        }
+    }
+
+    private void insertOutbox(
+            Connection connection,
+            String tenantId,
+            String jobId,
+            String eventType,
+            String dedupeKey,
+            Map<String, Object> payload,
+            Instant at) throws SQLException {
+        try (PreparedStatement outbox = connection.prepareStatement(
+                "INSERT INTO operation_outbox "
+                        + "(tenant_id, job_id, event_type, dedupe_key, payload_json, created_at) "
+                        + "VALUES (?, ?, ?, ?, ?, ?) "
+                        + "ON DUPLICATE KEY UPDATE payload_json = VALUES(payload_json)")) {
+            outbox.setString(1, tenantId);
+            outbox.setString(2, jobId == null ? "" : jobId);
+            outbox.setString(3, eventType);
+            outbox.setString(4, dedupeKey);
+            outbox.setString(5, mapper.writeValueAsString(payload));
+            outbox.setTimestamp(6, Timestamp.from(at));
+            outbox.executeUpdate();
+        } catch (com.fasterxml.jackson.core.JsonProcessingException error) {
+            throw new SQLException("payload serialization failed", error);
         }
     }
 

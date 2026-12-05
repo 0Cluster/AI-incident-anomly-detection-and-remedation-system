@@ -280,10 +280,12 @@ request digest; self-approval and stale digests are rejected. Jobs are
 idempotent by intent, audit is tenant-scoped, and `V3__create_operations.sql`
 defines normalized MySQL tables; `JdbcOperationsRepository` writes a job, its
 audit events, and its outbox event in one transaction when `OPS_DB_URL` is
-configured.
-`mvn -q test` ran **207 Java tests with 0 failures and 0 errors**: six loopback
-HTTP tests, plus two JDBC tests that are skipped unless `OPS_IT=true` (both
-passed against a local MySQL 8.0.40 container when enabled).
+configured. `OutboxRelay` publishes committed rows to Kafka at least once,
+marking a row only after the broker acknowledgement.
+`mvn -q test` ran **210 Java tests with 0 failures and 0 errors**: six loopback
+HTTP tests, plus four JDBC and one Kafka test that are opt-in. With local MySQL
+8.0.40 and Kafka 3.9.0 containers all five passed, including at-least-once
+replay and a real broker round trip.
 Details: [docs/architecture/java-operations-rest-facade.md](docs/architecture/java-operations-rest-facade.md).
 
 ### AI investigation workflow

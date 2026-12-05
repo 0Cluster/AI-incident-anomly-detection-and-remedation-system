@@ -64,10 +64,11 @@ CREATE TABLE IF NOT EXISTS operation_outbox (
   tenant_id VARCHAR(128) NOT NULL,
   job_id VARCHAR(128) NOT NULL,
   event_type VARCHAR(64) NOT NULL,
+  dedupe_key VARCHAR(255) NOT NULL,
   payload_json JSON NOT NULL,
   created_at TIMESTAMP(3) NOT NULL,
   dispatched_at TIMESTAMP(3) NULL,
   PRIMARY KEY (outbox_id),
-  UNIQUE KEY uq_outbox_job_event (job_id, event_type),
+  UNIQUE KEY uq_outbox_dedupe (dedupe_key),
   KEY ix_outbox_pending (tenant_id, dispatched_at)
 ) ENGINE=InnoDB;

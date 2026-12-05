@@ -18,6 +18,7 @@ import java.sql.Connection;
 import java.sql.DriverManager;
 import java.sql.ResultSet;
 import java.sql.Statement;
+import java.util.List;
 import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -100,14 +101,15 @@ class JdbcOperationsRepositoryIntegrationTest {
         assertThat(job.state()).isEqualTo("AUTHORIZED");
 
         assertThat(count("SELECT COUNT(*) FROM operation_jobs")).isEqualTo(1);
-        assertThat(count("SELECT COUNT(*) FROM operation_outbox")).isEqualTo(1);
+        // One job event plus one outbox row per audit event.
+        assertThat(count("SELECT COUNT(*) FROM operation_outbox")).isEqualTo(4);
         assertThat(count("SELECT COUNT(*) FROM operation_audit_events")).isEqualTo(3);
 
         // Idempotent resubmission hits the unique intent key and mints nothing.
         Job again = service.submit(request("host.cpu.inspect", "agent-ai"));
         assertThat(again.jobId()).isEqualTo(job.jobId());
         assertThat(count("SELECT COUNT(*) FROM operation_jobs")).isEqualTo(1);
-        assertThat(count("SELECT COUNT(*) FROM operation_outbox")).isEqualTo(1);
+        assertThat(count("SELECT COUNT(*) FROM operation_outbox")).isEqualTo(4);
 
         // Reopen through a new repository instance: state is durable.
         OpsService reopened = new OpsService(mapper, new JdbcOperationsRepository(dataSource));
@@ -146,11 +148,72 @@ class JdbcOperationsRepositoryIntegrationTest {
         assertThat(approved.state()).isEqualTo("AUTHORIZED");
         assertThat(approved.grantId()).startsWith("grant-");
         assertThat(count("SELECT COUNT(*) FROM operation_approvals")).isEqualTo(1);
-        // The authorization outbox event is upserted, not duplicated.
-        assertThat(count("SELECT COUNT(*) FROM operation_outbox")).isEqualTo(1);
+        // The authorization outbox event is upserted, not duplicated:
+        // 3 rows from submission (2 audit + 1 job) plus 2 approval audit events.
+        assertThat(count("SELECT COUNT(*) FROM operation_outbox")).isEqualTo(5);
 
         OpsService reopened = new OpsService(mapper, new JdbcOperationsRepository(dataSource));
         assertThat(reopened.approvals("tenant-a")).hasSize(1);
         assertThat(reopened.approvals("tenant-a").get(0).approver()).isEqualTo("operator-1");
+    }
+
+
+    private static final class RecordingPublisher implements OutboxPublisher {
+        final List<String[]> messages = new java.util.ArrayList<>();
+        int failOn = -1;
+
+        @Override
+        public void publish(String topic, String key, byte[] payload) {
+            messages.add(new String[] {topic, key, new String(payload, java.nio.charset.StandardCharsets.UTF_8)});
+            if (failOn >= 0 && messages.size() - 1 == failOn) {
+                // The broker acknowledged, but the relay never got to mark the
+                // row: this is exactly the at-least-once duplicate window.
+                throw new IllegalStateException("simulated crash after ack");
+            }
+        }
+    }
+
+    @Test
+    void outboxRelayPublishesInOrderAndMarksDispatched() throws Exception {
+        service.submit(request("host.cpu.inspect", "agent-ai"));
+        RecordingPublisher publisher = new RecordingPublisher();
+        OutboxRelay relay = new OutboxRelay(dataSource, publisher);
+
+        assertThat(relay.pendingCount()).isEqualTo(4);
+        assertThat(relay.relayOnce(100)).isEqualTo(4);
+        assertThat(relay.pendingCount()).isZero();
+        assertThat(publisher.messages).hasSize(4);
+        assertThat(publisher.messages.get(0)[0]).isEqualTo(OutboxRelay.JOBS_REQUESTED_TOPIC);
+        assertThat(publisher.messages.get(0)[2]).contains("AUTHORIZED", "grant-");
+        assertThat(publisher.messages.get(1)[0]).isEqualTo(OutboxRelay.OPERATIONS_AUDIT_TOPIC);
+        assertThat(publisher.messages.get(3)[0]).isEqualTo(OutboxRelay.OPERATIONS_AUDIT_TOPIC);
+        long previous = -1;
+        for (String[] message : publisher.messages) {
+            long key = Long.parseLong(message[1]);
+            assertThat(key).isGreaterThan(previous);
+            previous = key;
+        }
+        // A second run has nothing to send.
+        assertThat(relay.relayOnce(100)).isZero();
+        assertThat(publisher.messages).hasSize(4);
+    }
+
+    @Test
+    void aFailedPublishLeavesTheRowPendingAndReplaysAtLeastOnce() throws Exception {
+        service.submit(request("host.cpu.inspect", "agent-ai"));
+        RecordingPublisher failing = new RecordingPublisher();
+        failing.failOn = 1;
+        OutboxRelay relay = new OutboxRelay(dataSource, failing);
+        OutboxRelay.Failure failure = org.junit.jupiter.api.Assertions.assertThrows(
+                OutboxRelay.Failure.class, () -> relay.relayOnce(100));
+        assertThat(failure.publishedBeforeFailure()).isEqualTo(1);
+        assertThat(relay.pendingCount()).isEqualTo(3);
+
+        RecordingPublisher retry = new RecordingPublisher();
+        assertThat(new OutboxRelay(dataSource, retry).relayOnce(100)).isEqualTo(3);
+        // The first message is delivered twice across runs: at-least-once, so
+        // the consumer must dedupe on the stable outbox key.
+        assertThat(retry.messages).hasSize(3);
+        assertThat(retry.messages.get(0)[1]).isEqualTo(failing.messages.get(1)[1]);
     }
 }
