@@ -18,21 +18,137 @@ pub mod v1 {
     include!(concat!(env!("OUT_DIR"), "/control.v1.rs"));
 }
 
-use std::sync::Mutex;
+use std::collections::HashMap;
+use std::fmt;
+use std::sync::{Arc, Mutex};
 
 use agent_authorization::{Approval, AuthorizationError, GrantEnvelope};
-use agent_contracts::{JobAssignment, MAX_MESSAGE_BYTES, ResultStatus};
+use agent_contracts::{JobAssignment, MAX_MESSAGE_BYTES, ResultStatus, validate_id};
 use agent_control::{ControlJob, ReconciliationResolution};
 use agent_control_plane::{
     ControlPlane, ControlPlaneError, JobSubmission, persisted_grant_matches_job,
 };
+use sha2::{Digest, Sha256};
+use tonic::service::Interceptor;
+use tonic::transport::{Certificate, Identity, ServerTlsConfig};
 use tonic::{Request, Response, Status};
 
 pub use v1::control_api_server::ControlApiServer as ServerService;
-use v1::control_api_server::ControlApiServer;
 
 /// Every request in this crate must carry this version.
 pub const API_VERSION: u32 = 1;
+pub const API_TOKEN_PREFIX: &str = "ctl_";
+pub const MAX_API_TOKEN_CHARS: usize = 128;
+
+/// The tenant a caller authenticated as. Injected into every request by
+/// [`ApiAuth`] and compared with the tenant named in the request body.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuthenticatedTenant(pub String);
+
+fn token_hash(token: &str) -> String {
+    let digest = Sha256::digest(token.as_bytes());
+    let mut output = String::with_capacity(64);
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut output, "{byte:02x}");
+    }
+    output
+}
+
+/// Bearer-token authentication for the control API.
+///
+/// Only SHA-256 token hashes are retained. A token is bound to exactly one
+/// tenant, and every request body must name that same tenant. Tokens are
+/// returned nowhere and are redacted from `Debug`.
+#[derive(Clone)]
+pub struct ApiAuth {
+    token_hashes: Arc<HashMap<String, String>>,
+}
+
+impl ApiAuth {
+    /// Build the authority from `(tenant, plaintext token)` pairs.
+    pub fn new(
+        tokens: impl IntoIterator<Item = (impl AsRef<str>, impl AsRef<str>)>,
+    ) -> Result<Self, ControlApiError> {
+        let mut token_hashes = HashMap::new();
+        for (tenant, token) in tokens {
+            let tenant = tenant.as_ref();
+            let token = token.as_ref();
+            validate_id(tenant, "tenant_id")
+                .map_err(|_| ControlApiError::InvalidField("tenant_id"))?;
+            if !token.starts_with(API_TOKEN_PREFIX)
+                || token.chars().count() > MAX_API_TOKEN_CHARS
+                || token.chars().count() <= API_TOKEN_PREFIX.len()
+            {
+                return Err(ControlApiError::InvalidField("api_token"));
+            }
+            let hash = token_hash(token);
+            if token_hashes.insert(hash, tenant.to_owned()).is_some() {
+                return Err(ControlApiError::InvalidField("duplicate_api_token"));
+            }
+        }
+        Ok(Self {
+            token_hashes: Arc::new(token_hashes),
+        })
+    }
+
+    /// The hash persisted for a plaintext token, for offline provisioning.
+    pub fn hash_for(token: &str) -> String {
+        token_hash(token)
+    }
+
+    pub fn token_count(&self) -> usize {
+        self.token_hashes.len()
+    }
+}
+
+impl fmt::Debug for ApiAuth {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ApiAuth")
+            .field("token_count", &self.token_hashes.len())
+            .field("tokens", &"<redacted>")
+            .finish()
+    }
+}
+
+impl Interceptor for ApiAuth {
+    fn call(&mut self, mut request: Request<()>) -> Result<Request<()>, Status> {
+        let header = request
+            .metadata()
+            .get("authorization")
+            .and_then(|value| value.to_str().ok())
+            .ok_or_else(|| Status::unauthenticated("api_token_required"))?;
+        let token = header
+            .strip_prefix("Bearer ")
+            .ok_or_else(|| Status::unauthenticated("api_token_invalid"))?;
+        let tenant = self
+            .token_hashes
+            .get(&token_hash(token))
+            .ok_or_else(|| Status::unauthenticated("api_token_invalid"))?;
+        request
+            .extensions_mut()
+            .insert(AuthenticatedTenant(tenant.clone()));
+        Ok(request)
+    }
+}
+
+/// Build a server TLS configuration that requires a client certificate signed
+/// by the supplied CA. The caller supplies certificate material from its own
+/// custody process.
+pub fn server_tls_config(
+    certificate_pem: impl AsRef<[u8]>,
+    private_key_pem: impl AsRef<[u8]>,
+    client_ca_pem: impl AsRef<[u8]>,
+) -> ServerTlsConfig {
+    ServerTlsConfig::new()
+        .identity(Identity::from_pem(
+            certificate_pem.as_ref(),
+            private_key_pem.as_ref(),
+        ))
+        .client_ca_root(Certificate::from_pem(client_ca_pem.as_ref()))
+        .client_auth_optional(false)
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum ControlApiError {
@@ -70,6 +186,21 @@ fn require_version(version: u32) -> Result<(), Status> {
     } else {
         Err(Status::invalid_argument("api_version_unsupported"))
     }
+}
+
+fn authenticated_tenant<T>(request: &Request<T>) -> Result<&AuthenticatedTenant, Status> {
+    request
+        .extensions()
+        .get::<AuthenticatedTenant>()
+        .ok_or_else(|| Status::unauthenticated("api_token_required"))
+}
+
+fn require_tenant<T>(request: &Request<T>, tenant_id: &str) -> Result<(), Status> {
+    let authenticated = authenticated_tenant(request)?;
+    if authenticated.0 != tenant_id {
+        return Err(Status::permission_denied("tenant_mismatch"));
+    }
+    Ok(())
 }
 
 fn lock(control: &Mutex<ControlPlane>) -> Result<std::sync::MutexGuard<'_, ControlPlane>, Status> {
@@ -203,16 +334,22 @@ impl ControlApi {
             .into_inner()
             .expect("control state is not poisoned")
     }
-
-    pub fn server(self) -> ControlApiServer<Self> {
-        ControlApiServer::new(self)
-    }
 }
 
-pub fn server(service: ControlApi) -> ControlApiServer<ControlApi> {
-    ControlApiServer::new(service)
-        .max_decoding_message_size(MAX_MESSAGE_BYTES)
-        .max_encoding_message_size(MAX_MESSAGE_BYTES)
+/// The generated server type after the authentication interceptor is applied.
+pub type AuthenticatedServer = tonic::service::interceptor::InterceptedService<
+    v1::control_api_server::ControlApiServer<ControlApi>,
+    ApiAuth,
+>;
+
+/// Build a server that authenticates every call before dispatching it.
+pub fn server(service: ControlApi, auth: ApiAuth) -> AuthenticatedServer {
+    tonic::service::interceptor::InterceptedService::new(
+        v1::control_api_server::ControlApiServer::new(service)
+            .max_decoding_message_size(MAX_MESSAGE_BYTES)
+            .max_encoding_message_size(MAX_MESSAGE_BYTES),
+        auth,
+    )
 }
 
 #[tonic::async_trait]
@@ -222,6 +359,13 @@ impl v1::control_api_server::ControlApi for ControlApi {
         request: Request<v1::EvaluateRequest>,
     ) -> Result<Response<v1::EvaluateResponse>, Status> {
         require_version(request.get_ref().api_version)?;
+        let tenant = request
+            .get_ref()
+            .job
+            .as_ref()
+            .map(|job| job.tenant_id.clone())
+            .unwrap_or_default();
+        require_tenant(&request, &tenant)?;
         let submission = submission(request.get_ref().job.as_ref())?;
         let decision = lock(&self.control)?
             .evaluate(&submission)
@@ -240,6 +384,12 @@ impl v1::control_api_server::ControlApi for ControlApi {
     ) -> Result<Response<v1::SubmitResponse>, Status> {
         let message = request.get_ref();
         require_version(message.api_version)?;
+        let tenant = message
+            .job
+            .as_ref()
+            .map(|job| job.tenant_id.clone())
+            .unwrap_or_default();
+        require_tenant(&request, &tenant)?;
         let submission = submission(message.job.as_ref())?;
         let approval = approval(&message.approval_json)?;
         let submitted = lock(&self.control)?
@@ -270,6 +420,7 @@ impl v1::control_api_server::ControlApi for ControlApi {
     ) -> Result<Response<v1::JobResponse>, Status> {
         let message = request.get_ref();
         require_version(message.api_version)?;
+        require_tenant(&request, &message.tenant_id)?;
         let control = lock(&self.control)?;
         let job = control
             .store()
@@ -287,6 +438,7 @@ impl v1::control_api_server::ControlApi for ControlApi {
     ) -> Result<Response<v1::PendingJobsResponse>, Status> {
         let message = request.get_ref();
         require_version(message.api_version)?;
+        require_tenant(&request, &message.tenant_id)?;
         let jobs = lock(&self.control)?
             .store()
             .pending_jobs(&message.tenant_id);
@@ -302,6 +454,7 @@ impl v1::control_api_server::ControlApi for ControlApi {
     ) -> Result<Response<v1::PrepareDispatchResponse>, Status> {
         let message = request.get_ref();
         require_version(message.api_version)?;
+        require_tenant(&request, &message.tenant_id)?;
         let control = lock(&self.control)?;
         let mut plans = Vec::new();
         for job in control.store().pending_jobs(&message.tenant_id) {
@@ -342,6 +495,7 @@ impl v1::control_api_server::ControlApi for ControlApi {
     ) -> Result<Response<v1::ReconcileResponse>, Status> {
         let message = request.get_ref();
         require_version(message.api_version)?;
+        require_tenant(&request, &message.tenant_id)?;
         let resolution = reconciliation_resolution(&message.resolution)?;
         let job = lock(&self.control)?
             .reconcile(
@@ -365,6 +519,7 @@ impl v1::control_api_server::ControlApi for ControlApi {
     ) -> Result<Response<v1::JobResponse>, Status> {
         let message = request.get_ref();
         require_version(message.api_version)?;
+        require_tenant(&request, &message.tenant_id)?;
         let status = result_status(&message.status)?;
         let job = lock(&self.control)?
             .record_result(
@@ -387,6 +542,7 @@ impl v1::control_api_server::ControlApi for ControlApi {
     ) -> Result<Response<v1::JobResponse>, Status> {
         let message = request.get_ref();
         require_version(message.api_version)?;
+        require_tenant(&request, &message.tenant_id)?;
         let job = lock(&self.control)?
             .cancel_job(
                 &message.tenant_id,
@@ -409,6 +565,9 @@ mod tests {
         Authorizer, GrantIssuer, PolicyEffect, PolicyRule, PolicySet, TrustedKey,
     };
     use agent_control::ControlStore;
+    use rcgen::{
+        BasicConstraints, CertificateParams, DnType, IsCa, Issuer, KeyPair, KeyUsagePurpose,
+    };
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -491,6 +650,18 @@ mod tests {
         }
     }
 
+    const TOKEN_A: &str = "ctl_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const TOKEN_B: &str = "ctl_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+    fn authed<T>(message: T, token: &str) -> Request<T> {
+        let mut request = Request::new(message);
+        request.metadata_mut().insert(
+            "authorization",
+            format!("Bearer {token}").parse().expect("metadata value"),
+        );
+        request
+    }
+
     async fn start_api(
         store: ControlStore,
         effect: PolicyEffect,
@@ -502,8 +673,9 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let address = listener.local_addr().expect("address");
         let control = ControlPlane::from_store(store, authorizer);
+        let auth = ApiAuth::new([("tenant-a", TOKEN_A), ("tenant-b", TOKEN_B)]).expect("auth");
         let router =
-            tonic::transport::Server::builder().add_service(server(ControlApi::new(control)));
+            tonic::transport::Server::builder().add_service(server(ControlApi::new(control), auth));
         tokio::spawn(async move {
             let _ = router
                 .serve_with_incoming(TcpListenerStream::new(listener))
@@ -533,12 +705,19 @@ mod tests {
             now_ms: NOW + 1,
             approval_json: Vec::new(),
         };
-        let error = client.submit(request.clone()).await.expect_err("version");
+        let error = client
+            .submit(authed(request.clone(), TOKEN_A))
+            .await
+            .expect_err("version");
         assert_eq!(error.code(), tonic::Code::InvalidArgument);
         assert!(error.message().contains("api_version_unsupported"));
 
         request.api_version = API_VERSION;
-        let response = client.submit(request).await.expect("submit").into_inner();
+        let response = client
+            .submit(authed(request, TOKEN_A))
+            .await
+            .expect("submit")
+            .into_inner();
         assert_eq!(response.api_version, API_VERSION);
         assert_eq!(response.job.expect("job").state, "created");
         let envelope = GrantEnvelope::from_json(&response.authorization_json).expect("envelope");
@@ -552,31 +731,40 @@ mod tests {
         let dir = TempDir::new();
         let (mut client, trusted) = start_api(seeded(&dir.store_path()), PolicyEffect::Allow).await;
         client
-            .submit(v1::SubmitRequest {
-                api_version: API_VERSION,
-                job: Some(identity("job-1")),
-                ttl_ms: TTL,
-                now_ms: NOW + 1,
-                approval_json: Vec::new(),
-            })
+            .submit(authed(
+                v1::SubmitRequest {
+                    api_version: API_VERSION,
+                    job: Some(identity("job-1")),
+                    ttl_ms: TTL,
+                    now_ms: NOW + 1,
+                    approval_json: Vec::new(),
+                },
+                TOKEN_A,
+            ))
             .await
             .expect("submit");
 
         let pending = client
-            .pending_jobs(v1::PendingJobsRequest {
-                api_version: API_VERSION,
-                tenant_id: "tenant-a".to_owned(),
-            })
+            .pending_jobs(authed(
+                v1::PendingJobsRequest {
+                    api_version: API_VERSION,
+                    tenant_id: "tenant-a".to_owned(),
+                },
+                TOKEN_A,
+            ))
             .await
             .expect("pending")
             .into_inner();
         assert_eq!(pending.jobs.len(), 1);
 
         let plans = client
-            .prepare_dispatch(v1::PrepareDispatchRequest {
-                api_version: API_VERSION,
-                tenant_id: "tenant-a".to_owned(),
-            })
+            .prepare_dispatch(authed(
+                v1::PrepareDispatchRequest {
+                    api_version: API_VERSION,
+                    tenant_id: "tenant-a".to_owned(),
+                },
+                TOKEN_A,
+            ))
             .await
             .expect("plans")
             .into_inner();
@@ -646,57 +834,257 @@ mod tests {
 
         let (mut client, _) = start_api(store, PolicyEffect::Allow).await;
         let first = client
-            .reconcile(v1::ReconcileRequest {
-                api_version: API_VERSION,
-                tenant_id: "tenant-a".to_owned(),
-                job_id: "job-1".to_owned(),
-                resolution: "confirmed_delivered".to_owned(),
-                reason_code: "operator_confirmed".to_owned(),
-                now_ms: NOW + 3,
-            })
+            .reconcile(authed(
+                v1::ReconcileRequest {
+                    api_version: API_VERSION,
+                    tenant_id: "tenant-a".to_owned(),
+                    job_id: "job-1".to_owned(),
+                    resolution: "confirmed_delivered".to_owned(),
+                    reason_code: "operator_confirmed".to_owned(),
+                    now_ms: NOW + 3,
+                },
+                TOKEN_A,
+            ))
             .await
             .expect("reconcile")
             .into_inner();
         assert_eq!(first.job.as_ref().expect("job").state, "dispatched");
         let second = client
-            .reconcile(v1::ReconcileRequest {
-                api_version: API_VERSION,
-                tenant_id: "tenant-a".to_owned(),
-                job_id: "job-1".to_owned(),
-                resolution: "confirmed_delivered".to_owned(),
-                reason_code: "operator_confirmed".to_owned(),
-                now_ms: NOW + 4,
-            })
+            .reconcile(authed(
+                v1::ReconcileRequest {
+                    api_version: API_VERSION,
+                    tenant_id: "tenant-a".to_owned(),
+                    job_id: "job-1".to_owned(),
+                    resolution: "confirmed_delivered".to_owned(),
+                    reason_code: "operator_confirmed".to_owned(),
+                    now_ms: NOW + 4,
+                },
+                TOKEN_A,
+            ))
             .await
             .expect("idempotent")
             .into_inner();
         assert_eq!(second, first);
 
         let result = client
-            .record_result(v1::RecordResultRequest {
-                api_version: API_VERSION,
-                tenant_id: "tenant-a".to_owned(),
-                job_id: "job-1".to_owned(),
-                status: "ok".to_owned(),
-                error_code: String::new(),
-                now_ms: NOW + 5,
-            })
+            .record_result(authed(
+                v1::RecordResultRequest {
+                    api_version: API_VERSION,
+                    tenant_id: "tenant-a".to_owned(),
+                    job_id: "job-1".to_owned(),
+                    status: "ok".to_owned(),
+                    error_code: String::new(),
+                    now_ms: NOW + 5,
+                },
+                TOKEN_A,
+            ))
             .await
             .expect("result")
             .into_inner();
         assert_eq!(result.job.expect("job").state, "succeeded");
 
         let error = client
-            .reconcile(v1::ReconcileRequest {
-                api_version: API_VERSION,
-                tenant_id: "tenant-a".to_owned(),
-                job_id: "job-1".to_owned(),
-                resolution: "unknown_outcome".to_owned(),
-                reason_code: String::new(),
-                now_ms: NOW + 6,
-            })
+            .reconcile(authed(
+                v1::ReconcileRequest {
+                    api_version: API_VERSION,
+                    tenant_id: "tenant-a".to_owned(),
+                    job_id: "job-1".to_owned(),
+                    resolution: "unknown_outcome".to_owned(),
+                    reason_code: String::new(),
+                    now_ms: NOW + 6,
+                },
+                TOKEN_A,
+            ))
             .await
             .expect_err("terminal job cannot be reconciled");
         assert_eq!(error.code(), tonic::Code::InvalidArgument);
+    }
+
+    struct TestPki {
+        ca_pem: String,
+        server_cert_pem: String,
+        server_key_pem: String,
+        client_cert_pem: String,
+        client_key_pem: String,
+    }
+
+    impl TestPki {
+        fn generate() -> Self {
+            let ca_key = KeyPair::generate().expect("ca key");
+            let mut ca_params = CertificateParams::new(Vec::<String>::new()).expect("ca params");
+            ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+            ca_params
+                .distinguished_name
+                .push(DnType::CommonName, "control-api-test-ca");
+            ca_params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
+            let ca_cert = ca_params.self_signed(&ca_key).expect("ca cert");
+            let ca_issuer = Issuer::new(ca_params, ca_key);
+
+            let server_key = KeyPair::generate().expect("server key");
+            let server_params =
+                CertificateParams::new(vec!["localhost".to_owned()]).expect("server params");
+            let server_cert = server_params
+                .signed_by(&server_key, &ca_issuer)
+                .expect("server cert");
+            let client_key = KeyPair::generate().expect("client key");
+            let client_params =
+                CertificateParams::new(vec!["control-client".to_owned()]).expect("client params");
+            let client_cert = client_params
+                .signed_by(&client_key, &ca_issuer)
+                .expect("client cert");
+            Self {
+                ca_pem: ca_cert.pem(),
+                server_cert_pem: server_cert.pem(),
+                server_key_pem: server_key.serialize_pem(),
+                client_cert_pem: client_cert.pem(),
+                client_key_pem: client_key.serialize_pem(),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn tokens_are_tenant_bound_and_never_logged() {
+        let auth = ApiAuth::new([("tenant-a", TOKEN_A)]).expect("auth");
+        assert_eq!(auth.token_count(), 1);
+        let rendered = format!("{auth:?}");
+        assert!(!rendered.contains(TOKEN_A));
+        assert!(rendered.contains("<redacted>"));
+        assert_eq!(ApiAuth::hash_for(TOKEN_A).len(), 64);
+        assert_ne!(ApiAuth::hash_for(TOKEN_A), TOKEN_A);
+
+        let dir = TempDir::new();
+        let (authorizer, _) = authorizer(PolicyEffect::Allow);
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let address = listener.local_addr().expect("address");
+        let control = ControlPlane::from_store(seeded(&dir.store_path()), authorizer);
+        let router =
+            tonic::transport::Server::builder().add_service(server(ControlApi::new(control), auth));
+        tokio::spawn(async move {
+            let _ = router
+                .serve_with_incoming(TcpListenerStream::new(listener))
+                .await;
+        });
+        let channel =
+            tonic::transport::Channel::from_shared(format!("http://127.0.0.1:{}", address.port()))
+                .expect("endpoint")
+                .connect()
+                .await
+                .expect("connect");
+        let mut client = v1::control_api_client::ControlApiClient::new(channel);
+        let message = || v1::SubmitRequest {
+            api_version: API_VERSION,
+            job: Some(identity("job-1")),
+            ttl_ms: TTL,
+            now_ms: NOW + 1,
+            approval_json: Vec::new(),
+        };
+
+        let error = client.submit(message()).await.expect_err("no token");
+        assert_eq!(error.code(), tonic::Code::Unauthenticated);
+        let unauthenticated = Request::new(message());
+        let error = client.submit(unauthenticated).await.expect_err("no token");
+        assert_eq!(error.code(), tonic::Code::Unauthenticated);
+
+        let error = client
+            .submit(authed(message(), TOKEN_B))
+            .await
+            .expect_err("unknown token");
+        assert_eq!(error.code(), tonic::Code::Unauthenticated);
+
+        let mut cross_tenant = message();
+        cross_tenant.job.as_mut().expect("job").tenant_id = "tenant-b".to_owned();
+        let error = client
+            .submit(authed(cross_tenant, TOKEN_A))
+            .await
+            .expect_err("tenant mismatch");
+        assert_eq!(error.code(), tonic::Code::PermissionDenied);
+
+        client
+            .submit(authed(message(), TOKEN_A))
+            .await
+            .expect("authorized submit");
+    }
+
+    #[tokio::test]
+    async fn mtls_loopback_requires_a_client_certificate() {
+        let dir = TempDir::new();
+        let (authorizer, _) = authorizer(PolicyEffect::Allow);
+        let pki = TestPki::generate();
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let address = listener.local_addr().expect("address");
+        let control = ControlPlane::from_store(seeded(&dir.store_path()), authorizer);
+        let auth = ApiAuth::new([("tenant-a", TOKEN_A)]).expect("auth");
+        let tls = server_tls_config(&pki.server_cert_pem, &pki.server_key_pem, &pki.ca_pem);
+        let router = tonic::transport::Server::builder()
+            .tls_config(tls)
+            .expect("server tls")
+            .add_service(server(ControlApi::new(control), auth));
+        tokio::spawn(async move {
+            let _ = router
+                .serve_with_incoming(TcpListenerStream::new(listener))
+                .await;
+        });
+
+        let client_tls = tonic::transport::ClientTlsConfig::new()
+            .ca_certificate(tonic::transport::Certificate::from_pem(&pki.ca_pem))
+            .identity(tonic::transport::Identity::from_pem(
+                &pki.client_cert_pem,
+                &pki.client_key_pem,
+            ))
+            .domain_name("localhost");
+        let channel =
+            tonic::transport::Channel::from_shared(format!("https://localhost:{}", address.port()))
+                .expect("endpoint")
+                .tls_config(client_tls)
+                .expect("client tls")
+                .connect()
+                .await
+                .expect("mtls connect");
+        let mut client = v1::control_api_client::ControlApiClient::new(channel);
+        client
+            .submit(authed(
+                v1::SubmitRequest {
+                    api_version: API_VERSION,
+                    job: Some(identity("job-1")),
+                    ttl_ms: TTL,
+                    now_ms: NOW + 1,
+                    approval_json: Vec::new(),
+                },
+                TOKEN_A,
+            ))
+            .await
+            .expect("mtls submit");
+
+        // No client certificate means no gRPC channel and no API call.
+        let anonymous = tonic::transport::ClientTlsConfig::new()
+            .ca_certificate(tonic::transport::Certificate::from_pem(&pki.ca_pem))
+            .domain_name("localhost");
+        let channel =
+            tonic::transport::Channel::from_shared(format!("https://localhost:{}", address.port()))
+                .expect("endpoint")
+                .tls_config(anonymous)
+                .expect("client tls")
+                .connect()
+                .await;
+        match channel {
+            Err(_) => {}
+            Ok(channel) => {
+                let mut client = v1::control_api_client::ControlApiClient::new(channel);
+                let result = client
+                    .get_job(authed(
+                        v1::GetJobRequest {
+                            api_version: API_VERSION,
+                            tenant_id: "tenant-a".to_owned(),
+                            job_id: "job-1".to_owned(),
+                        },
+                        TOKEN_A,
+                    ))
+                    .await;
+                assert!(
+                    result.is_err(),
+                    "a client without a certificate must be rejected"
+                );
+            }
+        }
     }
 }

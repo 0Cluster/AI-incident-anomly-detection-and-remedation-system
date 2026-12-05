@@ -43,7 +43,9 @@ use agent_contracts::{
     AgentMessage, JobAssignment, MAX_MESSAGE_BYTES, PROTOCOL_VERSION, ResultStatus, ServerError,
     ServerHello, ServerMessage,
 };
-use agent_control::{ControlError, ControlJob, ControlStore, JobAuthorization};
+use agent_control::{
+    ControlError, ControlJob, ControlStore, JobAuthorization, ReconciliationResolution,
+};
 use agent_enrollment::{
     EnrollmentAuthority, EnrollmentBinding, EnrollmentConsumer, EnrollmentError, EnrollmentIdentity,
 };
@@ -283,6 +285,18 @@ struct Inner {
     journal: Mutex<Journal>,
     sessions: Mutex<HashMap<String, SessionHandle>>,
     authorization: Mutex<Option<GrantVerifier>>,
+    dispatch_policy: Mutex<DispatchFailurePolicy>,
+}
+
+/// What to do when a recorded dispatch cannot be handed to a connected agent.
+/// Neither variant retries the job.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum DispatchFailurePolicy {
+    /// Leave the job in `dispatched` for an explicit operator reconciliation.
+    #[default]
+    LeaveDispatched,
+    /// Terminate the job as `unknown_outcome` with a machine reason code.
+    MarkUnknownOutcome,
 }
 
 /// One control-store job selected for dispatch.
@@ -321,6 +335,7 @@ impl TransportService {
                 journal: Mutex::new(journal),
                 sessions: Mutex::new(HashMap::new()),
                 authorization: Mutex::new(None),
+                dispatch_policy: Mutex::new(DispatchFailurePolicy::default()),
             }),
         }
     }
@@ -335,6 +350,68 @@ impl TransportService {
             *authorization = Some(verifier);
         }
         self
+    }
+
+    /// Choose how a failed send is reflected in durable job state.
+    pub fn with_dispatch_failure_policy(self, policy: DispatchFailurePolicy) -> Self {
+        if let Ok(mut current) = self.inner.dispatch_policy.lock() {
+            *current = policy;
+        }
+        self
+    }
+
+    /// Resolve a dispatched job explicitly. This is a terminal, one-shot
+    /// decision; there is no requeue path.
+    pub fn reconcile_job(
+        &self,
+        tenant_id: &str,
+        job_id: &str,
+        resolution: ReconciliationResolution,
+        reason_code: Option<&str>,
+        now_ms: u64,
+    ) -> Result<ControlJob, TransportError> {
+        let mut authority = self
+            .inner
+            .authority
+            .lock()
+            .map_err(|_| TransportError::Poisoned)?;
+        let EnrollmentSource::Durable(store) = &mut *authority else {
+            return Err(TransportError::DurableStoreRequired);
+        };
+        Ok(store.reconcile_job(tenant_id, job_id, resolution, reason_code, now_ms)?)
+    }
+
+    /// Read one job from the durable control store, not the agent journal.
+    pub fn control_job(
+        &self,
+        tenant_id: &str,
+        job_id: &str,
+    ) -> Result<Option<ControlJob>, TransportError> {
+        let authority = self
+            .inner
+            .authority
+            .lock()
+            .map_err(|_| TransportError::Poisoned)?;
+        let EnrollmentSource::Durable(store) = &*authority else {
+            return Err(TransportError::DurableStoreRequired);
+        };
+        Ok(store.job(tenant_id, job_id).cloned())
+    }
+
+    pub fn reconciliations(
+        &self,
+        tenant_id: &str,
+        job_id: &str,
+    ) -> Result<Vec<agent_control::ReconciliationRecord>, TransportError> {
+        let authority = self
+            .inner
+            .authority
+            .lock()
+            .map_err(|_| TransportError::Poisoned)?;
+        let EnrollmentSource::Durable(store) = &*authority else {
+            return Err(TransportError::DurableStoreRequired);
+        };
+        Ok(store.reconciliations(tenant_id, job_id).to_vec())
     }
 
     pub fn authorization_is_required(&self) -> bool {
@@ -571,28 +648,6 @@ impl TransportService {
         job: &ControlJob,
         authorization: &JobAuthorization,
     ) -> DispatchOutcome {
-        // Check the destination before the dispatch state changes. A job for a
-        // different tenant, host, or agent must never be sent to this stream.
-        let (session_tenant, session_host, _, session_agent) =
-            match self.session_identity(session_id) {
-                Ok(identity) => identity,
-                Err(_) => {
-                    return DispatchOutcome::SendFailed {
-                        job_id: job.job_id.clone(),
-                        uncertain: false,
-                    };
-                }
-            };
-        if session_tenant != tenant_id
-            || session_host != job.host_id
-            || session_agent != job.agent_id
-        {
-            return DispatchOutcome::SendFailed {
-                job_id: job.job_id.clone(),
-                uncertain: false,
-            };
-        }
-
         // A persisted grant must match the exact job before it is put on the
         // wire; an expired grant is refused before the dispatch state changes.
         if !authorization_matches_job(authorization, job)
@@ -628,6 +683,9 @@ impl TransportService {
             authorization_json: envelope,
         };
 
+        // Persist before any transport call, exactly as `agent-outbox` does.
+        // A destination or send failure then leaves a durable `dispatched`
+        // record that reconciliation can resolve explicitly.
         if self
             .mark_dispatched(tenant_id, &job.job_id, session_id, now_ms)
             .is_err()
@@ -637,14 +695,51 @@ impl TransportService {
                 uncertain: false,
             };
         }
+
+        // Check the destination before the dispatch state changes. A job for a
+        // different tenant, host, or agent must never be sent to this stream.
+        let (session_tenant, session_host, _, session_agent) =
+            match self.session_identity(session_id) {
+                Ok(identity) => identity,
+                Err(_) => return self.send_failure(tenant_id, &job.job_id, now_ms),
+            };
+        if session_tenant != tenant_id
+            || session_host != job.host_id
+            || session_agent != job.agent_id
+        {
+            return self.send_failure(tenant_id, &job.job_id, now_ms);
+        }
+
         match self.assign(session_id, assignment, now_ms).await {
             Ok(_) => DispatchOutcome::Dispatched {
                 job_id: job.job_id.clone(),
             },
-            Err(_) => DispatchOutcome::SendFailed {
-                job_id: job.job_id.clone(),
-                uncertain: false,
-            },
+            Err(_) => self.send_failure(tenant_id, &job.job_id, now_ms),
+        }
+    }
+
+    /// Report a post-dispatch failure and apply the configured policy. Never
+    /// retries: the job is either left for explicit reconciliation or moved to
+    /// terminal `unknown_outcome`.
+    fn send_failure(&self, tenant_id: &str, job_id: &str, now_ms: u64) -> DispatchOutcome {
+        let policy = self
+            .inner
+            .dispatch_policy
+            .lock()
+            .map(|policy| *policy)
+            .unwrap_or_default();
+        if policy == DispatchFailurePolicy::MarkUnknownOutcome {
+            let _ = self.reconcile_job(
+                tenant_id,
+                job_id,
+                ReconciliationResolution::UnknownOutcome,
+                Some("transport_send_failed"),
+                now_ms,
+            );
+        }
+        DispatchOutcome::SendFailed {
+            job_id: job_id.to_owned(),
+            uncertain: false,
         }
     }
 
@@ -1041,6 +1136,7 @@ mod tests {
         TrustedKey,
     };
     use agent_contracts::v1::{AgentHello, JobResult, ResumeHello};
+    use agent_control::ControlJobState;
     use agent_enrollment::MIN_TTL_MS;
     use agent_gate::{SessionBinding, verify_assignment};
     use rcgen::{
@@ -1649,7 +1745,10 @@ mod tests {
         assert_eq!(denied.3.denial_code, "session_resume_unavailable");
     }
 
-    async fn start_authorized_server(label: &str) -> (TestServer, TrustedKey, u64) {
+    async fn start_authorized_server(
+        label: &str,
+        extra_jobs: &[&str],
+    ) -> (TestServer, TrustedKey, u64) {
         let directory = std::env::temp_dir().join(format!(
             "agent-transport-authorized-{label}-{}-{}",
             std::process::id(),
@@ -1713,6 +1812,38 @@ mod tests {
         store
             .authorize_job(grant, None, now)
             .expect("authorization");
+        for job_id in extra_jobs {
+            let extra = AuthorizationRequest::new(
+                "tenant-a",
+                "host-1",
+                "prod",
+                "agent-1",
+                (*job_id).to_owned(),
+                "host.uptime.inspect",
+                1,
+                agent_session::canonical_empty_parameter_hash(),
+                3,
+            )
+            .expect("extra request");
+            let extra_grant = authorizer
+                .authorize(&extra, None, now, 60_000)
+                .expect("extra grant");
+            store
+                .create_job(
+                    "tenant-a",
+                    "host-1",
+                    "agent-1",
+                    job_id,
+                    "host.uptime.inspect",
+                    1,
+                    &extra.parameter_hash,
+                    now,
+                )
+                .expect("extra job");
+            store
+                .authorize_job(extra_grant, None, now)
+                .expect("extra authorization");
+        }
 
         let journal = Journal::open(directory.join("journal.jsonl")).expect("journal");
         let service = TransportService::with_control_store(store, journal)
@@ -1744,7 +1875,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_persisted_grant_verifies_after_crossing_the_mtls_stream() {
-        let (server, trusted, now) = start_authorized_server("wire").await;
+        let (server, trusted, now) = start_authorized_server("wire", &[]).await;
         assert!(server.service.authorization_is_required());
 
         let issued = server
@@ -1804,7 +1935,7 @@ mod tests {
 
     #[tokio::test]
     async fn an_unauthorized_assignment_is_not_journaled_or_delivered() {
-        let (server, _trusted, now) = start_authorized_server("denied-assignment").await;
+        let (server, _trusted, now) = start_authorized_server("denied-assignment", &[]).await;
         let issued = server
             .service
             .issue_enrollment(
@@ -1852,5 +1983,106 @@ mod tests {
             }) => assert_eq!(ack.sequence, 1),
             other => panic!("expected heartbeat ack, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn failed_send_is_reconciled_only_when_the_policy_requires_it() {
+        // Default: a failed send leaves a durable `dispatched` record with no
+        // operator decision recorded.
+        let (server, _, now) = start_authorized_server("reconcile-default", &["job-fail-1"]).await;
+        let outcomes = server
+            .service
+            .dispatch_pending_authorized("tenant-a", "ses_missing", now)
+            .await
+            .expect("dispatch");
+        assert!(outcomes.iter().any(|outcome| matches!(
+            outcome,
+            DispatchOutcome::SendFailed {
+                uncertain: false,
+                ..
+            }
+        )));
+        assert_eq!(
+            server
+                .service
+                .control_job("tenant-a", "job-fail-1")
+                .expect("control job")
+                .expect("job")
+                .state,
+            ControlJobState::Dispatched
+        );
+        assert!(
+            server
+                .service
+                .reconciliations("tenant-a", "job-fail-1")
+                .expect("reconciliations")
+                .is_empty()
+        );
+
+        // Explicit operator resolution is terminal and idempotent.
+        let resolved = server
+            .service
+            .reconcile_job(
+                "tenant-a",
+                "job-fail-1",
+                ReconciliationResolution::UnknownOutcome,
+                Some("operator_unconfirmed"),
+                now + 1,
+            )
+            .expect("reconcile");
+        assert_eq!(resolved.state, ControlJobState::UnknownOutcome);
+        assert_eq!(
+            server
+                .service
+                .reconcile_job(
+                    "tenant-a",
+                    "job-fail-1",
+                    ReconciliationResolution::UnknownOutcome,
+                    Some("operator_unconfirmed"),
+                    now + 2,
+                )
+                .expect("idempotent")
+                .state,
+            ControlJobState::UnknownOutcome
+        );
+
+        // With the automatic policy, a failed send terminates as
+        // unknown_outcome and records the machine reason.
+        let (server, _, now) = start_authorized_server("reconcile-auto", &["job-fail-2"]).await;
+        let service = server
+            .service
+            .clone()
+            .with_dispatch_failure_policy(DispatchFailurePolicy::MarkUnknownOutcome);
+        let outcomes = service
+            .dispatch_pending_authorized("tenant-a", "ses_missing", now)
+            .await
+            .expect("dispatch");
+        assert!(outcomes.iter().any(|outcome| matches!(
+            outcome,
+            DispatchOutcome::SendFailed {
+                uncertain: false,
+                ..
+            }
+        )));
+        eprintln!(
+            "AUTO OUTCOMES: {outcomes:?} STATE: {:?}",
+            service.control_job("tenant-a", "job-fail-2").expect("job")
+        );
+        let records = service
+            .reconciliations("tenant-a", "job-fail-2")
+            .expect("records");
+        assert_eq!(records.len(), 1);
+        assert_eq!(
+            records[0].reason_code.as_deref(),
+            Some("transport_send_failed")
+        );
+        assert_eq!(
+            service
+                .control_job("tenant-a", "job-fail-2")
+                .expect("job")
+                .expect("job")
+                .state,
+            ControlJobState::UnknownOutcome
+        );
     }
 }

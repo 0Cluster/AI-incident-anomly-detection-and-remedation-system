@@ -1,10 +1,13 @@
 # R1f — Versioned Control-Plane API and Explicit Reconciliation
 
-**Status:** Implemented and tested on loopback as local libraries and an
-unauthenticated gRPC service. It is not a deployed control plane. The service
-has no tenant authentication, authorization of API callers, TLS, rate limit,
-audit export, or reconciliation UI. Dispatch remains the R1e transport adapter;
-this API prepares plans and records outcomes.
+**Status:** Implemented and tested on loopback as local libraries and a
+versioned gRPC service; this document keeps the R1f snapshot. R1g later added
+tenant-bound bearer authentication, hashed token storage, mTLS, and a
+reconciliation policy on the transport dispatch adapter. It is not a deployed
+control plane: there is no production identity provider, token rotation,
+CRL enforcement, rate limit, audit export, or reconciliation UI. Dispatch
+remains the R1e/R1g transport adapter; this API prepares plans and records
+outcomes.
 
 ## 1. Why this increment
 

@@ -1,10 +1,10 @@
 # Project Status
 
 **Snapshot date:** 2026-12-05
-**Current increment:** R1c–R1f/R2 — authorization and outbox, session resume,
-authorized grants on the wire, versioned control API, reconciliation,
-certificate lifecycle, helper protocol, and redaction
-**Overall status:** R1c, R1d, R1e, R1f, and the library parts of R2 are
+**Current increment:** R1c–R1g/R2 — authorization and outbox, session resume,
+authorized grants on the wire, authenticated versioned control API,
+reconciled dispatch, certificate lifecycle, helper protocol, and redaction
+**Overall status:** R1c, R1d, R1e, R1f, R1g, and the library parts of R2 are
 implemented and tested locally. The workspace now has central exact-match policy, bound
 approvals, Ed25519 signed execution grants, a local gate, durable authorization,
 an authorized-only outbox, a control-plane facade, durable session
@@ -12,12 +12,13 @@ registration/resume with rotating hashed tokens, a CA-side certificate
 lifecycle library, a typed Unix-socket helper protocol with a mock backend, and
 a redaction library wired into the execution core, plus a transport adapter
 that sends persisted grants over mTLS and verifies them at the assignment
-boundary, a versioned control API, and explicit reconciliation for uncertain
-sends. It is **not a deployed control plane or a root helper**. MCP
+boundary, a versioned control API with tenant-bound bearer authentication and
+mTLS, and explicit or policy-driven reconciliation for uncertain sends. It is
+**not a deployed control plane or a root helper**. MCP
 remote-operation tools (R3) are not implemented. The privileged helper binary, real privilege separation, durable
 certificate storage, CA key custody, CRL enforcement in the live TLS verifier,
-end-to-end TLS-1.3-only enforcement, authenticated control-plane API (the
-R1f gRPC API has no TLS or caller authentication), trace/log
+end-to-end TLS-1.3-only enforcement, production identity provider or token
+revocation for the API, trace/log
 export, OpenTelemetry, Langfuse, and load/failure testing (R4) are **not
 implemented or not verified**. R1b, R1a, Day 15, Day 14, Day 13, Day 12, Day 11,
 and Day 8 sections remain historical.
@@ -27,7 +28,7 @@ unverified. Do not read a planned or partial feature as fully implemented. The
 current workspace tests were run on 2026-12-05. Historical sections below keep
 their original snapshots and counts.
 
-## Current: R1c–R1f/R2 (2026-12-05)
+## Current: R1c–R1g/R2 (2026-12-05)
 
 ### Verification environment
 
@@ -53,7 +54,7 @@ Observed:
 ```text
 cargo fmt --check: PASS
 cargo clippy -D warnings: PASS
-cargo test --workspace: 187 passed, 0 failed
+cargo test --workspace: 190 passed, 0 failed
 ```
 
 Test groups:
@@ -62,7 +63,7 @@ Test groups:
 authorization 17
 contracts 7
 control 27
-control-api 3
+control-api 5
 control-plane 6
 core 10
 diagnostics 8
@@ -76,7 +77,7 @@ policy 6
 protocol 4
 redaction 10
 session 20
-transport 12
+transport 13
 CLI 5
 ```
 
@@ -102,8 +103,8 @@ Implemented and tested:
 
 Not implemented:
 
-- authenticated/TLS control-plane API, tenant authentication, or an operator
-  UI (the R1f gRPC API is unauthenticated on loopback);
+- production identity provider, token revocation/rotation, or an operator UI;
+  the R1g API uses local hashed bearer tokens and optional mTLS;
 - signing-key custody/rotation and an audit log with tamper evidence;
 - live outbox integration with `agent-transport` as a single shared outbox; the
   R1e transport adapter is separate;
@@ -138,6 +139,30 @@ Not implemented:
 - non-blocking durable writes on the async connection task.
 
 Details: [docs/architecture/r1d-session-resume.md](docs/architecture/r1d-session-resume.md).
+
+### R1g — API authentication, mTLS, and reconciled dispatch
+
+Implemented and tested:
+
+- `ApiAuth` tonic interceptor with tenant-bound bearer tokens; only SHA-256
+  hashes are retained and `Debug` redacts them;
+- every RPC compares the authenticated tenant with the request body tenant;
+- `server_tls_config` requires a CA-signed client certificate, verified on
+  loopback;
+- dispatch records `dispatched` before destination checks and the send;
+- `DispatchFailurePolicy::MarkUnknownOutcome` terminates a failed send as
+  `unknown_outcome` with reason `transport_send_failed`;
+- explicit `reconcile_job` is terminal and idempotent.
+
+Not implemented:
+
+- token expiry, rotation, revocation, rate limiting, or an identity provider;
+- binding the client certificate identity to the bearer token's tenant;
+- CRL/OCSP enforcement in the API or transport verifier;
+- automatic host-outcome probes or an operator reconciliation UI;
+- exported API audit events.
+
+Details: [docs/architecture/r1g-api-auth-mtls-reconciled-dispatch.md](docs/architecture/r1g-api-auth-mtls-reconciled-dispatch.md).
 
 ### R1f — versioned control API and reconciliation
 
