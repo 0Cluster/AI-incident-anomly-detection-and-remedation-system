@@ -459,7 +459,7 @@ Day 3 through Day 6 intentionally did **not** include:
 effect that rolls back with a rejected update. It is not a general audit search
 API.
 
-MySQL, Redis, and Kafka are single local containers on loopback. Their Compose limits are local-development bounds. Kafka replication factor 1 is not HA. See [ROADMAP.md](ROADMAP.md) and [docs/project-status.md](docs/project-status.md).
+MySQL, Redis, and Kafka are single local containers on loopback. Their Compose limits are local-development bounds. Kafka replication factor 1 is not HA. See [docs/project-status.md](docs/project-status.md).
 
 The post-capstone work adds a durable control-plane store, mTLS transport,
 enrollment and session resume, central policy, approvals, signed grants, a

@@ -1067,9 +1067,7 @@ The version increment and the epoch are deliberately separate. A new version doe
 │   ├── learning/                   # Walkthroughs and measurements
 │   ├── day-01-readiness.md
 │   └── project-status.md
-├── AGENT_PROMPT.md
-├── PROJECT_MODEL.md
-└── ROADMAP.md
+└── PROJECT_MODEL.md
 ```
 
 ## Why minimal Java instead of Spring Boot?
@@ -1252,7 +1250,6 @@ duplicate rows from two runs because the sink is append-only.
 - [Project status](docs/project-status.md)
 - [Day 1 readiness audit](docs/day-01-readiness.md)
 - [Project model](PROJECT_MODEL.md)
-- [Roadmap](ROADMAP.md)
 
 ## What is intentionally absent
 
