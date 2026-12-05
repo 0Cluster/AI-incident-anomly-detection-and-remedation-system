@@ -1,0 +1,45 @@
+[Unit]
+Description=Restricted privileged helper for the operations agent
+Requires=ops-helper.socket
+After=ops-helper.socket
+Documentation=https://example.invalid/ops-helper
+# This unit is a deployment template. The real root helper binary is not
+# implemented in this repository; agent-helper is a tested protocol boundary
+# with an in-process mock backend.
+
+[Service]
+Type=exec
+ExecStart=/usr/local/bin/ops-helper
+User=root
+Group=ops-helper
+StandardInput=socket
+Restart=on-failure
+RestartSec=2s
+
+# Minimal privilege and no outbound network.
+NoNewPrivileges=true
+PrivateNetwork=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+RestrictSUIDSGID=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+RestrictAddressFamilies=AF_UNIX
+RestrictNamespaces=true
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+CapabilityBoundingSet=
+AmbientCapabilities=
+# Only the socket directory and the audit log are writable.
+ReadWritePaths=/run/ops-helper /var/log/ops-helper
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,57 @@
+[Unit]
+Description=Unprivileged infrastructure operations agent
+After=network-online.target
+Wants=network-online.target
+Documentation=https://example.invalid/ops-agent
+# This unit is a deployment template. The node-agent binary does not yet
+# ship a long-running serve mode; install it only when that exists.
+
+[Service]
+Type=simple
+User=ops-agent
+Group=ops-agent
+ExecStart=/usr/local/bin/ops-agent serve
+Restart=on-failure
+RestartSec=5s
+TimeoutStopSec=30s
+
+# Resource bounds
+LimitNOFILE=4096
+MemoryMax=256M
+CPUQuota=50%
+TasksMax=64
+
+# Sandboxing. NoNewPrivileges also prevents setuid escalation, so the agent
+# can never become the privileged helper.
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+RestrictSUIDSGID=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+RestrictNamespaces=true
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+
+# Read-only access to the local journal/control directories and the helper
+# socket only. Adjust to the real installation paths.
+StateDirectory=ops-agent
+ConfigurationDirectory=ops-agent
+RuntimeDirectory=ops-agent
+ReadWritePaths=/var/lib/ops-agent /run/ops-agent
+# The helper socket directory must be traversable by this user.
+BindReadOnlyPaths=/run/ops-helper
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

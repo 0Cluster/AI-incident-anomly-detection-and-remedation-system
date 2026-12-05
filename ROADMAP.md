@@ -162,6 +162,9 @@ typed evidence, bounded diagnostics, mandatory policy/approval/grant/execution
 boundaries, untrusted-output filtering, and redacted traces
 (`services/ai-analyst/ai_analyst/workflow.py`, 15 tests).
 
+Systemd unit templates for the agent and helper were added and syntax-verified
+but are not installed or runtime-tested.
+
 `agent-playbook` adds an immutable, signed, versioned playbook registry that
 `ControlPlane::submit` consults when configured.
 

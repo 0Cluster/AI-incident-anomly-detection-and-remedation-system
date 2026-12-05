@@ -1,0 +1,14 @@
+[Unit]
+Description=Restricted privileged helper socket for the operations agent
+Before=ops-agent.service
+
+[Socket]
+ListenStream=/run/ops-helper/helper.sock
+SocketMode=0660
+SocketUser=root
+SocketGroup=ops-helper
+DirectoryMode=0750
+RemoveOnStop=true
+
+[Install]
+WantedBy=sockets.target

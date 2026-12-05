@@ -271,6 +271,16 @@ Not implemented:
 
 Details: [docs/architecture/r1e-authorized-assignment-transport.md](docs/architecture/r1e-authorized-assignment-transport.md).
 
+### Deployment artifacts and threat model
+
+Systemd unit templates for the unprivileged agent, the privileged helper, and
+its socket are under `remote-agent/deploy/systemd/`. They pass
+`systemd-analyze verify` syntax checking but are **not installed or runtime
+tested**; the CLI has no long-running serve mode yet. A threat model with
+implemented controls and residual risks is in
+[docs/architecture/threat-model.md](docs/architecture/threat-model.md).
+Deployment details: [docs/architecture/deployment-artifacts.md](docs/architecture/deployment-artifacts.md).
+
 ### Playbook registry
 
 `agent-playbook` implements an immutable, versioned, Ed25519-signed playbook
