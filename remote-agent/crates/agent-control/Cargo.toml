@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+agent-authorization.workspace = true
 agent-contracts.workspace = true
 agent-enrollment.workspace = true
 agent-protocol.workspace = true

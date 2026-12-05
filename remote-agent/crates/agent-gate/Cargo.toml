@@ -1,0 +1,18 @@
+[package]
+name = "agent-gate"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+agent-authorization.workspace = true
+agent-core.workspace = true
+agent-diagnostics.workspace = true
+agent-protocol.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+agent-policy.workspace = true
+tokio.workspace = true

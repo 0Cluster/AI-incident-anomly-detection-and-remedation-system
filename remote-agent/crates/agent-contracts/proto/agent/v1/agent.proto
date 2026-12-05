@@ -20,6 +20,7 @@ message AgentMessage {
     AgentError error = 14;
     JobCancellationAck cancellation_ack = 15;
     Capabilities capabilities = 16;
+    ResumeHello resume = 17;
   }
 }
 
@@ -60,6 +61,25 @@ message ServerHello {
   string server_nonce = 9;
   // Empty means the session was accepted; otherwise a bounded machine code.
   string denial_code = 10;
+  // One-time session resume secret returned after enrollment or resume. Never
+  // log or persist in plaintext; only its hash is stored by the authority.
+  string session_resume_token = 11;
+  // True when this hello answered a resume rather than a fresh enrollment.
+  bool resumed = 12;
+}
+
+message ResumeHello {
+  // Session identity returned by the original ServerHello.
+  string session_id = 1;
+  string agent_id = 2;
+  string tenant_id = 3;
+  string host_id = 4;
+  string environment = 5;
+  // Rotating session resume secret. Never log or store in plaintext.
+  string resume_token = 6;
+  repeated string requested_capabilities = 7;
+  string nonce = 8;
+  uint64 sent_at_unix_ms = 9;
 }
 
 message Capabilities {

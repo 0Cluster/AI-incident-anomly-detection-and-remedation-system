@@ -1,12 +1,13 @@
 # R1b — Durable Enrollment in the mTLS Transport
 
-**Status:** Implemented and tested on loopback. The transport can now consume
-enrollment grants through the durable `agent-control` store instead of the
-in-memory authority. It is still not a deployed control plane. Session
-persistence/resume, control-store job state in the transport, certificate
-issuance/rotation/revocation, central policy, approval binding, signed execution
-grants, an outbox dispatcher, the privileged helper, and MCP remote-operation
-tools are not implemented.
+**Status:** Implemented and tested on loopback as a historical increment. The
+transport consumes enrollment grants through the durable `agent-control` store
+instead of the in-memory authority. It is still not a deployed control plane.
+Later increments added session resume (R1d), central policy/approvals/grants and
+an outbox (R1c), certificate lifecycle, a helper protocol, and redaction (R2).
+This document keeps the R1b snapshot; see the R1c/R1d/R2 documents for the newer
+boundaries. Live outbox-to-transport dispatch, a control-plane API, a real
+privileged helper, and MCP remote-operation tools remain unimplemented.
 
 ## 1. Why this increment
 
@@ -167,15 +168,19 @@ The five original in-memory transport tests still pass unchanged.
   enrollment writes.
 - No throughput, latency, crash-injection, or long-running measurement was run.
 
-## 7. Next increment
+## 7. Later increments
 
-1. Persist and restore session identity and connection metadata without reusing
-   the enrollment token.
+1. ~~Persist and restore session identity and connection metadata without
+   reusing the enrollment token.~~ Done in R1d.
 2. Integrate control-store job state with the journal, or define a single owner
-   for job state, before claiming a consistent job lifecycle.
-3. Add central policy evaluation with a versioned policy record.
-4. Add approval binding and Ed25519-signed execution grants over tenant, host,
+   for job state, before claiming a consistent job lifecycle. Still open.
+3. ~~Add central policy evaluation with a versioned policy record.~~ Done in
+   R1c.
+4. ~~Add approval binding and Ed25519-signed execution grants over tenant, host,
    agent, operation, version, parameter hash, policy version, playbook version,
-   expiry, and nonce.
-5. Add an outbox dispatcher that sends only after the durable grant is recorded.
-6. Add certificate issuance/rotation/revocation and a TLS-version decision.
+   expiry, and nonce.~~ Done in R1c.
+5. ~~Add an outbox dispatcher that sends only after the durable grant is
+   recorded.~~ Done in R1c as a synchronous library; live transport dispatch is
+   still open.
+6. ~~Add certificate issuance/rotation/revocation and a TLS-version decision.~~
+   Partially done in R2; durable records and live TLS enforcement are open.

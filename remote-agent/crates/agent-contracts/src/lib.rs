@@ -14,7 +14,7 @@ use prost::Message;
 pub use v1::{
     AgentError, AgentHello, AgentMessage, Capabilities, Heartbeat, HeartbeatAck, JobAssignment,
     JobCancellation, JobCancellationAck, JobProgress, JobResult, JobResultAck, ResultStatus,
-    ServerError, ServerHello, ServerMessage,
+    ResumeHello, ServerError, ServerHello, ServerMessage,
 };
 
 /// The only wire protocol version this build implements.
@@ -29,6 +29,7 @@ pub const MAX_MESSAGE_BYTES: usize = 1024 * 1024;
 pub const MAX_ID_CHARS: usize = 128;
 pub const MAX_NONCE_CHARS: usize = 128;
 pub const MAX_ENROLLMENT_TOKEN_CHARS: usize = 128;
+pub const MAX_SESSION_TOKEN_CHARS: usize = 128;
 pub const MAX_ERROR_CODE_CHARS: usize = 64;
 pub const MAX_ERROR_MESSAGE_CHARS: usize = 512;
 pub const MAX_CAPABILITIES: usize = 32;
@@ -198,10 +199,33 @@ mod tests {
                 session_expires_at_unix_ms: 100_000,
                 server_nonce: "server-nonce".to_owned(),
                 denial_code: String::new(),
+                session_resume_token: "sres_resume".to_owned(),
+                resumed: false,
             })),
         };
         let encoded = encode_server_message(&message).expect("encode");
         let decoded = decode_server_message(&encoded).expect("decode");
+        assert_eq!(decoded, message);
+    }
+
+    #[test]
+    fn resume_hello_round_trips() {
+        let message = AgentMessage {
+            protocol_version: PROTOCOL_VERSION,
+            body: Some(v1::agent_message::Body::Resume(ResumeHello {
+                session_id: "ses_1".to_owned(),
+                agent_id: "agent-1".to_owned(),
+                tenant_id: "tenant-a".to_owned(),
+                host_id: "host-1".to_owned(),
+                environment: "prod".to_owned(),
+                resume_token: "sres_secret".to_owned(),
+                requested_capabilities: vec!["host.uptime.inspect".to_owned()],
+                nonce: "resume-nonce".to_owned(),
+                sent_at_unix_ms: 1_000,
+            })),
+        };
+        let encoded = encode_agent_message(&message).expect("encode");
+        let decoded = decode_agent_message(&encoded).expect("decode");
         assert_eq!(decoded, message);
     }
 

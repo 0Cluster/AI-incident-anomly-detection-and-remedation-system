@@ -13,6 +13,7 @@ use agent_protocol::{
     ErrorCode, MAX_REQUEST_ID_CHARS, OperationError, OperationId, OperationRequest,
     OperationResult, OperationStatus, PolicyDecision, PolicyDecisionKind, now_unix_ms,
 };
+use agent_redaction::Redactor;
 
 pub struct AgentRuntime {
     policy: Arc<LocalPolicy>,
@@ -140,6 +141,9 @@ impl AgentRuntime {
             Ok(Ok(Ok(value))) => value,
         };
 
+        // Diagnostic output is untrusted. Redact before the output bound and
+        // before the value can reach a prompt, trace, log, or result payload.
+        let collected = Redactor::new().redact_json(&collected);
         let serialized_len = serde_json::to_vec(&collected)
             .map(|bytes| bytes.len())
             .unwrap_or(usize::MAX);
@@ -280,6 +284,22 @@ mod tests {
         assert_eq!(result.data, Some(json!({"total_kib": 42})));
         assert!(result.error.is_none());
         assert!(!result.truncated);
+    }
+
+    #[tokio::test]
+    async fn diagnostic_secrets_are_redacted_before_return() {
+        let result = runtime(Behavior::Value(json!({
+            "host": "host-1",
+            "password": "hunter2",
+            "note": "token=abc123"
+        })))
+        .execute(request("host.memory.inspect", json!({})))
+        .await;
+        assert_eq!(result.status, OperationStatus::Ok);
+        let data = result.data.expect("data");
+        assert_eq!(data["host"], json!("host-1"));
+        assert_eq!(data["password"], json!("[REDACTED]"));
+        assert_eq!(data["note"], json!("token=[REDACTED]"));
     }
 
     #[tokio::test]

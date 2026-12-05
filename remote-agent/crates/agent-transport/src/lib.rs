@@ -94,6 +94,39 @@ impl EnrollmentSource {
         matches!(self, Self::Durable(_))
     }
 
+    /// Persist a session identity. In-memory mode has no durable session
+    /// registry, so resume is unavailable there; registration is a no-op.
+    fn register_session(
+        &mut self,
+        identity: &agent_enrollment::EnrollmentIdentity,
+        session_id: &str,
+        resume_token_hash: &str,
+        expires_at_unix_ms: u64,
+        now_ms: u64,
+    ) -> Result<(), EnrollmentError> {
+        match self {
+            Self::Memory(_) => Ok(()),
+            Self::Durable(store) => store
+                .register_session(
+                    identity,
+                    session_id,
+                    resume_token_hash,
+                    expires_at_unix_ms,
+                    now_ms,
+                )
+                .map(|_| ())
+                .map_err(|error| match error {
+                    agent_control::ControlError::InvalidField(field) => {
+                        EnrollmentError::InvalidField(field)
+                    }
+                    agent_control::ControlError::NotFound { .. } => {
+                        EnrollmentError::InvalidField("session")
+                    }
+                    _ => EnrollmentError::Unavailable,
+                }),
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn issue(
         &mut self,
@@ -166,6 +199,29 @@ impl EnrollmentConsumer for EnrollmentSource {
             Self::Durable(store) => {
                 EnrollmentConsumer::consume(store, token, binding, session_id, now_ms)
             }
+        }
+    }
+}
+
+impl agent_enrollment::SessionResumer for EnrollmentSource {
+    fn resume(
+        &mut self,
+        token: &str,
+        session_id: &str,
+        new_token_hash: &str,
+        binding: &agent_enrollment::EnrollmentBinding,
+        now_ms: u64,
+    ) -> Result<agent_enrollment::SessionResumeIdentity, agent_enrollment::SessionResumeError> {
+        match self {
+            Self::Memory(_) => Err(agent_enrollment::SessionResumeError::Unavailable),
+            Self::Durable(store) => agent_enrollment::SessionResumer::resume(
+                store,
+                token,
+                session_id,
+                new_token_hash,
+                binding,
+                now_ms,
+            ),
         }
     }
 }
@@ -385,28 +441,77 @@ impl TransportService {
                 .await;
             return;
         }
-        let hello = match first.body {
-            Some(agent_message::Body::Hello(hello)) => hello,
-            _ => {
+        let body = match first.body {
+            Some(body) => body,
+            None => {
                 let _ = sender.send(Ok(denial_hello("hello_required"))).await;
                 return;
             }
         };
+        let now_ms = now_unix_ms();
+        if !matches!(
+            body,
+            agent_message::Body::Hello(_) | agent_message::Body::Resume(_)
+        ) {
+            let _ = sender.send(Ok(denial_hello("hello_required"))).await;
+            return;
+        }
 
         let established = match self.inner.authority.lock() {
-            Ok(mut authority) => Some(AgentSession::establish(
-                first.protocol_version,
-                &hello,
-                &mut *authority,
-                SessionConfig::default(),
-                now_unix_ms(),
-            )),
+            Ok(mut authority) => match body {
+                agent_message::Body::Hello(hello) => {
+                    let session = AgentSession::establish(
+                        first.protocol_version,
+                        &hello,
+                        &mut *authority,
+                        SessionConfig::default(),
+                        now_ms,
+                    );
+                    match session {
+                        Ok(session) => {
+                            let registered = authority.register_session(
+                                &agent_enrollment::EnrollmentIdentity {
+                                    tenant_id: session.tenant_id().to_owned(),
+                                    host_id: session.host_id().to_owned(),
+                                    environment: session.environment().to_owned(),
+                                    agent_id: session.agent_id().to_owned(),
+                                    capabilities: session.capabilities().clone(),
+                                },
+                                session.session_id(),
+                                &session.resume_token_hash(),
+                                session.expires_at_unix_ms(),
+                                now_ms,
+                            );
+                            match registered {
+                                Ok(()) => Some(Ok(session)),
+                                Err(error) => Some(Err(TransportError::from(error))),
+                            }
+                        }
+                        Err(error) => Some(Err(error.into())),
+                    }
+                }
+                agent_message::Body::Resume(resume) => {
+                    let session = AgentSession::resume(
+                        first.protocol_version,
+                        &resume,
+                        &mut *authority,
+                        SessionConfig::default(),
+                        now_ms,
+                    );
+                    Some(session.map_err(TransportError::from))
+                }
+                _ => unreachable!("handshake body was checked before locking"),
+            },
             Err(_) => None,
         };
         let session = match established {
             Some(Ok(session)) => session,
             Some(Err(error)) => {
-                let _ = sender.send(Ok(denial_hello(error.code()))).await;
+                let code = match &error {
+                    TransportError::Session(error) => error.code().to_owned(),
+                    other => other.code().to_owned(),
+                };
+                let _ = sender.send(Ok(denial_hello(&code))).await;
                 return;
             }
             None => {
@@ -419,20 +524,24 @@ impl TransportService {
         let session = Arc::new(Mutex::new(session));
         let inserted = match self.inner.sessions.lock() {
             Ok(mut sessions) => {
-                sessions.insert(
-                    session_id.clone(),
-                    SessionHandle {
-                        session: Arc::clone(&session),
-                        sender: sender.clone(),
-                    },
-                );
-                true
+                if sessions.contains_key(&session_id) {
+                    false
+                } else {
+                    sessions.insert(
+                        session_id.clone(),
+                        SessionHandle {
+                            session: Arc::clone(&session),
+                            sender: sender.clone(),
+                        },
+                    );
+                    true
+                }
             }
             Err(_) => false,
         };
         if !inserted {
             let _ = sender
-                .send(Ok(denial_hello("session_registry_unavailable")))
+                .send(Ok(denial_hello("session_already_active")))
                 .await;
             return;
         }
@@ -525,6 +634,7 @@ impl TransportService {
             // explicit `JobResult` so the journal can record a terminal state.
             agent_message::Body::Error(_) => None,
             agent_message::Body::Hello(_) => Some(server_error("duplicate_hello", "")),
+            agent_message::Body::Resume(_) => Some(server_error("duplicate_resume", "")),
         }
     }
 
@@ -627,6 +737,8 @@ fn denial_hello(code: &str) -> ServerMessage {
         session_expires_at_unix_ms: 0,
         server_nonce: String::new(),
         denial_code: code.to_owned(),
+        session_resume_token: String::new(),
+        resumed: false,
     }))
 }
 
@@ -640,12 +752,13 @@ pub fn now_unix_ms() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use agent_contracts::v1::{AgentHello, JobResult};
+    use agent_contracts::v1::{AgentHello, JobResult, ResumeHello};
     use agent_enrollment::MIN_TTL_MS;
     use rcgen::{
         BasicConstraints, CertificateParams, DnType, IsCa, Issuer, KeyPair, KeyUsagePurpose,
     };
     use std::collections::BTreeSet;
+    use std::time::Duration;
     use tokio::net::TcpListener;
     use tokio_stream::wrappers::TcpListenerStream;
 
@@ -1127,5 +1240,121 @@ mod tests {
             error,
             TransportError::Enrollment(EnrollmentError::InvalidField("agent_id"))
         ));
+    }
+
+    fn resume_message(hello: &ServerHello, token: &str) -> AgentMessage {
+        AgentMessage {
+            protocol_version: PROTOCOL_VERSION,
+            body: Some(agent_message::Body::Resume(ResumeHello {
+                session_id: hello.session_id.clone(),
+                agent_id: "agent-1".to_owned(),
+                tenant_id: "tenant-a".to_owned(),
+                host_id: "host-1".to_owned(),
+                environment: "prod".to_owned(),
+                resume_token: token.to_owned(),
+                requested_capabilities: vec!["host.uptime.inspect".to_owned()],
+                nonce: "resume-nonce".to_owned(),
+                sent_at_unix_ms: now_unix_ms(),
+            })),
+        }
+    }
+
+    async fn wait_until_no_sessions(service: &TransportService) {
+        for _ in 0..200 {
+            if service.connected_sessions().expect("sessions") == 0 {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("session did not close");
+    }
+
+    #[tokio::test]
+    async fn durable_session_resume_rotates_the_token_and_rejects_replay() {
+        let (server, control_path) = start_durable_server("resume").await;
+        let issued = server
+            .service
+            .issue_enrollment(
+                "tenant-a",
+                "host-1",
+                "prod",
+                "agent-1",
+                capabilities(&["host.uptime.inspect"]),
+                MIN_TTL_MS,
+                now_unix_ms(),
+            )
+            .expect("issue");
+
+        let (client1, sender1, stream1, hello1) = connect(&server, issued.expose_secret()).await;
+        assert!(hello1.denial_code.is_empty());
+        assert!(!hello1.resumed);
+        assert!(hello1.session_resume_token.starts_with("sres_"));
+        let first_resume_token = hello1.session_resume_token.clone();
+
+        drop(client1);
+        drop(sender1);
+        drop(stream1);
+        wait_until_no_sessions(&server.service).await;
+
+        let (client2, sender2, stream2, hello2) =
+            connect_with(&server, resume_message(&hello1, &first_resume_token)).await;
+        assert!(hello2.denial_code.is_empty(), "{}", hello2.denial_code);
+        assert!(hello2.resumed);
+        assert_eq!(hello2.session_id, hello1.session_id);
+        assert_ne!(hello2.session_resume_token, first_resume_token);
+        let second_resume_token = hello2.session_resume_token.clone();
+
+        let raw = std::fs::read_to_string(&control_path).expect("read log");
+        assert!(raw.contains("\"type\":\"session_registered\""));
+        assert!(raw.contains("\"type\":\"session_resumed\""));
+        assert!(!raw.contains(&first_resume_token));
+        assert!(!raw.contains(&second_resume_token));
+
+        drop(client2);
+        drop(sender2);
+        drop(stream2);
+        wait_until_no_sessions(&server.service).await;
+
+        // The first token was rotated and cannot be replayed.
+        let (_client3, _sender3, _stream3, denied) =
+            connect_with(&server, resume_message(&hello1, &first_resume_token)).await;
+        assert_eq!(denied.denial_code, "session_resume_unknown_token");
+        assert!(denied.session_id.is_empty());
+
+        wait_until_no_sessions(&server.service).await;
+        let (_client4, _sender4, _stream4, resumed) =
+            connect_with(&server, resume_message(&hello2, &second_resume_token)).await;
+        assert!(resumed.denial_code.is_empty(), "{}", resumed.denial_code);
+        assert!(resumed.resumed);
+        assert_eq!(resumed.session_id, hello1.session_id);
+    }
+
+    #[tokio::test]
+    async fn memory_mode_rejects_session_resume_as_unavailable() {
+        let (server, _control_path) = start_durable_server("memory-resume").await;
+        let issued = server
+            .service
+            .issue_enrollment(
+                "tenant-a",
+                "host-1",
+                "prod",
+                "agent-1",
+                capabilities(&["host.uptime.inspect"]),
+                MIN_TTL_MS,
+                now_unix_ms(),
+            )
+            .expect("issue");
+        let (client, sender, stream, hello) = connect(&server, issued.expose_secret()).await;
+        drop(client);
+        drop(sender);
+        drop(stream);
+        wait_until_no_sessions(&server.service).await;
+        let (memory_server, _) = (start_server("memory-mode").await, ());
+        let denied = connect_with(
+            &memory_server,
+            resume_message(&hello, &hello.session_resume_token),
+        )
+        .await;
+        assert_eq!(denied.3.denial_code, "session_resume_unavailable");
     }
 }

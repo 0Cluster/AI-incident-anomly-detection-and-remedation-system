@@ -16,10 +16,12 @@ use std::fmt;
 
 use agent_contracts::{
     AgentHello, ContractError, Heartbeat, HeartbeatAck, JobAssignment, JobCancellation,
-    JobCancellationAck, JobResultAck, ResultStatus, ServerHello,
+    JobCancellationAck, JobResultAck, ResultStatus, ResumeHello, ServerHello,
 };
 use agent_enrollment::{
-    EnrollmentBinding, EnrollmentConsumer, EnrollmentError, EnrollmentIdentity,
+    EnrollmentBinding, EnrollmentConsumer, EnrollmentError, EnrollmentIdentity, SessionResumeError,
+    SessionResumeIdentity, SessionResumer, generate_session_token, hash_session_token,
+    session_token_is_well_formed,
 };
 use agent_journal::{AssignOutcome, JobIntent, JobRecord, JobState, Journal, JournalError};
 use agent_protocol::OperationId;
@@ -103,6 +105,8 @@ pub enum SessionError {
     Enrollment(#[from] EnrollmentError),
     #[error(transparent)]
     Journal(#[from] JournalError),
+    #[error(transparent)]
+    Resume(#[from] SessionResumeError),
     #[error("invalid session configuration: {0}")]
     InvalidConfig(&'static str),
     #[error("session is not active at the supplied time")]
@@ -160,6 +164,7 @@ impl SessionError {
                 EnrollmentError::Unavailable => "enrollment_unavailable",
             },
             Self::Journal(_) => "journal_error",
+            Self::Resume(error) => error.code(),
             Self::InvalidConfig(_) => "invalid_config",
             Self::SessionInactive => "session_inactive",
             Self::SessionExpired => "session_expired",
@@ -187,6 +192,8 @@ impl SessionError {
 pub struct AgentSession {
     session_id: String,
     server_nonce: String,
+    resume_token: String,
+    resumed: bool,
     tenant_id: String,
     host_id: String,
     environment: String,
@@ -255,9 +262,12 @@ impl AgentSession {
         let expires_at_unix_ms = now_ms
             .checked_add(config.session_ttl_ms)
             .ok_or(SessionError::InvalidConfig("session_ttl_ms"))?;
+        let resume_token = generate_session_token()?;
         Ok(Self {
             session_id,
             server_nonce: random_id("snonce_"),
+            resume_token,
+            resumed: false,
             tenant_id: identity.tenant_id,
             host_id: identity.host_id,
             environment: identity.environment,
@@ -265,6 +275,81 @@ impl AgentSession {
             capabilities: identity.capabilities,
             heartbeat_interval_ms: config.heartbeat_interval_ms,
             expires_at_unix_ms,
+            last_heartbeat_sequence: 0,
+            max_in_flight: config.max_in_flight,
+            owned_jobs: BTreeSet::new(),
+            seen_nonces: BTreeMap::new(),
+        })
+    }
+
+    /// Resume a previously established session without redeeming an enrollment
+    /// token. The presented resume token is rotated by the authority, and the
+    /// new token is returned once in the next `ServerHello`.
+    pub fn resume<R: SessionResumer>(
+        protocol_version: u32,
+        resume: &ResumeHello,
+        authority: &mut R,
+        config: SessionConfig,
+        now_ms: u64,
+    ) -> Result<Self, SessionError> {
+        agent_contracts::validate_protocol_version(protocol_version)?;
+        config.validate()?;
+        agent_contracts::validate_id(&resume.tenant_id, "tenant_id")?;
+        agent_contracts::validate_id(&resume.host_id, "host_id")?;
+        agent_contracts::validate_id(&resume.environment, "environment")?;
+        agent_contracts::validate_id(&resume.agent_id, "agent_id")?;
+        agent_contracts::validate_id(&resume.session_id, "session_id")?;
+        agent_contracts::validate_nonce(&resume.nonce)?;
+        agent_contracts::validate_capabilities(&resume.requested_capabilities)?;
+        if !session_token_is_well_formed(&resume.resume_token) {
+            return Err(SessionError::Resume(SessionResumeError::MalformedToken));
+        }
+        if resume.sent_at_unix_ms == 0 {
+            return Err(SessionError::Contract(ContractError::InvalidField(
+                "sent_at_unix_ms",
+            )));
+        }
+
+        let requested_capabilities: BTreeSet<String> =
+            resume.requested_capabilities.iter().cloned().collect();
+        if requested_capabilities.is_empty() {
+            return Err(SessionError::Contract(ContractError::InvalidField(
+                "capabilities",
+            )));
+        }
+        let binding = EnrollmentBinding::new(
+            resume.tenant_id.clone(),
+            resume.host_id.clone(),
+            resume.environment.clone(),
+            resume.agent_id.clone(),
+            requested_capabilities,
+        )?;
+
+        let new_token = generate_session_token()?;
+        let new_token_hash = hash_session_token(&new_token);
+        let identity: SessionResumeIdentity = authority.resume(
+            &resume.resume_token,
+            &resume.session_id,
+            &new_token_hash,
+            &binding,
+            now_ms,
+        )?;
+        if now_ms >= identity.expires_at_unix_ms {
+            return Err(SessionError::Resume(SessionResumeError::Expired));
+        }
+
+        Ok(Self {
+            session_id: resume.session_id.clone(),
+            server_nonce: random_id("snonce_"),
+            resume_token: new_token,
+            resumed: true,
+            tenant_id: identity.tenant_id,
+            host_id: identity.host_id,
+            environment: identity.environment,
+            agent_id: identity.agent_id,
+            capabilities: identity.capabilities,
+            heartbeat_interval_ms: config.heartbeat_interval_ms,
+            expires_at_unix_ms: identity.expires_at_unix_ms,
             last_heartbeat_sequence: 0,
             max_in_flight: config.max_in_flight,
             owned_jobs: BTreeSet::new(),
@@ -300,6 +385,20 @@ impl AgentSession {
         self.expires_at_unix_ms
     }
 
+    /// The one-time session resume token. Callers must return it to the agent and
+    /// must never log or persist the plaintext.
+    pub fn resume_token(&self) -> &str {
+        &self.resume_token
+    }
+
+    pub fn resume_token_hash(&self) -> String {
+        hash_session_token(&self.resume_token)
+    }
+
+    pub fn is_resumed(&self) -> bool {
+        self.resumed
+    }
+
     pub fn is_active(&self, now_ms: u64) -> bool {
         now_ms < self.expires_at_unix_ms
     }
@@ -316,6 +415,8 @@ impl AgentSession {
             session_expires_at_unix_ms: self.expires_at_unix_ms,
             server_nonce: self.server_nonce.clone(),
             denial_code: String::new(),
+            session_resume_token: self.resume_token.clone(),
+            resumed: self.resumed,
         }
     }
 
@@ -598,6 +699,70 @@ impl AgentSession {
             .filter_map(|job_id| journal.get(job_id))
             .filter(|record| matches!(record.state, JobState::Assigned | JobState::Running))
             .count()
+    }
+}
+
+pub const BACKOFF_BASE_MS: u64 = 250;
+pub const BACKOFF_MAX_MS: u64 = 30_000;
+pub const MAX_BACKOFF_ATTEMPTS: u32 = 16;
+
+/// Deterministic, bounded exponential reconnect backoff.
+///
+/// The reconnect loop itself is not part of this crate; this value only bounds
+/// how long a caller should wait. It never waits longer than [`BACKOFF_MAX_MS`]
+/// and refuses to keep retrying after [`MAX_BACKOFF_ATTEMPTS`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReconnectBackoff {
+    base_ms: u64,
+    max_ms: u64,
+    attempts: u32,
+}
+
+impl Default for ReconnectBackoff {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ReconnectBackoff {
+    pub fn new() -> Self {
+        Self {
+            base_ms: BACKOFF_BASE_MS,
+            max_ms: BACKOFF_MAX_MS,
+            attempts: 0,
+        }
+    }
+
+    pub fn with_bounds(base_ms: u64, max_ms: u64) -> Self {
+        let base = base_ms.max(1);
+        Self {
+            base_ms: base,
+            max_ms: max_ms.max(base),
+            attempts: 0,
+        }
+    }
+
+    pub fn attempts(&self) -> u32 {
+        self.attempts
+    }
+
+    /// Return the next delay in milliseconds, or `None` when the attempt budget
+    /// is exhausted. The caller must still decide whether to retry.
+    pub fn next_delay_ms(&mut self) -> Option<u64> {
+        if self.attempts >= MAX_BACKOFF_ATTEMPTS {
+            return None;
+        }
+        let exponent = self.attempts.min(32);
+        let delay = self
+            .base_ms
+            .saturating_mul(1u64 << exponent.min(20))
+            .min(self.max_ms);
+        self.attempts = self.attempts.saturating_add(1);
+        Some(delay)
+    }
+
+    pub fn reset(&mut self) {
+        self.attempts = 0;
     }
 }
 
@@ -1207,5 +1372,200 @@ mod tests {
             canonical_empty_parameter_hash(),
             "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a"
         );
+    }
+
+    struct FakeResumer {
+        session_id: String,
+        token_hash: String,
+        revoked: bool,
+        expired: bool,
+        rotated_hash: Option<String>,
+    }
+
+    impl FakeResumer {
+        fn new(token: &str) -> Self {
+            Self {
+                session_id: "ses_1".to_owned(),
+                token_hash: hash_session_token(token),
+                revoked: false,
+                expired: false,
+                rotated_hash: None,
+            }
+        }
+    }
+
+    impl SessionResumer for FakeResumer {
+        fn resume(
+            &mut self,
+            token: &str,
+            session_id: &str,
+            new_token_hash: &str,
+            binding: &EnrollmentBinding,
+            now_ms: u64,
+        ) -> Result<SessionResumeIdentity, SessionResumeError> {
+            if !session_token_is_well_formed(token) {
+                return Err(SessionResumeError::MalformedToken);
+            }
+            if hash_session_token(token) != self.token_hash || session_id != self.session_id {
+                return Err(SessionResumeError::UnknownToken);
+            }
+            if self.revoked {
+                return Err(SessionResumeError::Revoked);
+            }
+            if self.expired || now_ms >= 60_000 {
+                return Err(SessionResumeError::Expired);
+            }
+            if binding.tenant_id != "tenant-a"
+                || binding.host_id != "host-1"
+                || binding.environment != "prod"
+                || binding.agent_id != "agent-1"
+            {
+                return Err(SessionResumeError::BindingMismatch);
+            }
+            for capability in &binding.requested_capabilities {
+                if !capabilities(&["host.uptime.inspect", "host.memory.inspect"])
+                    .contains(capability)
+                {
+                    return Err(SessionResumeError::BindingMismatch);
+                }
+            }
+            self.rotated_hash = Some(new_token_hash.to_owned());
+            Ok(SessionResumeIdentity {
+                tenant_id: "tenant-a".to_owned(),
+                host_id: "host-1".to_owned(),
+                environment: "prod".to_owned(),
+                agent_id: "agent-1".to_owned(),
+                capabilities: capabilities(&["host.uptime.inspect", "host.memory.inspect"]),
+                expires_at_unix_ms: 60_000,
+            })
+        }
+    }
+
+    fn resume_hello(token: &str) -> ResumeHello {
+        ResumeHello {
+            session_id: "ses_1".to_owned(),
+            agent_id: "agent-1".to_owned(),
+            tenant_id: "tenant-a".to_owned(),
+            host_id: "host-1".to_owned(),
+            environment: "prod".to_owned(),
+            resume_token: token.to_owned(),
+            requested_capabilities: vec![
+                "host.uptime.inspect".to_owned(),
+                "host.memory.inspect".to_owned(),
+            ],
+            nonce: "resume-nonce".to_owned(),
+            sent_at_unix_ms: 2_000,
+        }
+    }
+
+    #[test]
+    fn resume_rotates_the_token_and_preserves_identity() {
+        let token = generate_session_token().expect("token");
+        let mut resumer = FakeResumer::new(&token);
+        let session = AgentSession::resume(
+            PROTOCOL_VERSION,
+            &resume_hello(&token),
+            &mut resumer,
+            SessionConfig::default(),
+            2_000,
+        )
+        .expect("resume");
+        assert!(session.is_resumed());
+        assert_eq!(session.session_id(), "ses_1");
+        assert_eq!(session.agent_id(), "agent-1");
+        assert_ne!(session.resume_token(), token);
+        assert_eq!(
+            resumer.rotated_hash.as_deref(),
+            Some(session.resume_token_hash().as_str())
+        );
+        let hello = session.server_hello(2_001);
+        assert!(hello.resumed);
+        assert_eq!(hello.session_resume_token, session.resume_token());
+        assert!(hello.denial_code.is_empty());
+    }
+
+    #[test]
+    fn resume_rejects_unknown_revoked_expired_and_mismatched_requests() {
+        let token = generate_session_token().expect("token");
+        let mut wrong_token = FakeResumer::new(&token);
+        let mut request = resume_hello(&generate_session_token().expect("other"));
+        let error = AgentSession::resume(
+            PROTOCOL_VERSION,
+            &request,
+            &mut wrong_token,
+            SessionConfig::default(),
+            2_000,
+        )
+        .expect_err("unknown");
+        assert!(matches!(
+            error,
+            SessionError::Resume(SessionResumeError::UnknownToken)
+        ));
+
+        let mut revoked = FakeResumer::new(&token);
+        revoked.revoked = true;
+        let error = AgentSession::resume(
+            PROTOCOL_VERSION,
+            &resume_hello(&token),
+            &mut revoked,
+            SessionConfig::default(),
+            2_000,
+        )
+        .expect_err("revoked");
+        assert!(matches!(
+            error,
+            SessionError::Resume(SessionResumeError::Revoked)
+        ));
+
+        let mut expired = FakeResumer::new(&token);
+        expired.expired = true;
+        let error = AgentSession::resume(
+            PROTOCOL_VERSION,
+            &resume_hello(&token),
+            &mut expired,
+            SessionConfig::default(),
+            2_000,
+        )
+        .expect_err("expired");
+        assert!(matches!(
+            error,
+            SessionError::Resume(SessionResumeError::Expired)
+        ));
+
+        let mut mismatched = FakeResumer::new(&token);
+        request = resume_hello(&token);
+        request.tenant_id = "tenant-b".to_owned();
+        let error = AgentSession::resume(
+            PROTOCOL_VERSION,
+            &request,
+            &mut mismatched,
+            SessionConfig::default(),
+            2_000,
+        )
+        .expect_err("mismatch");
+        assert!(matches!(
+            error,
+            SessionError::Resume(SessionResumeError::BindingMismatch)
+        ));
+    }
+
+    #[test]
+    fn reconnect_backoff_is_bounded_and_exhausts() {
+        let mut backoff = ReconnectBackoff::with_bounds(100, 1_000);
+        assert_eq!(backoff.next_delay_ms(), Some(100));
+        assert_eq!(backoff.next_delay_ms(), Some(200));
+        assert_eq!(backoff.next_delay_ms(), Some(400));
+        assert_eq!(backoff.next_delay_ms(), Some(800));
+        assert_eq!(backoff.next_delay_ms(), Some(1_000));
+        assert_eq!(backoff.next_delay_ms(), Some(1_000));
+        backoff.reset();
+        assert_eq!(backoff.attempts(), 0);
+        assert_eq!(backoff.next_delay_ms(), Some(100));
+
+        let mut exhausted = ReconnectBackoff::new();
+        for _ in 0..MAX_BACKOFF_ATTEMPTS {
+            assert!(exhausted.next_delay_ms().is_some());
+        }
+        assert_eq!(exhausted.next_delay_ms(), None);
     }
 }

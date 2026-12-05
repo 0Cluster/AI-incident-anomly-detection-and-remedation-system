@@ -1,0 +1,12 @@
+[package]
+name = "agent-outbox"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+agent-control.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+agent-authorization.workspace = true

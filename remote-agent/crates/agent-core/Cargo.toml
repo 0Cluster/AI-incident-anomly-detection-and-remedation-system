@@ -8,5 +8,6 @@ license.workspace = true
 agent-diagnostics.workspace = true
 agent-policy.workspace = true
 agent-protocol.workspace = true
+agent-redaction.workspace = true
 serde_json.workspace = true
 tokio.workspace = true

@@ -1,0 +1,303 @@
+//! Local grant-validation boundary for the unprivileged agent.
+//!
+//! [`AuthorizedExecutor`] verifies an Ed25519-signed execution grant before it
+//! builds an [`agent_protocol::OperationRequest`] and hands it to the existing
+//! bounded [`agent_core::AgentRuntime`]. A request that is not covered by a
+//! valid, unexpired, unreplayed grant never reaches the diagnostics layer.
+//!
+//! This is the local authorization boundary, not a privileged helper. It runs
+//! in the same unprivileged process, is limited to the six R0 read-only
+//! diagnostics, and cannot execute a shell, SQL, path, or arbitrary command.
+//! A separate privileged helper, Unix-domain socket, root-only operations, and
+//! post-execution system verification are not implemented.
+
+use agent_authorization::{
+    Approval, AuthorizationError, AuthorizationRequest, ExecutionGrant, GrantVerifier,
+};
+use agent_core::AgentRuntime;
+use agent_protocol::OperationRequest;
+use serde_json::{Map, Value};
+use sha2::{Digest, Sha256};
+
+/// Canonical parameters for v1 R0 operations. Every v1 R0 operation accepts no
+/// arguments, so the canonical object is exactly `{}`.
+pub const EMPTY_PARAMETER_HASH: &str =
+    "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a";
+
+#[derive(Debug, thiserror::Error)]
+pub enum GateError {
+    #[error(transparent)]
+    Authorization(#[from] AuthorizationError),
+    #[error("arguments must be a JSON object")]
+    ArgumentsNotObject,
+    #[error("parameter hash does not match the supplied arguments")]
+    ParameterHashMismatch { expected: String, actual: String },
+    #[error("arguments could not be serialized canonically: {0}")]
+    Serialization(#[from] serde_json::Error),
+}
+
+impl GateError {
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::Authorization(error) => error.code(),
+            Self::ArgumentsNotObject => "gate_arguments_not_object",
+            Self::ParameterHashMismatch { .. } => "gate_parameter_hash_mismatch",
+            Self::Serialization(_) => "gate_serialization_error",
+        }
+    }
+}
+
+pub struct AuthorizedExecutor {
+    verifier: GrantVerifier,
+    runtime: AgentRuntime,
+}
+
+impl AuthorizedExecutor {
+    pub fn new(verifier: GrantVerifier, runtime: AgentRuntime) -> Self {
+        Self { verifier, runtime }
+    }
+
+    pub fn verifier(&self) -> &GrantVerifier {
+        &self.verifier
+    }
+
+    /// Verify the grant, bind it to the canonical argument hash, then execute
+    /// through the local runtime. Local policy still runs inside the runtime.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn execute(
+        &mut self,
+        request_id: &str,
+        authorization: &AuthorizationRequest,
+        grant: &ExecutionGrant,
+        approval: Option<&Approval>,
+        arguments: Value,
+        now_ms: u64,
+    ) -> Result<agent_protocol::OperationResult, GateError> {
+        if !arguments.is_object() {
+            return Err(GateError::ArgumentsNotObject);
+        }
+        let actual = canonical_parameter_hash(&arguments)?;
+        if actual != authorization.parameter_hash {
+            return Err(GateError::ParameterHashMismatch {
+                expected: authorization.parameter_hash.clone(),
+                actual,
+            });
+        }
+
+        self.verifier
+            .verify(grant, authorization, approval, now_ms)?;
+
+        let request = OperationRequest {
+            request_id: request_id.to_owned(),
+            operation_id: authorization.operation_id.clone(),
+            operation_version: authorization.operation_version,
+            arguments,
+        };
+        Ok(self.runtime.execute(request).await)
+    }
+}
+
+/// Hash a JSON value after recursively sorting object keys. This is the
+/// canonical form a control-plane caller must hash into `parameter_hash`.
+pub fn canonical_parameter_hash(arguments: &Value) -> Result<String, GateError> {
+    if !arguments.is_object() {
+        return Err(GateError::ArgumentsNotObject);
+    }
+    let canonical = canonicalize(arguments);
+    let bytes = serde_json::to_vec(&canonical)?;
+    let digest = Sha256::digest(&bytes);
+    let mut output = String::with_capacity(64);
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut output, "{byte:02x}");
+    }
+    Ok(output)
+}
+
+fn canonicalize(value: &Value) -> Value {
+    match value {
+        Value::Object(map) => {
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort();
+            let mut sorted = Map::new();
+            for key in keys {
+                sorted.insert(key.clone(), canonicalize(&map[key]));
+            }
+            Value::Object(sorted)
+        }
+        Value::Array(items) => Value::Array(items.iter().map(canonicalize).collect()),
+        other => other.clone(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use agent_authorization::{
+        Authorizer, GrantIssuer, PolicyEffect, PolicyRule, PolicySet, TrustedKey,
+    };
+    use agent_core::AgentRuntime;
+    use agent_diagnostics::{DiagnosticError, Diagnostics};
+    use agent_policy::LocalPolicy;
+    use agent_protocol::{OperationId, OperationStatus};
+    use serde_json::json;
+    use std::sync::Arc;
+
+    const NOW: u64 = 1_700_000_000_000;
+
+    struct FakeDiagnostics;
+
+    impl Diagnostics for FakeDiagnostics {
+        fn collect(&self, _operation: OperationId) -> Result<Value, DiagnosticError> {
+            Ok(json!({"load1": 0.5, "cpus": 4}))
+        }
+    }
+
+    fn runtime() -> AgentRuntime {
+        AgentRuntime::new(
+            Arc::new(LocalPolicy::r0_diagnostics()),
+            Arc::new(FakeDiagnostics),
+            65_536,
+        )
+    }
+
+    fn policy(effect: PolicyEffect) -> PolicySet {
+        PolicySet::new(
+            1,
+            vec![PolicyRule::new("tenant-a", "prod", "host.cpu.inspect", 1, effect).expect("rule")],
+        )
+        .expect("policy")
+    }
+
+    fn authorization() -> AuthorizationRequest {
+        AuthorizationRequest::new(
+            "tenant-a",
+            "host-1",
+            "prod",
+            "agent-1",
+            "job-1",
+            "host.cpu.inspect",
+            1,
+            EMPTY_PARAMETER_HASH,
+            1,
+        )
+        .expect("authorization")
+    }
+
+    fn grant_for(
+        request: &AuthorizationRequest,
+        effect: PolicyEffect,
+        now: u64,
+        ttl: u64,
+    ) -> (agent_authorization::ExecutionGrant, TrustedKey) {
+        let issuer = GrantIssuer::from_seed("key-1", [3u8; 32]).expect("issuer");
+        let trusted = TrustedKey::new(issuer.key_id(), issuer.public_key_hex()).expect("trusted");
+        let authorizer = Authorizer::new(policy(effect), issuer);
+        let grant = authorizer
+            .authorize(request, None, now, ttl)
+            .expect("grant");
+        (grant, trusted)
+    }
+
+    fn executor(trusted: &TrustedKey) -> AuthorizedExecutor {
+        AuthorizedExecutor::new(GrantVerifier::new(trusted.clone()), runtime())
+    }
+
+    #[tokio::test]
+    async fn a_valid_grant_executes_the_operation() {
+        let request = authorization();
+        let (grant, trusted) = grant_for(&request, PolicyEffect::Allow, NOW, 60_000);
+        let mut executor = executor(&trusted);
+        let result = executor
+            .execute("req-1", &request, &grant, None, json!({}), NOW + 1)
+            .await
+            .expect("execute");
+        assert_eq!(result.status, OperationStatus::Ok);
+        assert_eq!(result.operation_id, "host.cpu.inspect");
+        assert!(result.data.is_some());
+    }
+
+    #[tokio::test]
+    async fn a_replayed_grant_is_rejected_before_execution() {
+        let request = authorization();
+        let (grant, trusted) = grant_for(&request, PolicyEffect::Allow, NOW, 60_000);
+        let mut executor = executor(&trusted);
+        executor
+            .execute("req-1", &request, &grant, None, json!({}), NOW + 1)
+            .await
+            .expect("first");
+        let error = executor
+            .execute("req-2", &request, &grant, None, json!({}), NOW + 2)
+            .await
+            .expect_err("replay");
+        assert!(matches!(error, GateError::Authorization(_)));
+        assert_eq!(error.code(), "authorization_replayed_grant");
+    }
+
+    #[tokio::test]
+    async fn arguments_must_match_the_authorized_parameter_hash() {
+        let request = authorization();
+        let (grant, trusted) = grant_for(&request, PolicyEffect::Allow, NOW, 60_000);
+        let mut executor = executor(&trusted);
+        let error = executor
+            .execute(
+                "req-1",
+                &request,
+                &grant,
+                None,
+                json!({"unexpected": true}),
+                NOW + 1,
+            )
+            .await
+            .expect_err("hash mismatch");
+        assert!(matches!(error, GateError::ParameterHashMismatch { .. }));
+
+        let error = executor
+            .execute("req-1", &request, &grant, None, json!([1, 2, 3]), NOW + 1)
+            .await
+            .expect_err("not an object");
+        assert!(matches!(error, GateError::ArgumentsNotObject));
+    }
+
+    #[tokio::test]
+    async fn canonical_parameter_hash_sorts_keys() {
+        let left = canonical_parameter_hash(&json!({"b": 2, "a": 1})).expect("left");
+        let right = canonical_parameter_hash(&json!({"a": 1, "b": 2})).expect("right");
+        assert_eq!(left, right);
+        assert_eq!(
+            canonical_parameter_hash(&json!({})).expect("empty"),
+            EMPTY_PARAMETER_HASH
+        );
+    }
+
+    #[tokio::test]
+    async fn an_unknown_grant_never_executes() {
+        let request = authorization();
+        let (mut grant, trusted) = grant_for(&request, PolicyEffect::Allow, NOW, 60_000);
+        grant.binding.policy_version = 99;
+        let mut executor = executor(&trusted);
+        let error = executor
+            .execute("req-1", &request, &grant, None, json!({}), NOW + 1)
+            .await
+            .expect_err("tampered");
+        assert!(matches!(error, GateError::Authorization(_)));
+        assert_eq!(error.code(), "authorization_bad_signature");
+    }
+
+    #[tokio::test]
+    async fn local_policy_still_denies_after_grant_validation() {
+        let request = authorization();
+        let (grant, trusted) = grant_for(&request, PolicyEffect::Allow, NOW, 60_000);
+        let runtime = AgentRuntime::new(
+            Arc::new(LocalPolicy::with_allowed("empty", Vec::new())),
+            Arc::new(FakeDiagnostics),
+            65_536,
+        );
+        let mut executor = AuthorizedExecutor::new(GrantVerifier::new(trusted), runtime);
+        let result = executor
+            .execute("req-1", &request, &grant, None, json!({}), NOW + 1)
+            .await
+            .expect("execute");
+        assert_eq!(result.status, OperationStatus::Denied);
+    }
+}

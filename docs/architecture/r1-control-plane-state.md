@@ -1,11 +1,12 @@
 # R1a — Durable Control-Plane State
 
 **Status:** Implemented and tested as a local Rust library. It is not a deployed
-control plane. R1b later wired durable enrollment consumption into the transport;
-session persistence, control-store job state in the transport, certificate
-issuance/rotation/revocation, central policy, approval binding, signed execution
-grants, an outbox dispatcher, the privileged helper, and MCP remote-operation
-tools are not implemented.
+control plane. R1b wired durable enrollment consumption into the transport; R1c
+added durable authorization, central policy, approvals, signed grants, a local
+gate, and an outbox; R1d added durable session records and resume; R2 added
+certificate lifecycle, a helper protocol, and redaction. This document keeps
+the R1a snapshot. A control-plane API, live outbox-to-transport dispatch, a real
+privileged helper, and MCP remote-operation tools remain unimplemented.
 
 ## 1. Why this increment
 
@@ -242,17 +243,25 @@ The 16 control tests cover:
 No external service, root privilege, hosted credential, or performance
 measurement was used.
 
-## 9. Next boundary
+## 9. Later boundaries
 
 1. ~~Wire the store into `agent-transport` for enrollment.~~ Done in R1b.
-   Next: persist and restore session identity without reusing the enrollment
-   token.
-2. Add central policy evaluation with a versioned policy record.
-3. Add approval binding and Ed25519-signed execution grants over tenant, host,
+2. ~~Persist and restore session identity without reusing the enrollment
+   token.~~ Done in R1d: `SessionRecord`, rotating hashed resume tokens, and
+   revocation.
+3. ~~Add central policy evaluation with a versioned policy record.~~ Done in
+   R1c: exact-match `PolicySet`.
+4. ~~Add approval binding and Ed25519-signed execution grants over tenant, host,
    agent, operation, version, parameter hash, policy version, playbook version,
-   expiry, and nonce.
-4. Add an outbox dispatcher that sends only after the durable grant is recorded
-   and reconciles an uncertain send as `unknown_outcome`.
-5. Add certificate issuance, rotation, revocation, and a TLS-version decision.
-6. Add the separate privileged helper only after local grant validation is
-   designed and tested.
+   expiry, and nonce.~~ Done in R1c.
+5. ~~Add an outbox dispatcher that sends only after the durable grant is
+   recorded and does not retry an uncertain send.~~ Done in R1c as a synchronous
+   library dispatcher; live gRPC dispatch is not wired.
+6. ~~Add certificate issuance, rotation, revocation, and a TLS-version
+   decision.~~ Partially done in R2: an in-memory CA-side library and a
+   TLS-1.3-only config builder; durable records and live enforcement are not
+   done.
+7. ~~Add a typed helper boundary only after local grant validation is designed
+   and tested.~~ Partially done in R2: the protocol, peer check, and grant
+   validation exist with a mock backend; the real root helper is not installed
+   or verified.

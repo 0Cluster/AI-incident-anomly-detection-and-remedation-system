@@ -14,6 +14,9 @@ use sha2::{Digest, Sha256};
 pub const TOKEN_PREFIX: &str = "enr_";
 pub const TOKEN_HEX_CHARS: usize = 64;
 pub const TOKEN_CHARS: usize = TOKEN_PREFIX.len() + TOKEN_HEX_CHARS;
+pub const SESSION_TOKEN_PREFIX: &str = "sres_";
+pub const SESSION_TOKEN_HEX_CHARS: usize = 64;
+pub const SESSION_TOKEN_CHARS: usize = SESSION_TOKEN_PREFIX.len() + SESSION_TOKEN_HEX_CHARS;
 pub const MIN_TTL_MS: u64 = 60_000;
 pub const MAX_TTL_MS: u64 = 3_600_000;
 pub const MAX_CAPABILITIES: usize = 32;
@@ -164,6 +167,80 @@ pub trait EnrollmentConsumer {
         session_id: &str,
         now_ms: u64,
     ) -> Result<EnrollmentIdentity, EnrollmentError>;
+}
+
+/// A resumed session identity. The expiry is the original session expiry; resume
+/// does not silently extend the session lifetime.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionResumeIdentity {
+    pub tenant_id: String,
+    pub host_id: String,
+    pub environment: String,
+    pub agent_id: String,
+    pub capabilities: BTreeSet<String>,
+    pub expires_at_unix_ms: u64,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum SessionResumeError {
+    #[error("session resume token is malformed")]
+    MalformedToken,
+    #[error("session resume token is unknown or already rotated")]
+    UnknownToken,
+    #[error("session was revoked")]
+    Revoked,
+    #[error("session expired")]
+    Expired,
+    #[error("session resume binding does not match")]
+    BindingMismatch,
+    #[error("session resume is unavailable")]
+    Unavailable,
+    #[error("invalid session resume field: {0}")]
+    InvalidField(&'static str),
+    #[error("secure randomness is unavailable")]
+    Randomness,
+}
+
+impl SessionResumeError {
+    pub const fn code(&self) -> &'static str {
+        match self {
+            Self::MalformedToken => "session_resume_malformed_token",
+            Self::UnknownToken => "session_resume_unknown_token",
+            Self::Revoked => "session_revoked",
+            Self::Expired => "session_expired",
+            Self::BindingMismatch => "session_resume_binding_mismatch",
+            Self::Unavailable => "session_resume_unavailable",
+            Self::InvalidField(_) => "session_resume_invalid_field",
+            Self::Randomness => "session_resume_randomness_unavailable",
+        }
+    }
+}
+
+/// Resume a previously established session with a rotation-aware resume token.
+///
+/// A successful resume rotates the token: the supplied `new_token_hash` replaces
+/// the presented token's hash, so the old token cannot be replayed. The
+/// authority stores only hashes. The binding must match the session's original
+/// tenant, host, environment, and agent, and every requested capability must
+/// already have been granted.
+pub trait SessionResumer {
+    fn resume(
+        &mut self,
+        token: &str,
+        session_id: &str,
+        new_token_hash: &str,
+        binding: &EnrollmentBinding,
+        now_ms: u64,
+    ) -> Result<SessionResumeIdentity, SessionResumeError>;
+}
+
+/// Validate the shape of a session resume token without revealing it.
+pub fn session_token_is_well_formed(token: &str) -> bool {
+    token.len() == SESSION_TOKEN_CHARS
+        && token.starts_with(SESSION_TOKEN_PREFIX)
+        && token[SESSION_TOKEN_PREFIX.len()..]
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
 }
 
 /// In-memory enrollment authority. It stores one record per issued token hash.
@@ -324,6 +401,19 @@ impl EnrollmentAuthority {
         self.records.retain(|_, record| !record.is_expired(now_ms));
         before - self.records.len()
     }
+}
+
+/// Generate a 256-bit session resume token. The caller must hand it to the
+/// agent once and persist only [`hash_session_token`].
+pub fn generate_session_token() -> Result<String, SessionResumeError> {
+    let mut bytes = [0u8; 32];
+    fill(&mut bytes).map_err(|_| SessionResumeError::Randomness)?;
+    Ok(format!("{SESSION_TOKEN_PREFIX}{}", hex(&bytes)))
+}
+
+/// Hash a session resume token for durable storage.
+pub fn hash_session_token(token: &str) -> String {
+    sha256_hex(token.as_bytes())
 }
 
 fn generate_token() -> Result<String, EnrollmentError> {

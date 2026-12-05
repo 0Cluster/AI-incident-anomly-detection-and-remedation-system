@@ -25,10 +25,12 @@ use std::fs::{File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
+use agent_authorization::{Approval, ExecutionGrant};
 use agent_contracts::{ResultStatus, validate_capabilities, validate_error_code, validate_id};
 use agent_enrollment::{
     EnrollmentBinding, EnrollmentConsumer, EnrollmentError, EnrollmentIdentity, MAX_TTL_MS,
-    MIN_TTL_MS, TOKEN_CHARS, TOKEN_PREFIX,
+    MIN_TTL_MS, SessionResumeError, SessionResumeIdentity, SessionResumer, TOKEN_CHARS,
+    TOKEN_PREFIX, hash_session_token, session_token_is_well_formed,
 };
 use agent_protocol::OperationId;
 use getrandom::fill;
@@ -186,6 +188,78 @@ impl ControlJob {
     }
 }
 
+/// A durable authorization for one exact job. The signed grant is stored so a
+/// restart can still prove what was authorized; the approval is stored only
+/// when the grant binds one.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JobAuthorization {
+    pub tenant_id: String,
+    pub job_id: String,
+    pub grant: ExecutionGrant,
+    pub approval: Option<Approval>,
+    pub authorized_at_unix_ms: u64,
+}
+
+impl JobAuthorization {
+    pub fn validate(&self) -> Result<(), ControlError> {
+        validate_id(&self.tenant_id, "tenant_id")
+            .map_err(|_| ControlError::InvalidField("tenant_id"))?;
+        validate_id(&self.job_id, "job_id").map_err(|_| ControlError::InvalidField("job_id"))?;
+        self.grant
+            .validate_shape()
+            .map_err(|_| ControlError::InvalidField("grant"))?;
+        validate_timestamp(self.authorized_at_unix_ms)?;
+        if self.grant.binding.tenant_id != self.tenant_id
+            || self.grant.binding.job_id != self.job_id
+        {
+            return Err(ControlError::InvalidField("grant"));
+        }
+        match (&self.grant.binding.approval_id, &self.approval) {
+            (Some(bound_id), Some(approval)) => {
+                approval
+                    .validate()
+                    .map_err(|_| ControlError::InvalidField("approval"))?;
+                if approval.approval_id != *bound_id
+                    || self.grant.binding.approval_nonce.as_deref() != Some(approval.nonce.as_str())
+                {
+                    return Err(ControlError::InvalidField("approval"));
+                }
+            }
+            (Some(_), None) => return Err(ControlError::InvalidField("approval")),
+            (None, Some(_)) => return Err(ControlError::InvalidField("approval")),
+            (None, None) => {}
+        }
+        Ok(())
+    }
+}
+
+/// A durable session identity. Only the hash of the rotating resume token is
+/// stored; the plaintext token is returned to the agent exactly once.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionRecord {
+    pub tenant_id: String,
+    pub host_id: String,
+    pub environment: String,
+    pub agent_id: String,
+    pub session_id: String,
+    pub resume_token_hash: String,
+    pub capabilities: BTreeSet<String>,
+    pub created_at_unix_ms: u64,
+    pub expires_at_unix_ms: u64,
+    pub resumed_at_unix_ms: Option<u64>,
+    pub revoked_at_unix_ms: Option<u64>,
+}
+
+impl SessionRecord {
+    pub fn is_expired(&self, now_ms: u64) -> bool {
+        now_ms >= self.expires_at_unix_ms
+    }
+
+    pub fn is_revoked(&self) -> bool {
+        self.revoked_at_unix_ms.is_some()
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum ControlError {
     #[error("control store I/O failed: {0}")]
@@ -224,6 +298,16 @@ pub enum ControlError {
     EnrollmentCapabilityNotGranted(String),
     #[error("job `{0}` already exists with a different intent")]
     JobConflict(String),
+    #[error("job `{0}` has no durable authorization")]
+    NotAuthorized(String),
+    #[error("session `{0}` already exists with a different identity")]
+    SessionConflict(String),
+    #[error("session `{0}` was not found")]
+    SessionUnknown(String),
+    #[error("session `{0}` is revoked")]
+    SessionRevoked(String),
+    #[error("session `{0}` is expired")]
+    SessionExpired(String),
     #[error("job `{job_id}` cannot move from {from} to {to}")]
     InvalidTransition {
         job_id: String,
@@ -262,6 +346,11 @@ impl ControlError {
             Self::EnrollmentBindingMismatch => "enrollment_binding_mismatch",
             Self::EnrollmentCapabilityNotGranted(_) => "enrollment_capability_not_granted",
             Self::JobConflict(_) => "job_conflict",
+            Self::NotAuthorized(_) => "job_not_authorized",
+            Self::SessionConflict(_) => "session_conflict",
+            Self::SessionUnknown(_) => "session_unknown",
+            Self::SessionRevoked(_) => "session_revoked",
+            Self::SessionExpired(_) => "session_expired",
             Self::InvalidTransition { .. } => "invalid_transition",
             Self::InvalidOperation(_) => "invalid_operation",
             Self::InvalidOperationVersion { .. } => "unsupported_version",
@@ -308,6 +397,9 @@ struct State {
     agents: BTreeMap<(String, String), AgentRecord>,
     enrollments: BTreeMap<String, EnrollmentGrant>,
     jobs: BTreeMap<(String, String), ControlJob>,
+    authorizations: BTreeMap<(String, String), JobAuthorization>,
+    sessions: BTreeMap<String, SessionRecord>,
+    session_tokens: BTreeMap<String, String>,
 }
 
 /// File-backed control-plane store. Dropping it releases the exclusive lock.
@@ -383,6 +475,12 @@ impl ControlStore {
             .get(&(tenant_id.to_owned(), job_id.to_owned()))
     }
 
+    pub fn job_authorization(&self, tenant_id: &str, job_id: &str) -> Option<&JobAuthorization> {
+        self.state
+            .authorizations
+            .get(&(tenant_id.to_owned(), job_id.to_owned()))
+    }
+
     /// Look up an enrollment grant by its SHA-256 hash. The hash is not secret.
     pub fn enrollment_by_hash(&self, token_hash: &str) -> Option<&EnrollmentGrant> {
         self.state.enrollments.get(token_hash)
@@ -402,6 +500,18 @@ impl ControlStore {
 
     pub fn job_count(&self) -> usize {
         self.state.jobs.len()
+    }
+
+    pub fn authorization_count(&self) -> usize {
+        self.state.authorizations.len()
+    }
+
+    pub fn session(&self, session_id: &str) -> Option<&SessionRecord> {
+        self.state.sessions.get(session_id)
+    }
+
+    pub fn session_count(&self) -> usize {
+        self.state.sessions.len()
     }
 
     /// Durable jobs that have never been handed to a transport, oldest first.
@@ -710,9 +820,152 @@ impl ControlStore {
         Ok(job)
     }
 
+    /// Persist a session identity after its enrollment token was consumed.
+    ///
+    /// The session must reference an existing consumed enrollment for the same
+    /// agent and session ID. Only the resume token hash is stored. Repeating the
+    /// same registration is idempotent; a different record for the same session
+    /// ID is a conflict.
+    pub fn register_session(
+        &mut self,
+        identity: &EnrollmentIdentity,
+        session_id: &str,
+        resume_token_hash: &str,
+        expires_at_unix_ms: u64,
+        now_ms: u64,
+    ) -> Result<SessionRecord, ControlError> {
+        validate_session_id(session_id)?;
+        if !is_lower_hex_64(resume_token_hash) {
+            return Err(ControlError::InvalidField("resume_token_hash"));
+        }
+        validate_timestamp(now_ms)?;
+        if expires_at_unix_ms <= now_ms {
+            return Err(ControlError::InvalidField("expires_at_unix_ms"));
+        }
+        let record = SessionRecord {
+            tenant_id: identity.tenant_id.clone(),
+            host_id: identity.host_id.clone(),
+            environment: identity.environment.clone(),
+            agent_id: identity.agent_id.clone(),
+            session_id: session_id.to_owned(),
+            resume_token_hash: resume_token_hash.to_owned(),
+            capabilities: identity.capabilities.clone(),
+            created_at_unix_ms: now_ms,
+            expires_at_unix_ms,
+            resumed_at_unix_ms: None,
+            revoked_at_unix_ms: None,
+        };
+        validate_session_record(&record)?;
+        if let Some(existing) = self.session(session_id) {
+            if existing == &record {
+                return Ok(existing.clone());
+            }
+            return Err(ControlError::SessionConflict(session_id.to_owned()));
+        }
+        self.append(Event::SessionRegistered(record.clone()), now_ms)?;
+        Ok(record)
+    }
+
+    /// Revoke a session. Revocation is durable and idempotent; a revoked session
+    /// can no longer be resumed even if its token has not expired.
+    pub fn revoke_session(
+        &mut self,
+        tenant_id: &str,
+        session_id: &str,
+        reason_code: &str,
+        now_ms: u64,
+    ) -> Result<SessionRecord, ControlError> {
+        validate_id(tenant_id, "tenant_id").map_err(|_| ControlError::InvalidField("tenant_id"))?;
+        validate_session_id(session_id)?;
+        validate_error_code(reason_code, "reason_code")
+            .map_err(|_| ControlError::InvalidField("reason_code"))?;
+        validate_timestamp(now_ms)?;
+        let session = self
+            .session(session_id)
+            .ok_or_else(|| ControlError::SessionUnknown(session_id.to_owned()))?;
+        if session.tenant_id != tenant_id {
+            return Err(ControlError::SessionUnknown(session_id.to_owned()));
+        }
+        if session.is_revoked() {
+            return Ok(session.clone());
+        }
+        if now_ms < session.created_at_unix_ms {
+            return Err(ControlError::InvalidField("revoked_at_unix_ms"));
+        }
+        self.append(
+            Event::SessionRevoked(SessionRevocation {
+                tenant_id: tenant_id.to_owned(),
+                session_id: session_id.to_owned(),
+                revoked_at_unix_ms: now_ms,
+                reason_code: reason_code.to_owned(),
+            }),
+            now_ms,
+        )?;
+        self.session(session_id)
+            .cloned()
+            .ok_or_else(|| ControlError::SessionUnknown(session_id.to_owned()))
+    }
+
+    /// Persist a signed grant (and optional approval) for an existing job.
+    ///
+    /// The grant must match the job's immutable intent. Authorizing the same job
+    /// with the same grant is idempotent; a different grant is a conflict. This
+    /// does not verify the signature: the control plane issued it, and the agent
+    /// verifies it against its trusted key before execution.
+    pub fn authorize_job(
+        &mut self,
+        grant: ExecutionGrant,
+        approval: Option<Approval>,
+        now_ms: u64,
+    ) -> Result<JobAuthorization, ControlError> {
+        validate_timestamp(now_ms)?;
+        let record = JobAuthorization {
+            tenant_id: grant.binding.tenant_id.clone(),
+            job_id: grant.binding.job_id.clone(),
+            grant,
+            approval,
+            authorized_at_unix_ms: now_ms,
+        };
+        record.validate()?;
+        let job = self
+            .job(&record.tenant_id, &record.job_id)
+            .ok_or_else(|| ControlError::NotFound {
+                kind: "job",
+                id: record.job_id.clone(),
+            })?
+            .clone();
+        if job.state != ControlJobState::Created {
+            return Err(ControlError::InvalidTransition {
+                job_id: job.job_id.clone(),
+                from: job.state,
+                to: ControlJobState::Created,
+            });
+        }
+        if record.grant.binding.host_id != job.host_id
+            || record.grant.binding.agent_id != job.agent_id
+            || record.grant.binding.operation_id != job.operation_id
+            || record.grant.binding.operation_version != job.operation_version
+            || record.grant.binding.parameter_hash != job.parameter_hash
+        {
+            return Err(ControlError::JobConflict(job.job_id.clone()));
+        }
+        if record.authorized_at_unix_ms < job.created_at_unix_ms {
+            return Err(ControlError::InvalidField("authorized_at_unix_ms"));
+        }
+        if let Some(existing) = self.job_authorization(&record.tenant_id, &record.job_id) {
+            if existing.grant == record.grant && existing.approval == record.approval {
+                return Ok(existing.clone());
+            }
+            return Err(ControlError::JobConflict(record.job_id.clone()));
+        }
+        self.append(Event::JobAuthorized(Box::new(record.clone())), now_ms)?;
+        Ok(record)
+    }
+
     /// Record that a job was handed to a transport for a specific session. The
-    /// job must already be durable in `Created`. Repeating the same dispatch is
-    /// idempotent; a different session is rejected.
+    /// job must already be durable in `Created`, and it must have a durable
+    /// authorization. Repeating the same dispatch is idempotent; a different
+    /// session is rejected.
     pub fn mark_dispatched(
         &mut self,
         tenant_id: &str,
@@ -729,6 +982,9 @@ impl ControlStore {
                 id: job_id.to_owned(),
             })?
             .clone();
+        if self.job_authorization(tenant_id, job_id).is_none() {
+            return Err(ControlError::NotAuthorized(job_id.to_owned()));
+        }
         match job.state {
             ControlJobState::Created => {}
             ControlJobState::Dispatched if job.session_id.as_deref() == Some(session_id) => {
@@ -896,7 +1152,11 @@ enum Event {
     AgentRegistered(AgentRecord),
     EnrollmentIssued(EnrollmentGrant),
     EnrollmentConsumed(EnrollmentConsumption),
+    SessionRegistered(SessionRecord),
+    SessionResumed(SessionResumption),
+    SessionRevoked(SessionRevocation),
     JobCreated(ControlJob),
+    JobAuthorized(Box<JobAuthorization>),
     JobDispatched(JobDispatch),
     JobStateChanged(JobTransition),
 }
@@ -907,6 +1167,22 @@ struct EnrollmentConsumption {
     agent_id: String,
     session_id: String,
     consumed_at_unix_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct SessionResumption {
+    session_id: String,
+    old_token_hash: String,
+    new_token_hash: String,
+    resumed_at_unix_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct SessionRevocation {
+    tenant_id: String,
+    session_id: String,
+    revoked_at_unix_ms: u64,
+    reason_code: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1021,6 +1297,97 @@ impl State {
                 }
                 Ok(())
             }
+            Event::SessionRegistered(record) => {
+                validate_session_record(record)?;
+                if let Some(existing) = self.sessions.get(&record.session_id) {
+                    if existing != record {
+                        return Err(ControlError::SessionConflict(record.session_id.clone()));
+                    }
+                    return Ok(());
+                }
+                if let Some(owner) = self.session_tokens.get(&record.resume_token_hash) {
+                    return Err(ControlError::Corrupt(format!(
+                        "session resume token already owned by {owner}"
+                    )));
+                }
+                let consumed = self.enrollments.values().any(|grant| {
+                    grant.consumed_by_session_id.as_deref() == Some(record.session_id.as_str())
+                        && grant.agent_id == record.agent_id
+                        && grant.tenant_id == record.tenant_id
+                        && grant.host_id == record.host_id
+                        && grant.environment == record.environment
+                });
+                if !consumed {
+                    return Err(ControlError::NotFound {
+                        kind: "enrollment session",
+                        id: record.session_id.clone(),
+                    });
+                }
+                let agent = self
+                    .agents
+                    .get(&(record.tenant_id.clone(), record.agent_id.clone()))
+                    .ok_or_else(|| ControlError::NotFound {
+                        kind: "agent",
+                        id: record.agent_id.clone(),
+                    })?;
+                if agent.host_id != record.host_id {
+                    return Err(ControlError::SessionConflict(record.session_id.clone()));
+                }
+                Ok(())
+            }
+            Event::SessionResumed(resumption) => {
+                validate_timestamp(resumption.resumed_at_unix_ms)?;
+                let session = self
+                    .sessions
+                    .get(&resumption.session_id)
+                    .ok_or_else(|| ControlError::SessionUnknown(resumption.session_id.clone()))?;
+                if session.resume_token_hash != resumption.old_token_hash {
+                    return Err(ControlError::SessionUnknown(resumption.session_id.clone()));
+                }
+                if session.is_revoked() {
+                    return Err(ControlError::SessionRevoked(resumption.session_id.clone()));
+                }
+                if session.is_expired(resumption.resumed_at_unix_ms) {
+                    return Err(ControlError::SessionExpired(resumption.session_id.clone()));
+                }
+                if !is_lower_hex_64(&resumption.new_token_hash) {
+                    return Err(ControlError::InvalidField("resume_token_hash"));
+                }
+                if resumption.new_token_hash == resumption.old_token_hash {
+                    return Err(ControlError::InvalidField("resume_token_hash"));
+                }
+                if self.session_tokens.contains_key(&resumption.new_token_hash) {
+                    return Err(ControlError::Corrupt(
+                        "rotated session resume token already exists".to_owned(),
+                    ));
+                }
+                if resumption.resumed_at_unix_ms < session.created_at_unix_ms {
+                    return Err(ControlError::InvalidField("resumed_at_unix_ms"));
+                }
+                Ok(())
+            }
+            Event::SessionRevoked(revocation) => {
+                validate_id(&revocation.tenant_id, "tenant_id")
+                    .map_err(|_| ControlError::InvalidField("tenant_id"))?;
+                validate_session_id(&revocation.session_id)?;
+                validate_error_code(&revocation.reason_code, "reason_code")
+                    .map_err(|_| ControlError::InvalidField("reason_code"))?;
+                validate_timestamp(revocation.revoked_at_unix_ms)?;
+                let session = self
+                    .sessions
+                    .get(&revocation.session_id)
+                    .ok_or_else(|| ControlError::SessionUnknown(revocation.session_id.clone()))?;
+                if session.tenant_id != revocation.tenant_id {
+                    return Err(ControlError::SessionUnknown(revocation.session_id.clone()));
+                }
+                if session.is_revoked() {
+                    return Ok(());
+                }
+                if revocation.revoked_at_unix_ms < session.created_at_unix_ms {
+                    return Err(ControlError::InvalidField("revoked_at_unix_ms"));
+                }
+                Ok(())
+            }
             Event::JobCreated(job) => {
                 validate_job_record(job)?;
                 if !self
@@ -1049,6 +1416,47 @@ impl State {
                     && existing != job
                 {
                     return Err(ControlError::JobConflict(job.job_id.clone()));
+                }
+                Ok(())
+            }
+            Event::JobAuthorized(authorization) => {
+                authorization.validate()?;
+                let job = self
+                    .jobs
+                    .get(&(
+                        authorization.tenant_id.clone(),
+                        authorization.job_id.clone(),
+                    ))
+                    .ok_or_else(|| ControlError::NotFound {
+                        kind: "job",
+                        id: authorization.job_id.clone(),
+                    })?;
+                if job.state != ControlJobState::Created {
+                    return Err(ControlError::InvalidTransition {
+                        job_id: authorization.job_id.clone(),
+                        from: job.state,
+                        to: ControlJobState::Created,
+                    });
+                }
+                if authorization.grant.binding.host_id != job.host_id
+                    || authorization.grant.binding.agent_id != job.agent_id
+                    || authorization.grant.binding.operation_id != job.operation_id
+                    || authorization.grant.binding.operation_version != job.operation_version
+                    || authorization.grant.binding.parameter_hash != job.parameter_hash
+                {
+                    return Err(ControlError::JobConflict(authorization.job_id.clone()));
+                }
+                if authorization.authorized_at_unix_ms < job.created_at_unix_ms {
+                    return Err(ControlError::InvalidField("authorized_at_unix_ms"));
+                }
+                if let Some(existing) = self.authorizations.get(&(
+                    authorization.tenant_id.clone(),
+                    authorization.job_id.clone(),
+                )) {
+                    if existing == authorization.as_ref() {
+                        return Ok(());
+                    }
+                    return Err(ControlError::JobConflict(authorization.job_id.clone()));
                 }
                 Ok(())
             }
@@ -1158,9 +1566,40 @@ impl State {
                 grant.consumed_at_unix_ms = Some(consumption.consumed_at_unix_ms);
                 grant.consumed_by_session_id = Some(consumption.session_id.clone());
             }
+            Event::SessionRegistered(record) => {
+                self.session_tokens
+                    .insert(record.resume_token_hash.clone(), record.session_id.clone());
+                self.sessions
+                    .insert(record.session_id.clone(), record.clone());
+            }
+            Event::SessionResumed(resumption) => {
+                if let Some(session) = self.sessions.get_mut(&resumption.session_id) {
+                    self.session_tokens.remove(&resumption.old_token_hash);
+                    session.resume_token_hash = resumption.new_token_hash.clone();
+                    session.resumed_at_unix_ms = Some(resumption.resumed_at_unix_ms);
+                    self.session_tokens.insert(
+                        resumption.new_token_hash.clone(),
+                        resumption.session_id.clone(),
+                    );
+                }
+            }
+            Event::SessionRevoked(revocation) => {
+                if let Some(session) = self.sessions.get_mut(&revocation.session_id) {
+                    session.revoked_at_unix_ms = Some(revocation.revoked_at_unix_ms);
+                }
+            }
             Event::JobCreated(job) => {
                 self.jobs
                     .insert((job.tenant_id.clone(), job.job_id.clone()), job.clone());
+            }
+            Event::JobAuthorized(authorization) => {
+                self.authorizations.insert(
+                    (
+                        authorization.tenant_id.clone(),
+                        authorization.job_id.clone(),
+                    ),
+                    authorization.as_ref().clone(),
+                );
             }
             Event::JobDispatched(dispatch) => {
                 let job = self
@@ -1189,6 +1628,41 @@ impl State {
         }
         Ok(())
     }
+}
+
+fn validate_session_record(record: &SessionRecord) -> Result<(), ControlError> {
+    validate_id(&record.tenant_id, "tenant_id")
+        .map_err(|_| ControlError::InvalidField("tenant_id"))?;
+    validate_id(&record.host_id, "host_id").map_err(|_| ControlError::InvalidField("host_id"))?;
+    validate_id(&record.environment, "environment")
+        .map_err(|_| ControlError::InvalidField("environment"))?;
+    validate_id(&record.agent_id, "agent_id")
+        .map_err(|_| ControlError::InvalidField("agent_id"))?;
+    validate_session_id(&record.session_id)?;
+    if !is_lower_hex_64(&record.resume_token_hash) {
+        return Err(ControlError::InvalidField("resume_token_hash"));
+    }
+    validate_capability_set(&record.capabilities)?;
+    if record.capabilities.is_empty() {
+        return Err(ControlError::InvalidField("capabilities"));
+    }
+    validate_timestamp(record.created_at_unix_ms)?;
+    if record.expires_at_unix_ms <= record.created_at_unix_ms {
+        return Err(ControlError::InvalidField("expires_at_unix_ms"));
+    }
+    if let Some(resumed_at) = record.resumed_at_unix_ms {
+        validate_timestamp(resumed_at)?;
+        if resumed_at < record.created_at_unix_ms {
+            return Err(ControlError::InvalidField("resumed_at_unix_ms"));
+        }
+    }
+    if let Some(revoked_at) = record.revoked_at_unix_ms {
+        validate_timestamp(revoked_at)?;
+        if revoked_at < record.created_at_unix_ms {
+            return Err(ControlError::InvalidField("revoked_at_unix_ms"));
+        }
+    }
+    Ok(())
 }
 
 fn validate_host_record(record: &HostRecord) -> Result<(), ControlError> {
@@ -1460,6 +1934,80 @@ fn sha256_hex(bytes: &[u8]) -> String {
     output
 }
 
+impl SessionResumer for ControlStore {
+    fn resume(
+        &mut self,
+        token: &str,
+        session_id: &str,
+        new_token_hash: &str,
+        binding: &EnrollmentBinding,
+        now_ms: u64,
+    ) -> Result<SessionResumeIdentity, SessionResumeError> {
+        binding
+            .validate()
+            .map_err(|_| SessionResumeError::BindingMismatch)?;
+        if !session_token_is_well_formed(token) {
+            return Err(SessionResumeError::MalformedToken);
+        }
+        if !is_lower_hex_64(new_token_hash) {
+            return Err(SessionResumeError::InvalidField("resume_token_hash"));
+        }
+        if now_ms == 0 {
+            return Err(SessionResumeError::InvalidField("now_ms"));
+        }
+        let old_token_hash = hash_session_token(token);
+        let record = self
+            .state
+            .session_tokens
+            .get(&old_token_hash)
+            .and_then(|id| self.state.sessions.get(id))
+            .cloned()
+            .ok_or(SessionResumeError::UnknownToken)?;
+        if record.session_id != session_id {
+            return Err(SessionResumeError::UnknownToken);
+        }
+        if record.is_revoked() {
+            return Err(SessionResumeError::Revoked);
+        }
+        if record.is_expired(now_ms) {
+            return Err(SessionResumeError::Expired);
+        }
+        if record.tenant_id != binding.tenant_id
+            || record.host_id != binding.host_id
+            || record.environment != binding.environment
+            || record.agent_id != binding.agent_id
+        {
+            return Err(SessionResumeError::BindingMismatch);
+        }
+        for capability in &binding.requested_capabilities {
+            if !record.capabilities.contains(capability) {
+                return Err(SessionResumeError::BindingMismatch);
+            }
+        }
+        if new_token_hash == old_token_hash {
+            return Err(SessionResumeError::InvalidField("resume_token_hash"));
+        }
+        self.append(
+            Event::SessionResumed(SessionResumption {
+                session_id: record.session_id.clone(),
+                old_token_hash,
+                new_token_hash: new_token_hash.to_owned(),
+                resumed_at_unix_ms: now_ms,
+            }),
+            now_ms,
+        )
+        .map_err(|_| SessionResumeError::Unavailable)?;
+        Ok(SessionResumeIdentity {
+            tenant_id: record.tenant_id,
+            host_id: record.host_id,
+            environment: record.environment,
+            agent_id: record.agent_id,
+            capabilities: record.capabilities,
+            expires_at_unix_ms: record.expires_at_unix_ms,
+        })
+    }
+}
+
 fn replay(file: &File) -> Result<(State, u64, Option<u64>), ControlError> {
     let mut reader = BufReader::new(file.try_clone()?);
     let mut state = State::default();
@@ -1593,6 +2141,10 @@ mod tests {
     use std::time::{SystemTime, UNIX_EPOCH};
 
     use super::*;
+    use agent_authorization::{
+        Approval, Authorizer, GrantIssuer, PolicyEffect, PolicyRule, PolicySet,
+    };
+    use agent_enrollment::generate_session_token;
 
     static NEXT_DIR: AtomicU64 = AtomicU64::new(0);
 
@@ -1685,6 +2237,54 @@ mod tests {
                 NOW + 10,
             )
             .expect("job")
+    }
+
+    fn authorization_material(
+        store: &ControlStore,
+        tenant: &str,
+        job_id: &str,
+        now_ms: u64,
+    ) -> (ExecutionGrant, Option<Approval>) {
+        let job = store.job(tenant, job_id).expect("job").clone();
+        let request = agent_authorization::AuthorizationRequest::new(
+            job.tenant_id.clone(),
+            job.host_id.clone(),
+            "prod",
+            job.agent_id.clone(),
+            job.job_id.clone(),
+            job.operation_id.clone(),
+            job.operation_version,
+            job.parameter_hash.clone(),
+            1,
+        )
+        .expect("authorization request");
+        let policy = PolicySet::new(
+            1,
+            vec![
+                PolicyRule::new(
+                    tenant,
+                    "prod",
+                    job.operation_id.clone(),
+                    job.operation_version,
+                    PolicyEffect::Allow,
+                )
+                .expect("rule"),
+            ],
+        )
+        .expect("policy");
+        let issuer = GrantIssuer::from_seed("key-1", [9u8; 32]).expect("issuer");
+        let authorizer = Authorizer::new(policy, issuer);
+        let grant = authorizer
+            .authorize(&request, None, now_ms, 60_000)
+            .expect("grant");
+        (grant, None)
+    }
+
+    fn authorize(store: &mut ControlStore, tenant: &str, job_id: &str, now_ms: u64) {
+        let (grant, approval) = authorization_material(store, tenant, job_id, now_ms);
+        store
+            .authorize_job(grant, approval, now_ms)
+            .expect("authorize job");
     }
 
     #[test]
@@ -2025,6 +2625,8 @@ mod tests {
         assert_eq!(pending.len(), 1);
         assert_eq!(pending[0].job_id, "job-1");
 
+        authorize(&mut store, "tenant-a", "job-1", NOW + 20);
+
         let dispatched = store
             .mark_dispatched("tenant-a", "job-1", "ses_1", NOW + 20)
             .expect("dispatch");
@@ -2126,6 +2728,9 @@ mod tests {
             .expect_err("result before dispatch");
         assert!(matches!(early, ControlError::InvalidTransition { .. }));
 
+        authorize(&mut store, "tenant-a", "job-ok", NOW + 20);
+        authorize(&mut store, "tenant-a", "job-timeout", NOW + 20);
+        authorize(&mut store, "tenant-a", "job-denied", NOW + 20);
         store
             .mark_dispatched("tenant-a", "job-ok", "ses_1", NOW + 20)
             .expect("dispatch");
@@ -2224,6 +2829,8 @@ mod tests {
             .expect("cancel created");
         assert_eq!(cancelled.state, ControlJobState::Cancelled);
 
+        authorize(&mut store, "tenant-a", "job-2", NOW + 20);
+        authorize(&mut store, "tenant-a", "job-3", NOW + 20);
         store
             .mark_dispatched("tenant-a", "job-2", "ses_1", NOW + 20)
             .expect("dispatch");
@@ -2424,5 +3031,323 @@ mod tests {
             "tenant-b"
         );
         assert_eq!(store.host("tenant-c", "host-1"), None);
+    }
+
+    #[test]
+    fn dispatch_requires_a_persisted_authorization() {
+        let dir = TempDir::new();
+        let mut store = ControlStore::open(dir.store_path()).expect("open");
+        seed(&mut store);
+        create_job(&mut store, "tenant-a", "job-1");
+
+        let error = store
+            .mark_dispatched("tenant-a", "job-1", "ses_1", NOW + 20)
+            .expect_err("no authorization");
+        assert!(matches!(error, ControlError::NotAuthorized(_)));
+        assert_eq!(
+            store.job("tenant-a", "job-1").expect("job").state,
+            ControlJobState::Created
+        );
+    }
+
+    #[test]
+    fn authorization_is_durable_idempotent_and_conflict_checked() {
+        let dir = TempDir::new();
+        let path = dir.store_path();
+        {
+            let mut store = ControlStore::open(&path).expect("open");
+            seed(&mut store);
+            create_job(&mut store, "tenant-a", "job-1");
+            let (grant, approval) = authorization_material(&store, "tenant-a", "job-1", NOW + 20);
+            let first = store
+                .authorize_job(grant.clone(), approval.clone(), NOW + 20)
+                .expect("authorize");
+            let second = store
+                .authorize_job(grant.clone(), approval, NOW + 21)
+                .expect("idempotent authorize");
+            assert_eq!(first, second);
+            assert_eq!(store.authorization_count(), 1);
+
+            let (other, _) = authorization_material(&store, "tenant-a", "job-1", NOW + 22);
+            let error = store
+                .authorize_job(other, None, NOW + 22)
+                .expect_err("conflicting grant");
+            assert!(matches!(error, ControlError::JobConflict(_)));
+        }
+
+        let mut store = ControlStore::open(&path).expect("reopen");
+        assert_eq!(store.authorization_count(), 1);
+        store
+            .mark_dispatched("tenant-a", "job-1", "ses_1", NOW + 30)
+            .expect("dispatch after reopen");
+        assert_eq!(
+            store.job("tenant-a", "job-1").expect("job").state,
+            ControlJobState::Dispatched
+        );
+    }
+
+    #[test]
+    fn authorization_must_match_the_job_intent() {
+        let dir = TempDir::new();
+        let mut store = ControlStore::open(dir.store_path()).expect("open");
+        seed(&mut store);
+        create_job(&mut store, "tenant-a", "job-1");
+        let (mut grant, _) = authorization_material(&store, "tenant-a", "job-1", NOW + 20);
+        grant.binding.job_id = "job-2".to_owned();
+        let error = store
+            .authorize_job(grant, None, NOW + 20)
+            .expect_err("wrong job");
+        assert!(matches!(error, ControlError::NotFound { kind: "job", .. }));
+    }
+
+    fn consume(store: &mut ControlStore, secret: &str, session_id: &str) -> EnrollmentIdentity {
+        store
+            .consume_enrollment(
+                secret,
+                &binding(
+                    "tenant-a",
+                    "host-1",
+                    "prod",
+                    "agent-1",
+                    &["host.uptime.inspect"],
+                ),
+                session_id,
+                NOW + 2,
+            )
+            .expect("consume")
+    }
+
+    fn session_register(
+        store: &mut ControlStore,
+        identity: &EnrollmentIdentity,
+        session_id: &str,
+        token: &str,
+        now_ms: u64,
+    ) -> SessionRecord {
+        store
+            .register_session(
+                identity,
+                session_id,
+                &hash_session_token(token),
+                NOW + 300_000,
+                now_ms,
+            )
+            .expect("session")
+    }
+
+    #[test]
+    fn session_registration_requires_consumption_and_survives_reopen() {
+        let dir = TempDir::new();
+        let path = dir.store_path();
+        let secret;
+        let token = generate_session_token().expect("token");
+        {
+            let mut store = ControlStore::open(&path).expect("open");
+            seed(&mut store);
+            let issued = issue(&mut store);
+            secret = issued.expose_secret().to_owned();
+            let identity = consume(&mut store, &secret, "ses_1");
+            let record = session_register(&mut store, &identity, "ses_1", &token, NOW + 3);
+            assert_eq!(record.agent_id, "agent-1");
+            assert_eq!(store.session_count(), 1);
+        }
+
+        let raw = std::fs::read_to_string(&path).expect("read log");
+        assert!(raw.contains(&hash_session_token(&token)));
+        assert!(!raw.contains(&token));
+        assert!(!raw.contains("sres_"));
+
+        let mut store = ControlStore::open(&path).expect("reopen");
+        let record = store.session("ses_1").expect("session");
+        assert_eq!(record.resume_token_hash, hash_session_token(&token));
+        assert!(!record.is_revoked());
+
+        let new_token = generate_session_token().expect("new token");
+        let identity = SessionResumer::resume(
+            &mut store,
+            &token,
+            "ses_1",
+            &hash_session_token(&new_token),
+            &binding(
+                "tenant-a",
+                "host-1",
+                "prod",
+                "agent-1",
+                &["host.uptime.inspect"],
+            ),
+            NOW + 4,
+        )
+        .expect("resume");
+        assert_eq!(identity.expires_at_unix_ms, NOW + 300_000);
+        assert_eq!(
+            store.session("ses_1").expect("session").resume_token_hash,
+            hash_session_token(&new_token)
+        );
+
+        let replay = SessionResumer::resume(
+            &mut store,
+            &token,
+            "ses_1",
+            &hash_session_token(&generate_session_token().expect("third")),
+            &binding(
+                "tenant-a",
+                "host-1",
+                "prod",
+                "agent-1",
+                &["host.uptime.inspect"],
+            ),
+            NOW + 5,
+        )
+        .expect_err("old token rotated");
+        assert!(matches!(replay, SessionResumeError::UnknownToken));
+
+        let resumed = SessionResumer::resume(
+            &mut store,
+            &new_token,
+            "ses_1",
+            &hash_session_token(&generate_session_token().expect("fourth")),
+            &binding(
+                "tenant-a",
+                "host-1",
+                "prod",
+                "agent-1",
+                &["host.uptime.inspect"],
+            ),
+            NOW + 6,
+        )
+        .expect("rotated token works");
+        assert_eq!(resumed.agent_id, "agent-1".to_owned());
+    }
+
+    #[test]
+    fn session_registration_without_consumption_fails() {
+        let dir = TempDir::new();
+        let mut store = ControlStore::open(dir.store_path()).expect("open");
+        seed(&mut store);
+        let identity = EnrollmentIdentity {
+            tenant_id: "tenant-a".to_owned(),
+            host_id: "host-1".to_owned(),
+            environment: "prod".to_owned(),
+            agent_id: "agent-1".to_owned(),
+            capabilities: capabilities(&["host.uptime.inspect"]),
+        };
+        let error = store
+            .register_session(
+                &identity,
+                "ses_1",
+                &hash_session_token(&generate_session_token().expect("token")),
+                NOW + 300_000,
+                NOW + 2,
+            )
+            .expect_err("no consumption");
+        assert!(matches!(
+            error,
+            ControlError::NotFound {
+                kind: "enrollment session",
+                ..
+            }
+        ));
+        assert_eq!(store.session_count(), 0);
+    }
+
+    #[test]
+    fn revoked_and_expired_sessions_cannot_resume() {
+        let dir = TempDir::new();
+        let mut store = ControlStore::open(dir.store_path()).expect("open");
+        seed(&mut store);
+        let issued = issue(&mut store);
+        let secret = issued.expose_secret().to_owned();
+        let identity = consume(&mut store, &secret, "ses_1");
+        let token = generate_session_token().expect("token");
+        session_register(&mut store, &identity, "ses_1", &token, NOW + 3);
+
+        let revoked = store
+            .revoke_session("tenant-a", "ses_1", "operator_request", NOW + 4)
+            .expect("revoke");
+        assert!(revoked.is_revoked());
+        let error = SessionResumer::resume(
+            &mut store,
+            &token,
+            "ses_1",
+            &hash_session_token(&generate_session_token().expect("new")),
+            &binding(
+                "tenant-a",
+                "host-1",
+                "prod",
+                "agent-1",
+                &["host.uptime.inspect"],
+            ),
+            NOW + 5,
+        )
+        .expect_err("revoked");
+        assert!(matches!(error, SessionResumeError::Revoked));
+
+        let issued = issue(&mut store);
+        let secret = issued.expose_secret().to_owned();
+        let identity = consume(&mut store, &secret, "ses_2");
+        let token = generate_session_token().expect("token 2");
+        session_register(&mut store, &identity, "ses_2", &token, NOW + 6);
+        let error = SessionResumer::resume(
+            &mut store,
+            &token,
+            "ses_2",
+            &hash_session_token(&generate_session_token().expect("new 2")),
+            &binding(
+                "tenant-a",
+                "host-1",
+                "prod",
+                "agent-1",
+                &["host.uptime.inspect"],
+            ),
+            NOW + 300_000,
+        )
+        .expect_err("expired");
+        assert!(matches!(error, SessionResumeError::Expired));
+    }
+
+    #[test]
+    fn session_resume_rejects_a_different_binding_and_wrong_session_id() {
+        let dir = TempDir::new();
+        let mut store = ControlStore::open(dir.store_path()).expect("open");
+        seed(&mut store);
+        let issued = issue(&mut store);
+        let secret = issued.expose_secret().to_owned();
+        let identity = consume(&mut store, &secret, "ses_1");
+        let token = generate_session_token().expect("token");
+        session_register(&mut store, &identity, "ses_1", &token, NOW + 3);
+
+        let error = SessionResumer::resume(
+            &mut store,
+            &token,
+            "ses_1",
+            &hash_session_token(&generate_session_token().expect("new")),
+            &binding(
+                "tenant-a",
+                "host-1",
+                "prod",
+                "agent-2",
+                &["host.uptime.inspect"],
+            ),
+            NOW + 4,
+        )
+        .expect_err("binding");
+        assert!(matches!(error, SessionResumeError::BindingMismatch));
+
+        let error = SessionResumer::resume(
+            &mut store,
+            &token,
+            "ses_2",
+            &hash_session_token(&generate_session_token().expect("new")),
+            &binding(
+                "tenant-a",
+                "host-1",
+                "prod",
+                "agent-1",
+                &["host.uptime.inspect"],
+            ),
+            NOW + 4,
+        )
+        .expect_err("wrong session");
+        assert!(matches!(error, SessionResumeError::UnknownToken));
     }
 }

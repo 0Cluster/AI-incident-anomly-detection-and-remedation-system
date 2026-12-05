@@ -1,12 +1,180 @@
 # Project Status
 
 **Snapshot date:** 2026-12-05
-**Current increment:** R1b — durable enrollment in the mTLS transport
-**Overall status:** R1b is implemented and tested on loopback. The transport now consumes enrollment grants through the durable `agent-control` store instead of only the in-memory authority, persists the consumed session ID, and keeps the token hash-only. It is **not a deployed control plane**. Session persistence/resume, control-store job state in the transport, certificate issuance/rotation/revocation, central policy, approval binding, signed execution grants, an outbox dispatcher, the privileged helper, and MCP remote-operation tools are **not implemented**. R1a remains verified historically as the durable store increment; Day 15 remains verified historically as the loopback mTLS transport and session slice; Day 14, Day 13, Day 12, Day 11, and Day 8 remain historical.
+**Current increment:** R1c/R1d/R2 — authorization and outbox, session resume,
+certificate lifecycle, helper protocol, and redaction
+**Overall status:** R1c, R1d, and the library parts of R2 are implemented and
+tested locally. The workspace now has central exact-match policy, bound
+approvals, Ed25519 signed execution grants, a local gate, durable authorization,
+an authorized-only outbox, a control-plane facade, durable session
+registration/resume with rotating hashed tokens, a CA-side certificate
+lifecycle library, a typed Unix-socket helper protocol with a mock backend, and
+a redaction library wired into the execution core. It is **not a deployed
+control plane or a root helper**. MCP remote-operation tools (R3) are not
+implemented. The privileged helper binary, real privilege separation, durable
+certificate storage, CA key custody, CRL enforcement in the live TLS verifier,
+end-to-end TLS-1.3-only enforcement, control-plane HTTP/gRPC API, trace/log
+export, OpenTelemetry, Langfuse, and load/failure testing (R4) are **not
+implemented or not verified**. R1b, R1a, Day 15, Day 14, Day 13, Day 12, Day 11,
+and Day 8 sections remain historical.
 
-This file separates what was actually verified from what is planned or unverified. Do not read a planned feature as implemented. The R1b tests were run on 2026-12-05. The R1a, Day 15, Day 14, Day 13, Day 12, Day 11, and Day 8 tests and smokes remain historical and unchanged below.
+This file separates what was actually verified from what is planned or
+unverified. Do not read a planned or partial feature as fully implemented. The
+current workspace tests were run on 2026-12-05. Historical sections below keep
+their original snapshots and counts.
 
-## R1b (current)
+## Current: R1c/R1d/R2 (2026-12-05)
+
+### Verification environment
+
+```text
+Rust 1.99.0
+Cargo 1.99.0
+Linux
+Loopback TLS, a local Unix-domain socket, and temporary files only
+No external service, root privilege, hosted credential, or benchmark used
+```
+
+### Commands and results
+
+```bash
+cd remote-agent
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+```
+
+Observed:
+
+```text
+cargo fmt --check: PASS
+cargo clippy -D warnings: PASS
+cargo test --workspace: 170 passed, 0 failed
+```
+
+Test groups:
+
+```text
+authorization 14
+contracts 7
+control 23
+control-plane 6
+core 10
+diagnostics 8
+enrollment 10
+gate 6
+helper 7
+journal 15
+outbox 4
+pki 5
+policy 6
+protocol 4
+redaction 10
+session 20
+transport 10
+CLI 5
+```
+
+### R1c — authorization, grants, and outbox
+
+Implemented and tested:
+
+- versioned exact-match `PolicySet`; zero matches deny, duplicate rules fail;
+- `Approval` bound to tenant, host, environment, agent, job, operation,
+  version, parameter hash, policy version, playbook version, expiry, and nonce;
+- Ed25519 `ExecutionGrant` issuance and verification with a trusted key,
+  binding equality, bounded TTL, clock skew, and nonce replay cache;
+- `agent-gate` verifies the grant and canonical parameter hash before the
+  bounded runtime is called; local policy still runs and cannot be widened;
+- `agent-control` persists `JobAuthorization`; dispatch without one returns
+  `job_not_authorized`;
+- `agent-outbox` dispatches only authorized, never-dispatched jobs, records
+  dispatch before the transport call, and reports `NotDelivered` versus
+  `UnknownOutcome` without retrying;
+- `agent-control-plane` resolves the host environment from the store, evaluates
+  policy, issues the grant, persists the job and authorization, and delegates
+  dispatch to the outbox.
+
+Not implemented:
+
+- HTTP/gRPC control-plane API, tenant authentication, or an operator UI;
+- signing-key custody/rotation and an audit log with tamper evidence;
+- live outbox integration with `agent-transport`;
+- reconciliation of an uncertain send;
+- invoking `agent-gate` from the `node-agent` CLI;
+- multi-tenant isolation stronger than logical keys in one file.
+
+Details: [docs/architecture/r1c-authorization-grants-outbox.md](docs/architecture/r1c-authorization-grants-outbox.md).
+
+### R1d — durable session resume
+
+Implemented and tested:
+
+- additive `ResumeHello` and `ServerHello.session_resume_token`/`resumed`;
+- `SessionRecord` persisted with only the SHA-256 hash of a rotating
+  `sres_` token;
+- registration requires a consumed enrollment for the same binding;
+- resume rotates the token, records the resume, and rejects unknown, replayed,
+  malformed, expired, revoked, and binding-mismatched requests;
+- memory enrollment mode returns `session_resume_unavailable`;
+- `ReconnectBackoff` is bounded and exhausts;
+- loopback mTLS tests cover resume, rotation, replay rejection, and the rotated
+  token.
+
+Not implemented:
+
+- distributed session ownership/fencing across control-plane processes;
+- certificate-bound session identity;
+- session TTL indexing or a separate session store;
+- jitter, rate limiting, or reconnect-storm testing;
+- non-blocking durable writes on the async connection task.
+
+Details: [docs/architecture/r1d-session-resume.md](docs/architecture/r1d-session-resume.md).
+
+### R2 — certificate lifecycle, helper boundary, and redaction
+
+Implemented and tested:
+
+- `agent-pki`: CA generate/load, leaf issuance, rotation with old-serial
+  revocation, idempotent revocation, signed CRL generation, and a TLS-1.3-only
+  server-config builder that requires a client certificate;
+- `agent-helper`: bounded length-prefixed JSON frames over a Unix socket,
+  `SO_PEERCRED` peer-UID check, server-side grant/parameter verification,
+  typed backend and verification hook, and a secret-free audit summary;
+- `agent-redaction`: deterministic text and JSON redaction of private keys,
+  bearer credentials, sensitive key/value pairs, common token prefixes, and
+  JWTs, with an oversized-input fail-closed replacement;
+- `agent-core` redacts collected diagnostics before the output bound and before
+  they can reach a result payload, prompt, trace, or log.
+
+Not implemented or not verified:
+
+- durable certificate records, CA key custody, EST/ACME, CRL/OCSP enforcement
+  in the live transport, or certificate-to-agent identity binding;
+- a real root/setuid helper, privilege separation, sandbox profile, socket
+  activation, or durable helper audit sink;
+- TLS-1.3-only enforcement in the actual `agent-transport` configuration;
+- redaction in exported telemetry, entropy detection, or fuzzing;
+- MCP gateway remote-operation tools (R3);
+- OpenTelemetry, Langfuse, load/failure tests, or benchmarks (R4).
+
+Details: [docs/architecture/r2-certificates-helper-redaction.md](docs/architecture/r2-certificates-helper-redaction.md).
+
+### Explicitly not measured
+
+- Throughput, latency, disk growth, long-running journal/control-store
+  stability, crash injection, or multi-process lock contention.
+- Live Kafka/MySQL/host diagnostics, hosted planner/judge/LLM calls, or any
+  external service.
+- Real root privilege separation or a deployed helper.
+
+## R1b (historical, Done)
+
+> Historical note: later increments added session resume, central policy,
+> approvals, signed grants, an outbox, certificate libraries, a helper protocol,
+> and redaction. Statements below that those features were not implemented
+> describe the R1b snapshot only; see the current section and the R1c/R1d/R2
+> documents.
 
 ### What changed
 

@@ -38,10 +38,10 @@ days:
 
 | Phase | Scope | Status |
 |---|---|---|
-| R1 | Control plane, host/agent registry, durable jobs, central policy, approval binding, signed execution grants | **Partially implemented (R1a/R1b)**: durable host/agent/enrollment/job state and durable transport enrollment; session resume, control-store job wiring, policy, approvals, grants, and outbox dispatcher planned |
-| R2 | Separate privileged helper, Unix-domain socket, local grant validation, post-execution verification | Planned |
+| R1 | Control plane, host/agent registry, durable jobs, central policy, approval binding, signed execution grants | **Implemented as libraries (R1a–R1d)**: durable host/agent/enrollment/job/session state, durable transport enrollment, central policy, bound approvals, Ed25519 grants, local gate, durable authorization, outbox, control-plane facade, session resume. No HTTP/gRPC API or live outbox-to-transport dispatch |
+| R2 | Separate privileged helper, Unix-domain socket, local grant validation, post-execution verification | **Partially implemented**: CA-side certificate lifecycle, typed Unix-socket helper protocol with grant validation and a mock backend, and redaction. No installed root helper, privilege separation, durable certificate records, or TLS-1.3 enforcement in the live transport |
 | R3 | MCP gateway remote-diagnostic tools and proposal/approval/remediation flow | Planned |
-| R4 | OpenTelemetry, Langfuse, production redaction, load/failure tests, end-to-end review | Planned |
+| R4 | OpenTelemetry, Langfuse, production redaction, load/failure tests, end-to-end review | **Partially implemented**: redaction library wired into the execution core. No trace/log export, OpenTelemetry, Langfuse, benchmarks, or load/failure tests |
 
 ## Remote operations track
 
@@ -62,14 +62,80 @@ Current state by boundary:
 | Durable job journal and `UNKNOWN_OUTCOME` handling | Implemented Day 14 |
 | Versioned agent Protobuf, gRPC bidi stream, mTLS, single-use enrollment | Implemented Day 15 as a library and loopback test; no deployed control plane |
 | Durable control-plane state: hosts, agents, enrollment hashes, jobs | Implemented R1a as a local append-only library |
-| Durable enrollment consumed by the mTLS transport | Implemented R1b on loopback; session resume and control-store job wiring not implemented |
-| Reconnection/resume, certificate issuance, rotation, revocation | Not implemented |
-| Privileged helper and signed-grant validation | Not implemented |
-| Central policy, approvals, grants, audit | Not implemented; R1a/R1b record durable enrollment and job state only |
+| Durable enrollment consumed by the mTLS transport | Implemented R1b on loopback |
+| Session registration, rotating resume token, revocation, bounded backoff | Implemented R1d on loopback; no distributed session ownership |
+| Central policy, bound approvals, Ed25519 grants, local gate | Implemented R1c as libraries and tests; not exposed through an API |
+| Durable authorization, authorized-only outbox, control-plane facade | Implemented R1c; outbox transport is mock/synchronous, not live gRPC |
+| Certificate issuance/rotation/revocation/CRL | Implemented R2 as an in-memory CA-side library; not durable, not enforced by the live TLS verifier |
+| Privileged helper and signed-grant validation | Typed Unix-socket protocol and local grant check implemented R2 with a mock backend; real root helper not installed |
+| Production redaction | Implemented as a library and wired into the execution core; not wired to trace/log exporters |
 | MCP gateway for remote operations | Not implemented |
-| OpenTelemetry, Langfuse, production redaction | Not implemented |
+| OpenTelemetry, Langfuse, load/failure tests | Not implemented |
 
-## Current post-capstone increment: R1b durable enrollment in the transport (Done)
+## Current post-capstone increments: R1c, R1d, and R2 libraries (Done)
+
+R1c adds the authorization boundary and outbox:
+
+- exact-match, versioned central policy; zero matches deny and duplicate rules
+  fail;
+- approvals bound to tenant, host, environment, agent, job, operation, version,
+  parameter hash, policy version, playbook version, expiry, and nonce;
+- Ed25519-signed execution grants with bounded TTL, clock skew, and nonce
+  replay protection;
+- `agent-gate` verifies the grant and canonical parameter hash before the
+  bounded runtime, without widening local policy;
+- `agent-control` persists authorization and refuses dispatch without it;
+- `agent-outbox` dispatches only authorized, never-dispatched jobs, records
+  dispatch before the send, and never retries an uncertain send;
+- `agent-control-plane` composes store, authorizer, and outbox and resolves the
+  environment from the registered host.
+
+R1d adds durable session resume:
+
+- `ResumeHello` and `ServerHello.session_resume_token`/`resumed` in `agent.v1`;
+- `SessionRecord` with only the hash of a rotating `sres_` token;
+- session registration requires a consumed enrollment for the same binding;
+- resume rotates the token and rejects unknown, replayed, malformed, expired,
+  revoked, and mismatched requests;
+- bounded `ReconnectBackoff`;
+- real mTLS loopback tests prove resume, rotation, replay rejection, and
+  memory-mode unavailability.
+
+R2 adds library slices:
+
+- CA-side certificate issuance, rotation, revocation, CRL, and a TLS-1.3-only
+  server-config builder;
+- a typed Unix-domain-socket helper protocol with `SO_PEERCRED`, server-side
+  grant and canonical-parameter verification, a verification hook, and a
+  secret-free audit summary;
+- deterministic text/JSON redaction wired into the execution core before the
+  output bound.
+
+Evidence:
+
+- `cargo fmt --all -- --check`: PASS.
+- `cargo clippy --workspace --all-targets -- -D warnings`: PASS.
+- `cargo test --workspace`: **170 passed, 0 failed**.
+- Groups: authorization 14, contracts 7, control 23, control-plane 6, core 10,
+  diagnostics 8, enrollment 10, gate 6, helper 7, journal 15, outbox 4, pki 5,
+  policy 6, protocol 4, redaction 10, session 20, transport 10, CLI 5.
+
+Not implemented: HTTP/gRPC control-plane API, live outbox-to-transport
+dispatch, reconciliation UI, signing-key custody/rotation, durable certificate
+records, CA key custody, CRL/OCSP enforcement in the transport, end-to-end
+TLS-1.3-only pinning, a real root helper and privilege separation, MCP
+remote-operation tools, OpenTelemetry/Langfuse, benchmarks, and load/failure
+tests. Details are in
+[docs/architecture/r1c-authorization-grants-outbox.md](docs/architecture/r1c-authorization-grants-outbox.md),
+[docs/architecture/r1d-session-resume.md](docs/architecture/r1d-session-resume.md),
+and
+[docs/architecture/r2-certificates-helper-redaction.md](docs/architecture/r2-certificates-helper-redaction.md).
+
+## R1b durable enrollment in the transport (historical, Done)
+
+> Historical snapshot. Later increments added session resume, policy,
+> approvals, grants, an outbox, certificate libraries, a helper protocol, and
+> redaction. The "not implemented" list below describes R1b only.
 
 R1b connects the R1a control store to the mTLS transport. Enrollment is now
 authority-agnostic: `AgentSession` consumes through an `EnrollmentConsumer`

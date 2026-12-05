@@ -26,7 +26,11 @@ prohibition. Day 15 added versioned Protobuf contracts, single-use hashed enroll
 session heartbeats, mTLS gRPC streaming, and journal-wired assignment. The R1a
 post-capstone increment added a durable, tenant-scoped control-plane store for
 hosts, agents, enrollment hashes, and jobs. R1b wired durable enrollment into the
-mTLS transport through an `EnrollmentConsumer` boundary.
+mTLS transport through an `EnrollmentConsumer` boundary. R1c added central
+policy, bound approvals, Ed25519 grants, a local gate, durable authorization,
+and an authorized-only outbox. R1d added durable session resume. R2 added
+certificate lifecycle, a typed helper protocol with a mock backend, and
+redaction.
 
 ## What the platform is for
 
@@ -70,10 +74,18 @@ written to the journal before it is sent. R1a added a local durable control-plan
 store for host and agent registration, enrollment hashes, durable job intent,
 dispatch records, and terminal state. R1b made the transport consume enrollment
 through that store instead of the in-memory authority, persisting the consumed
-session ID and keeping only token hashes. Planned next: session persistence and
-resume, a single owner for job state, certificate issuance/rotation/revocation,
-central policy, approvals, signed grants, a separate privileged helper, and
-bounded concurrency.
+session ID and keeping only token hashes. R1c added exact-match central policy,
+bound approvals, Ed25519-signed execution grants, a local grant gate, durable
+job authorization, an authorized-only outbox, and a control-plane facade. R1d
+added durable session registration and resume with rotating hashed tokens and a
+bounded reconnect backoff. R2 added a CA-side certificate lifecycle library, a
+typed Unix-domain-socket helper protocol with server-side grant verification and
+a mock backend, and deterministic text/JSON redaction wired into the execution
+core. Still planned or partial: a deployed control-plane API, live
+outbox-to-transport dispatch, distributed job/session ownership, signing-key and
+CA key custody, durable certificate records, CRL enforcement in the transport,
+a real root helper and privilege separation, MCP remote-operation tools, and
+observability/load testing.
 
 The earlier Rust LSM-tree key-value engine is deferred and is not part of the
 remote-operations claims. It is intentionally not mixed into the Java ingestion
