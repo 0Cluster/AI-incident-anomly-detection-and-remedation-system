@@ -25,9 +25,12 @@ use std::sync::{Arc, Mutex};
 use agent_authorization::{Approval, AuthorizationError, GrantEnvelope};
 use agent_contracts::{JobAssignment, MAX_MESSAGE_BYTES, ResultStatus, validate_id};
 use agent_control::{ControlJob, ReconciliationResolution};
-use agent_control_plane::{
-    ControlPlane, ControlPlaneError, JobSubmission, persisted_grant_matches_job,
+use agent_control_plane::{ControlPlane, ControlPlaneError, JobSubmission};
+use agent_dispatch::{
+    DispatchError, DispatchFailurePolicy, DispatchPlan as SharedPlan, mark_dispatched,
+    prepare as prepare_dispatch, send_failure,
 };
+use agent_transport::TransportService;
 use sha2::{Digest, Sha256};
 use tonic::service::Interceptor;
 use tonic::transport::{Certificate, Identity, ServerTlsConfig};
@@ -159,6 +162,8 @@ pub enum ControlApiError {
     #[error(transparent)]
     Control(#[from] ControlPlaneError),
     #[error(transparent)]
+    Dispatch(#[from] DispatchError),
+    #[error(transparent)]
     Authorization(#[from] AuthorizationError),
     #[error(transparent)]
     Json(#[from] serde_json::Error),
@@ -170,6 +175,7 @@ impl ControlApiError {
             Self::UnsupportedVersion(_) => "api_version_unsupported",
             Self::InvalidField(field) => field,
             Self::Control(error) => error.code(),
+            Self::Dispatch(error) => error.code(),
             Self::Authorization(error) => error.code(),
             Self::Json(_) => "api_json_invalid",
         }
@@ -287,46 +293,46 @@ pub fn assignment_from_plan(
     plan: &v1::DispatchPlan,
     now_ms: u64,
 ) -> Result<JobAssignment, ControlApiError> {
-    let envelope = GrantEnvelope::from_json(&plan.authorization_json)?;
-    let binding = &envelope.grant.binding;
-    if binding.job_id != plan.job_id
-        || binding.operation_id != plan.operation_id
-        || binding.operation_version != plan.operation_version
-        || binding.parameter_hash != plan.parameter_hash
-        || binding.playbook_version != plan.playbook_version
-        || binding.expires_at_unix_ms != plan.expires_at_unix_ms
-        || binding.nonce != plan.nonce
-    {
-        return Err(ControlApiError::InvalidField("plan_binding"));
-    }
-    if now_ms >= plan.expires_at_unix_ms {
-        return Err(ControlApiError::InvalidField("plan_expired"));
-    }
-    Ok(JobAssignment {
+    let shared = SharedPlan {
         job_id: plan.job_id.clone(),
         operation_id: plan.operation_id.clone(),
         operation_version: plan.operation_version,
         parameter_hash: plan.parameter_hash.clone(),
-        arguments_json: b"{}".to_vec(),
-        issued_at_unix_ms: now_ms,
-        expires_at_unix_ms: plan.expires_at_unix_ms,
-        nonce: plan.nonce.clone(),
         playbook_version: plan.playbook_version,
         authorization_json: plan.authorization_json.clone(),
-    })
+        expires_at_unix_ms: plan.expires_at_unix_ms,
+        nonce: plan.nonce.clone(),
+    };
+    Ok(shared.assignment(now_ms)?)
 }
 
 /// Versioned control API service. Clone-free on purpose: the durable store
 /// holds an exclusive file lock and is owned by one service instance.
 pub struct ControlApi {
     control: Mutex<ControlPlane>,
+    transport: Option<TransportService>,
+    dispatch_policy: DispatchFailurePolicy,
 }
 
 impl ControlApi {
     pub fn new(control: ControlPlane) -> Self {
         Self {
             control: Mutex::new(control),
+            transport: None,
+            dispatch_policy: DispatchFailurePolicy::default(),
         }
+    }
+
+    /// Attach the mTLS transport used by the `Dispatch` RPC. Without one,
+    /// dispatch is unavailable and the API only prepares plans.
+    pub fn with_transport(mut self, transport: TransportService) -> Self {
+        self.transport = Some(transport);
+        self
+    }
+
+    pub fn with_dispatch_failure_policy(mut self, policy: DispatchFailurePolicy) -> Self {
+        self.dispatch_policy = policy;
+        self
     }
 
     pub fn into_control(self) -> ControlPlane {
@@ -455,37 +461,89 @@ impl v1::control_api_server::ControlApi for ControlApi {
         let message = request.get_ref();
         require_version(message.api_version)?;
         require_tenant(&request, &message.tenant_id)?;
-        let control = lock(&self.control)?;
-        let mut plans = Vec::new();
-        for job in control.store().pending_jobs(&message.tenant_id) {
-            let Some(authorization) = control
-                .store()
-                .job_authorization(&job.tenant_id, &job.job_id)
-            else {
-                continue;
-            };
-            if !persisted_grant_matches_job(authorization, &job) {
-                continue;
-            }
-            let binding = &authorization.grant.binding;
-            let envelope =
-                GrantEnvelope::new(authorization.grant.clone(), authorization.approval.clone())
-                    .and_then(|envelope| envelope.to_json().map(|json| (envelope, json)))
-                    .map_err(|error| ControlApiError::Authorization(error).status())?;
-            plans.push(v1::DispatchPlan {
-                job_id: job.job_id,
-                operation_id: job.operation_id,
-                operation_version: job.operation_version,
-                parameter_hash: job.parameter_hash,
-                playbook_version: binding.playbook_version,
-                authorization_json: envelope.1,
-                expires_at_unix_ms: binding.expires_at_unix_ms,
-                nonce: binding.nonce.clone(),
-            });
-        }
+        let plans = {
+            let control = lock(&self.control)?;
+            prepare_dispatch(control.store(), &message.tenant_id)
+                .map_err(|error| ControlApiError::Dispatch(error).status())?
+        };
+        let plans = plans
+            .into_iter()
+            .map(|plan| v1::DispatchPlan {
+                job_id: plan.job_id,
+                operation_id: plan.operation_id,
+                operation_version: plan.operation_version,
+                parameter_hash: plan.parameter_hash,
+                playbook_version: plan.playbook_version,
+                authorization_json: plan.authorization_json,
+                expires_at_unix_ms: plan.expires_at_unix_ms,
+                nonce: plan.nonce,
+            })
+            .collect();
         Ok(Response::new(v1::PrepareDispatchResponse {
             api_version: API_VERSION,
             plans,
+        }))
+    }
+
+    async fn dispatch(
+        &self,
+        request: Request<v1::DispatchRequest>,
+    ) -> Result<Response<v1::DispatchResponse>, Status> {
+        let message = request.get_ref();
+        require_version(message.api_version)?;
+        require_tenant(&request, &message.tenant_id)?;
+        let transport = self
+            .transport
+            .clone()
+            .ok_or_else(|| Status::failed_precondition("transport_unavailable"))?;
+        let plans = {
+            let control = lock(&self.control)?;
+            prepare_dispatch(control.store(), &message.tenant_id)
+                .map_err(|error| ControlApiError::Dispatch(error).status())?
+        };
+
+        let mut outcomes = Vec::with_capacity(plans.len());
+        for plan in plans {
+            let assignment = plan
+                .assignment(message.now_ms)
+                .map_err(|error| ControlApiError::Dispatch(error).status())?;
+            {
+                let mut control = lock(&self.control)?;
+                mark_dispatched(
+                    control.store_mut(),
+                    &message.tenant_id,
+                    &plan.job_id,
+                    &message.session_id,
+                    message.now_ms,
+                )
+                .map_err(|error| ControlApiError::Dispatch(error).status())?;
+            }
+            let status = match transport
+                .assign(&message.session_id, assignment, message.now_ms)
+                .await
+            {
+                Ok(_) => "dispatched",
+                Err(_) => {
+                    let mut control = lock(&self.control)?;
+                    let _ = send_failure(
+                        control.store_mut(),
+                        &message.tenant_id,
+                        &plan.job_id,
+                        self.dispatch_policy,
+                        message.now_ms,
+                    );
+                    "send_failed"
+                }
+            };
+            outcomes.push(v1::DispatchOutcomeView {
+                job_id: plan.job_id,
+                status: status.to_owned(),
+                uncertain: false,
+            });
+        }
+        Ok(Response::new(v1::DispatchResponse {
+            api_version: API_VERSION,
+            outcomes,
         }))
     }
 
@@ -565,6 +623,10 @@ mod tests {
         Authorizer, GrantIssuer, PolicyEffect, PolicyRule, PolicySet, TrustedKey,
     };
     use agent_control::ControlStore;
+    use agent_dispatch::DispatchFailurePolicy;
+    use agent_enrollment::EnrollmentAuthority;
+    use agent_journal::Journal;
+    use agent_transport::TransportService;
     use rcgen::{
         BasicConstraints, CertificateParams, DnType, IsCa, Issuer, KeyPair, KeyUsagePurpose,
     };
@@ -669,13 +731,28 @@ mod tests {
         v1::control_api_client::ControlApiClient<tonic::transport::Channel>,
         TrustedKey,
     ) {
+        start_api_with(store, effect, None, DispatchFailurePolicy::default()).await
+    }
+
+    async fn start_api_with(
+        store: ControlStore,
+        effect: PolicyEffect,
+        transport: Option<TransportService>,
+        policy: DispatchFailurePolicy,
+    ) -> (
+        v1::control_api_client::ControlApiClient<tonic::transport::Channel>,
+        TrustedKey,
+    ) {
         let (authorizer, trusted) = authorizer(effect);
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let address = listener.local_addr().expect("address");
-        let control = ControlPlane::from_store(store, authorizer);
+        let mut api = ControlApi::new(ControlPlane::from_store(store, authorizer))
+            .with_dispatch_failure_policy(policy);
+        if let Some(transport) = transport {
+            api = api.with_transport(transport);
+        }
         let auth = ApiAuth::new([("tenant-a", TOKEN_A), ("tenant-b", TOKEN_B)]).expect("auth");
-        let router =
-            tonic::transport::Server::builder().add_service(server(ControlApi::new(control), auth));
+        let router = tonic::transport::Server::builder().add_service(server(api, auth));
         tokio::spawn(async move {
             let _ = router
                 .serve_with_incoming(TcpListenerStream::new(listener))
@@ -1086,5 +1163,164 @@ mod tests {
                 );
             }
         }
+    }
+
+    fn transport_for_test(label: &str) -> TransportService {
+        let path = std::env::temp_dir().join(format!(
+            "agent-control-api-dispatch-{label}-{}-{}-{}",
+            std::process::id(),
+            NOW,
+            std::process::id()
+        ));
+        let journal = Journal::open(path).expect("journal");
+        TransportService::new(EnrollmentAuthority::new(), journal)
+    }
+
+    async fn submit_job(
+        client: &mut v1::control_api_client::ControlApiClient<tonic::transport::Channel>,
+        job_id: &str,
+    ) {
+        client
+            .submit(authed(
+                v1::SubmitRequest {
+                    api_version: API_VERSION,
+                    job: Some(identity(job_id)),
+                    ttl_ms: TTL,
+                    now_ms: NOW + 1,
+                    approval_json: Vec::new(),
+                },
+                TOKEN_A,
+            ))
+            .await
+            .expect("submit");
+    }
+
+    #[tokio::test]
+    async fn dispatch_rpc_uses_the_shared_coordinator_and_reconciles_failure() {
+        let dir = TempDir::new();
+        let (mut client, _) = start_api_with(
+            seeded(&dir.store_path()),
+            PolicyEffect::Allow,
+            Some(transport_for_test("default")),
+            DispatchFailurePolicy::LeaveDispatched,
+        )
+        .await;
+        submit_job(&mut client, "job-1").await;
+
+        let response = client
+            .dispatch(authed(
+                v1::DispatchRequest {
+                    api_version: API_VERSION,
+                    tenant_id: "tenant-a".to_owned(),
+                    session_id: "ses_missing".to_owned(),
+                    now_ms: NOW + 2,
+                },
+                TOKEN_A,
+            ))
+            .await
+            .expect("dispatch")
+            .into_inner();
+        assert_eq!(response.api_version, API_VERSION);
+        assert_eq!(response.outcomes.len(), 1);
+        assert_eq!(response.outcomes[0].status, "send_failed");
+        assert!(!response.outcomes[0].uncertain);
+
+        let job = client
+            .get_job(authed(
+                v1::GetJobRequest {
+                    api_version: API_VERSION,
+                    tenant_id: "tenant-a".to_owned(),
+                    job_id: "job-1".to_owned(),
+                },
+                TOKEN_A,
+            ))
+            .await
+            .expect("get job")
+            .into_inner()
+            .job
+            .expect("job");
+        assert_eq!(job.state, "dispatched");
+
+        let resolved = client
+            .reconcile(authed(
+                v1::ReconcileRequest {
+                    api_version: API_VERSION,
+                    tenant_id: "tenant-a".to_owned(),
+                    job_id: "job-1".to_owned(),
+                    resolution: "unknown_outcome".to_owned(),
+                    reason_code: "operator_unconfirmed".to_owned(),
+                    now_ms: NOW + 3,
+                },
+                TOKEN_A,
+            ))
+            .await
+            .expect("reconcile")
+            .into_inner();
+        assert_eq!(resolved.job.expect("job").state, "unknown_outcome");
+    }
+
+    #[tokio::test]
+    async fn dispatch_rpc_can_terminate_a_failed_send_automatically() {
+        let dir = TempDir::new();
+        let (mut client, _) = start_api_with(
+            seeded(&dir.store_path()),
+            PolicyEffect::Allow,
+            Some(transport_for_test("policy")),
+            DispatchFailurePolicy::MarkUnknownOutcome,
+        )
+        .await;
+        submit_job(&mut client, "job-1").await;
+
+        let response = client
+            .dispatch(authed(
+                v1::DispatchRequest {
+                    api_version: API_VERSION,
+                    tenant_id: "tenant-a".to_owned(),
+                    session_id: "ses_missing".to_owned(),
+                    now_ms: NOW + 2,
+                },
+                TOKEN_A,
+            ))
+            .await
+            .expect("dispatch")
+            .into_inner();
+        assert_eq!(response.outcomes[0].status, "send_failed");
+
+        let job = client
+            .get_job(authed(
+                v1::GetJobRequest {
+                    api_version: API_VERSION,
+                    tenant_id: "tenant-a".to_owned(),
+                    job_id: "job-1".to_owned(),
+                },
+                TOKEN_A,
+            ))
+            .await
+            .expect("get job")
+            .into_inner()
+            .job
+            .expect("job");
+        assert_eq!(job.state, "unknown_outcome");
+        assert_eq!(job.error_code, "transport_send_failed");
+    }
+
+    #[tokio::test]
+    async fn dispatch_requires_an_attached_transport() {
+        let dir = TempDir::new();
+        let (mut client, _) = start_api(seeded(&dir.store_path()), PolicyEffect::Allow).await;
+        submit_job(&mut client, "job-1").await;
+        let error = client
+            .dispatch(authed(
+                v1::DispatchRequest {
+                    api_version: API_VERSION,
+                    tenant_id: "tenant-a".to_owned(),
+                    session_id: "ses_missing".to_owned(),
+                    now_ms: NOW + 2,
+                },
+                TOKEN_A,
+            ))
+            .await
+            .expect_err("no transport");
+        assert_eq!(error.code(), tonic::Code::FailedPrecondition);
     }
 }

@@ -1,11 +1,11 @@
 # Project Status
 
 **Snapshot date:** 2026-12-05
-**Current increment:** R1c–R1g/R2 — authorization and outbox, session resume,
-authorized grants on the wire, authenticated versioned control API,
-reconciled dispatch, certificate lifecycle, helper protocol, and redaction
-**Overall status:** R1c, R1d, R1e, R1f, R1g, and the library parts of R2 are
-implemented and tested locally. The workspace now has central exact-match policy, bound
+**Current increment:** R1c–R1h/R2 — authorization and outbox, session resume,
+authorized grants on the wire, authenticated versioned control API, shared
+dispatch coordinator, certificate lifecycle, helper protocol, and redaction
+**Overall status:** R1c, R1d, R1e, R1f, R1g, R1h, and the library parts of R2
+are implemented and tested locally. The workspace now has central exact-match policy, bound
 approvals, Ed25519 signed execution grants, a local gate, durable authorization,
 an authorized-only outbox, a control-plane facade, durable session
 registration/resume with rotating hashed tokens, a CA-side certificate
@@ -28,7 +28,7 @@ unverified. Do not read a planned or partial feature as fully implemented. The
 current workspace tests were run on 2026-12-05. Historical sections below keep
 their original snapshots and counts.
 
-## Current: R1c–R1g/R2 (2026-12-05)
+## Current: R1c–R1h/R2 (2026-12-05)
 
 ### Verification environment
 
@@ -54,7 +54,7 @@ Observed:
 ```text
 cargo fmt --check: PASS
 cargo clippy -D warnings: PASS
-cargo test --workspace: 190 passed, 0 failed
+cargo test --workspace: 195 passed, 0 failed
 ```
 
 Test groups:
@@ -63,10 +63,11 @@ Test groups:
 authorization 17
 contracts 7
 control 27
-control-api 5
+control-api 8
 control-plane 6
 core 10
 diagnostics 8
+dispatch 2
 enrollment 10
 gate 11
 helper 7
@@ -110,7 +111,8 @@ Not implemented:
   R1e transport adapter is separate;
 - reconciliation of an uncertain send;
 - invoking `agent-gate` from the `node-agent` CLI;
-- a `Dispatch` RPC in the control API; dispatch remains the R1e adapter;
+- a distributed queue, leader election, or cross-process ownership; the R1h
+  coordinator is one process with one store handle;
 - multi-tenant isolation stronger than logical keys in one file.
 
 Details: [docs/architecture/r1c-authorization-grants-outbox.md](docs/architecture/r1c-authorization-grants-outbox.md).
@@ -139,6 +141,27 @@ Not implemented:
 - non-blocking durable writes on the async connection task.
 
 Details: [docs/architecture/r1d-session-resume.md](docs/architecture/r1d-session-resume.md).
+
+### R1h — shared dispatch coordinator
+
+Implemented and tested:
+
+- `agent-dispatch` owns plan preparation, `DispatchPlan::assignment`,
+  dispatch-state ordering, `DispatchFailurePolicy`, and reconciliation;
+- `agent-transport` and `agent-control-api` both call it, so their plans and
+  failure handling cannot drift;
+- the control API gained a `Dispatch` RPC that requires an attached transport
+  and applies the same no-retry failure policy;
+- `agent-control` exposes `store_mut` for coordinators that own ordering.
+
+Not implemented:
+
+- a distributed queue, leader election, lease, or cross-process job ownership;
+- a delivery receipt from the agent;
+- conflict resolution when two processes prepare the same job;
+- load, crash-injection, or multi-process testing.
+
+Details: [docs/architecture/r1h-shared-dispatch.md](docs/architecture/r1h-shared-dispatch.md).
 
 ### R1g — API authentication, mTLS, and reconciled dispatch
 

@@ -38,7 +38,7 @@ days:
 
 | Phase | Scope | Status |
 |---|---|---|
-| R1 | Control plane, host/agent registry, durable jobs, central policy, approval binding, signed execution grants | **Implemented as libraries (R1a–R1g)**: durable host/agent/enrollment/job/session state, durable transport enrollment, central policy, bound approvals, Ed25519 grants, local gate, durable authorization, outbox, control-plane facade, session resume, authorized-grant dispatch over mTLS, a tenant-authenticated versioned control API with mTLS, and explicit/policy-driven reconciliation. No production identity provider, single shared outbox, or reconciliation UI |
+| R1 | Control plane, host/agent registry, durable jobs, central policy, approval binding, signed execution grants | **Implemented as libraries (R1a–R1h)**: durable host/agent/enrollment/job/session state, durable transport enrollment, central policy, bound approvals, Ed25519 grants, local gate, durable authorization, outbox, control-plane facade, session resume, authorized-grant dispatch over mTLS, a tenant-authenticated versioned control API with mTLS, and one shared dispatch/reconciliation coordinator used by both adapters. No production identity provider, distributed queue, or reconciliation UI |
 | R2 | Separate privileged helper, Unix-domain socket, local grant validation, post-execution verification | **Partially implemented**: CA-side certificate lifecycle, typed Unix-socket helper protocol with grant validation and a mock backend, and redaction. No installed root helper, privilege separation, durable certificate records, or TLS-1.3 enforcement in the live transport |
 | R3 | MCP gateway remote-diagnostic tools and proposal/approval/remediation flow | Planned |
 | R4 | OpenTelemetry, Langfuse, production redaction, load/failure tests, end-to-end review | **Partially implemented**: redaction library wired into the execution core. No trace/log export, OpenTelemetry, Langfuse, benchmarks, or load/failure tests |
@@ -67,7 +67,7 @@ Current state by boundary:
 | Central policy, bound approvals, Ed25519 grants, local gate | Implemented R1c as libraries and tests; not exposed through an API |
 | Durable authorization, authorized-only outbox, control-plane facade | Implemented R1c; outbox transport is mock/synchronous, not live gRPC |
 | Authorized grants on the mTLS assignment path | Implemented R1e: `GrantEnvelope` in `JobAssignment`, transport adapter, verification before job journaling; no executor loop |
-| Versioned control-plane API | Implemented R1f/R1g: `control.v1` gRPC with tenant-bound bearer tokens, hashed token storage, optional mTLS, and per-RPC tenant checks; no Dispatch RPC |
+| Versioned control-plane API | Implemented R1f/R1g/R1h: `control.v1` gRPC with tenant-bound bearer tokens, hashed token storage, optional mTLS, per-RPC tenant checks, and a `Dispatch` RPC using the shared coordinator |
 | Reconciliation of an uncertain send | Implemented R1f/R1g as explicit terminal resolutions plus optional `MarkUnknownOutcome` on dispatch failure; no requeue, host probe, or UI |
 | Certificate issuance/rotation/revocation/CRL | Implemented R2 as an in-memory CA-side library; not durable, not enforced by the live TLS verifier |
 | Privileged helper and signed-grant validation | Typed Unix-socket protocol and local grant check implemented R2 with a mock backend; real root helper not installed |
@@ -75,7 +75,7 @@ Current state by boundary:
 | MCP gateway for remote operations | Not implemented |
 | OpenTelemetry, Langfuse, load/failure tests | Not implemented |
 
-## Current post-capstone increments: R1c–R1g and R2 libraries (Done)
+## Current post-capstone increments: R1c–R1h and R2 libraries (Done)
 
 R1c adds the authorization boundary and outbox:
 
@@ -141,6 +141,14 @@ R1g adds API authentication and reconciled dispatch:
   send, and `MarkUnknownOutcome` terminates failed sends with a machine
   reason code instead of retrying.
 
+R1h adds one shared dispatch coordinator:
+
+- `agent-dispatch` owns plan preparation, plan-to-assignment conversion,
+  dispatch-state ordering, failure policy, and reconciliation;
+- both `agent-transport` and `agent-control-api` call it, and the API now has a
+  `Dispatch` RPC that requires an attached transport;
+- neither adapter retries or requeues an uncertain operation.
+
 R2 adds library slices:
 
 - CA-side certificate issuance, rotation, revocation, CRL, and a TLS-1.3-only
@@ -155,14 +163,14 @@ Evidence:
 
 - `cargo fmt --all -- --check`: PASS.
 - `cargo clippy --workspace --all-targets -- -D warnings`: PASS.
-- `cargo test --workspace`: **190 passed, 0 failed**.
-- Groups: authorization 17, contracts 7, control 27, control-api 5,
-  control-plane 6, core 10, diagnostics 8, enrollment 10, gate 11, helper 7,
-  journal 15, outbox 4, pki 5, policy 6, protocol 4, redaction 10, session 20,
-  transport 13, CLI 5.
+- `cargo test --workspace`: **195 passed, 0 failed**.
+- Groups: authorization 17, contracts 7, control 27, control-api 8,
+  control-plane 6, core 10, diagnostics 8, dispatch 2, enrollment 10, gate 11,
+  helper 7, journal 15, outbox 4, pki 5, policy 6, protocol 4, redaction 10,
+  session 20, transport 13, CLI 5.
 
 Not implemented: a production identity provider, token rotation/revocation,
-CRL enforcement, a single shared outbox across adapters, an executor loop
+CRL enforcement, a distributed queue or cross-process job ownership, an executor loop
 consuming assignments through the gate, reconciliation UI, signing-key custody/rotation, durable certificate
 records, CA key custody, CRL/OCSP enforcement in the transport, end-to-end
 TLS-1.3-only pinning, a real root helper and privilege separation, MCP
@@ -173,6 +181,7 @@ tests. Details are in
 [docs/architecture/r1e-authorized-assignment-transport.md](docs/architecture/r1e-authorized-assignment-transport.md),
 [docs/architecture/r1f-control-api-reconciliation.md](docs/architecture/r1f-control-api-reconciliation.md),
 [docs/architecture/r1g-api-auth-mtls-reconciled-dispatch.md](docs/architecture/r1g-api-auth-mtls-reconciled-dispatch.md),
+[docs/architecture/r1h-shared-dispatch.md](docs/architecture/r1h-shared-dispatch.md),
 and
 [docs/architecture/r2-certificates-helper-redaction.md](docs/architecture/r2-certificates-helper-redaction.md).
 

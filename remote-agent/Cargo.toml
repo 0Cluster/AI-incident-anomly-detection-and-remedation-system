@@ -11,6 +11,7 @@ members = [
   "crates/agent-authorization",
   "crates/agent-gate",
   "crates/agent-outbox",
+  "crates/agent-dispatch",
   "crates/agent-pki",
   "crates/agent-helper",
   "crates/agent-redaction",
@@ -35,6 +36,7 @@ agent-control-api = { path = "crates/agent-control-api" }
 agent-authorization = { path = "crates/agent-authorization" }
 agent-gate = { path = "crates/agent-gate" }
 agent-outbox = { path = "crates/agent-outbox" }
+agent-dispatch = { path = "crates/agent-dispatch" }
 agent-pki = { path = "crates/agent-pki" }
 agent-helper = { path = "crates/agent-helper" }
 agent-redaction = { path = "crates/agent-redaction" }

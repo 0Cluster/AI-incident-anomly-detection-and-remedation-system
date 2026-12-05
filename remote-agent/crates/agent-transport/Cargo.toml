@@ -8,6 +8,7 @@ license.workspace = true
 agent-authorization.workspace = true
 agent-contracts.workspace = true
 agent-control.workspace = true
+agent-dispatch.workspace = true
 agent-enrollment.workspace = true
 agent-gate.workspace = true
 agent-journal.workspace = true

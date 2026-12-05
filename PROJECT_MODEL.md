@@ -85,12 +85,14 @@ mTLS dispatch adapter over the durable control store, and assignment-boundary
 verification. R1f added a versioned control API, dispatch plans from persisted
 grants, and explicit terminal reconciliation without requeue. R1g added
 tenant-bound API authentication with hashed tokens, mTLS, and failed-send
-reconciliation in the transport adapter. R2 added a CA-side certificate lifecycle library, a
+reconciliation in the transport adapter. R1h added one shared dispatch and
+reconciliation coordinator used by both the control API and transport adapter.
+R2 added a CA-side certificate lifecycle library, a
 typed Unix-domain-socket helper protocol with server-side grant verification and
 a mock backend, and deterministic text/JSON redaction wired into the execution
 core. Still planned or partial: a production identity provider, token
-rotation/revocation, and CRL enforcement, a single shared outbox across
-adapters, an executor loop consuming assignments through the
+rotation/revocation, and CRL enforcement, a distributed queue or cross-process
+job ownership, an executor loop consuming assignments through the
 gate, distributed job/session ownership, signing-key and
 CA key custody, durable certificate records, CRL enforcement in the transport,
 a real root helper and privilege separation, MCP remote-operation tools, and

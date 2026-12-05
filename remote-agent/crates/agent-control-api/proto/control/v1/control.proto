@@ -9,6 +9,7 @@ service ControlApi {
   rpc GetJob(GetJobRequest) returns (JobResponse);
   rpc PendingJobs(PendingJobsRequest) returns (PendingJobsResponse);
   rpc PrepareDispatch(PrepareDispatchRequest) returns (PrepareDispatchResponse);
+  rpc Dispatch(DispatchRequest) returns (DispatchResponse);
   rpc Reconcile(ReconcileRequest) returns (ReconcileResponse);
   rpc RecordResult(RecordResultRequest) returns (JobResponse);
   rpc Cancel(CancelRequest) returns (JobResponse);
@@ -112,6 +113,25 @@ message DispatchPlan {
 message PrepareDispatchResponse {
   uint32 api_version = 1;
   repeated DispatchPlan plans = 2;
+}
+
+message DispatchRequest {
+  uint32 api_version = 1;
+  string tenant_id = 2;
+  string session_id = 3;
+  uint64 now_ms = 4;
+}
+
+message DispatchOutcomeView {
+  string job_id = 1;
+  // dispatched | not_authorized | send_failed
+  string status = 2;
+  bool uncertain = 3;
+}
+
+message DispatchResponse {
+  uint32 api_version = 1;
+  repeated DispatchOutcomeView outcomes = 2;
 }
 
 message ReconcileRequest {

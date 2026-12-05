@@ -1,0 +1,12 @@
+[package]
+name = "agent-dispatch"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+agent-authorization.workspace = true
+agent-control.workspace = true
+agent-contracts.workspace = true
+agent-outbox.workspace = true
+thiserror.workspace = true

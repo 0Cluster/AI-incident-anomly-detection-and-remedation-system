@@ -112,6 +112,11 @@ impl ControlPlane {
         &self.store
     }
 
+    /// Mutable store access for coordinators that own dispatch ordering.
+    pub fn store_mut(&mut self) -> &mut ControlStore {
+        &mut self.store
+    }
+
     pub fn authorizer(&self) -> &Authorizer {
         &self.authorizer
     }

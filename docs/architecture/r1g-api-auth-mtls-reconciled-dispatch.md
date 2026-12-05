@@ -1,6 +1,8 @@
 # R1g — API Authentication, mTLS, and Reconciled Dispatch
 
-**Status:** Implemented and tested on loopback. The control API now has
+**Status:** Implemented and tested on loopback; this document keeps the R1g
+snapshot. R1h later moved planning, dispatch-state ordering, and failure policy
+into one shared `agent-dispatch` coordinator used by both adapters. The control API now has
 tenant-bound bearer authentication, token hashes only at rest, an optional
 mTLS server configuration, and tenant checks on every RPC. The transport
 dispatch adapter records dispatch before destination/send failures and can

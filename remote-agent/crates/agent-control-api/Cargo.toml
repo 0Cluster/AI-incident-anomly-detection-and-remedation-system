@@ -9,6 +9,8 @@ agent-authorization.workspace = true
 agent-contracts.workspace = true
 agent-control.workspace = true
 agent-control-plane.workspace = true
+agent-dispatch.workspace = true
+agent-transport.workspace = true
 prost.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
@@ -21,6 +23,8 @@ tonic-prost.workspace = true
 tonic-prost-build.workspace = true
 
 [dev-dependencies]
+agent-enrollment.workspace = true
 agent-gate.workspace = true
+agent-journal.workspace = true
 rcgen.workspace = true
 tokio-stream.workspace = true
