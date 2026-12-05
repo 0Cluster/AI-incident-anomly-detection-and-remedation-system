@@ -23,6 +23,7 @@ members = [
   "crates/agent-journal",
   "crates/agent-core",
   "apps/node-agent",
+  "apps/ops-console",
 ]
 
 [workspace.package]

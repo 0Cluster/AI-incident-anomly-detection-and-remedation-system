@@ -191,11 +191,11 @@ Evidence:
 
 - `cargo fmt --all -- --check`: PASS.
 - `cargo clippy --workspace --all-targets -- -D warnings`: PASS.
-- `cargo test --workspace`: **207 passed, 0 failed**.
+- `cargo test --workspace`: **210 passed, 0 failed**.
 - Groups: authorization 17, contracts 7, control 27, control-api 8,
   control-plane 6, core 10, diagnostics 8, dispatch 2, enrollment 10, gate 11,
   helper 7, journal 15, mcp 4, observability 3, outbox 4, pki 7, policy 6,
-  protocol 4, redaction 10, session 20, transport 16, CLI 5.
+  protocol 4, redaction 10, session 20, transport 16, CLI 5, ops-console 3.
 
 Not implemented: a production identity provider, token rotation/revocation,
 CRL enforcement, a distributed queue or cross-process job ownership, an executor loop

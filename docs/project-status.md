@@ -57,7 +57,7 @@ Observed:
 ```text
 cargo fmt --check: PASS
 cargo clippy -D warnings: PASS
-cargo test --workspace: 207 passed, 0 failed
+cargo test --workspace: 210 passed, 0 failed
 ```
 
 Test groups:
@@ -246,6 +246,13 @@ Not implemented:
 - a single outbox shared by `agent-outbox` and the transport adapter.
 
 Details: [docs/architecture/r1e-authorized-assignment-transport.md](docs/architecture/r1e-authorized-assignment-transport.md).
+
+### Operator workflow
+
+`apps/ops-console` provides bounded commands for pending jobs, dispatch plans,
+job inspection, and explicit reconciliation. The token comes from
+`CONTROL_API_TOKEN`, results are redacted, and there is no requeue command.
+Details: [docs/architecture/operator-workflow.md](docs/architecture/operator-workflow.md).
 
 ### R4 — bounded, redacted telemetry
 
