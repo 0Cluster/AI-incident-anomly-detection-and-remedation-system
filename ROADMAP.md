@@ -155,7 +155,13 @@ agent identity before a session is registered.
 
 The AI investigation workflow now implements the explicit state graph with
 typed evidence, bounded diagnostics, mandatory policy/approval/grant/execution
-boundaries, untrusted-output filtering, and redacted traces.
+boundaries, untrusted-output filtering, and redacted traces
+(`services/ai-analyst/ai_analyst/workflow.py`, 15 tests).
+
+`services/operations-service` pins the versioned Java control-plane REST
+contract with deterministic risk policy, idempotent job intent, a distinct-human
+approval boundary with exact request digests, tenant-scoped audit, and an inert
+MySQL V3 migration. It is a local facade, not wired to the Rust transport.
 
 R4 adds bounded, redacted telemetry:
 

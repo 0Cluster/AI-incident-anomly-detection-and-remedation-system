@@ -1,0 +1,156 @@
+package com.platform.operations;
+
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.datatype.jsr310.JavaTimeModule;
+import com.fasterxml.jackson.databind.PropertyNamingStrategies;
+import com.sun.net.httpserver.HttpServer;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
+import java.nio.charset.StandardCharsets;
+import java.util.Map;
+
+import static org.assertj.core.api.Assertions.assertThat;
+
+class OpsHttpApiTest {
+    private final ObjectMapper mapper = new ObjectMapper().registerModule(new JavaTimeModule())
+                .setPropertyNamingStrategy(PropertyNamingStrategies.SNAKE_CASE);
+    private OpsService service;
+    private HttpServer server;
+    private HttpClient client;
+    private String base;
+
+    @BeforeEach
+    void start() throws Exception {
+        service = new OpsService(mapper);
+        server = new OpsHttpApi(mapper, service).createServer(0);
+        server.start();
+        client = HttpClient.newHttpClient();
+        base = "http://127.0.0.1:" + server.getAddress().getPort() + "/api/v1";
+    }
+
+    @AfterEach
+    void stop() {
+        server.stop(0);
+    }
+
+    private HttpResponse<String> request(String method, String path, String tenant, String operator, String body)
+            throws Exception {
+        HttpRequest.Builder builder = HttpRequest.newBuilder(URI.create(base + path))
+                .header("Content-Type", "application/json");
+        if (tenant != null) {
+            builder.header("X-Tenant-Id", tenant);
+        }
+        if (operator != null) {
+            builder.header("X-Operator-Id", operator);
+        }
+        builder.method(method, body == null
+                ? HttpRequest.BodyPublishers.noBody()
+                : HttpRequest.BodyPublishers.ofString(body, StandardCharsets.UTF_8));
+        return client.send(builder.build(), HttpResponse.BodyHandlers.ofString());
+    }
+
+    private String jobBody(String operation, String jobSuffix, String proposer) throws Exception {
+        return mapper.writeValueAsString(Map.of(
+                "host_id", "host-1",
+                "agent_id", "agent-1",
+                "operation_id", operation,
+                "operation_version", 1,
+                "parameter_hash", "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a",
+                "playbook_version", 3,
+                "proposer", proposer));
+    }
+
+    @Test
+    void operations_and_policies_are_versioned() throws Exception {
+        JsonNode operations = mapper.readTree(request("GET", "/operations", "tenant-a", null, null).body());
+        assertThat(operations.path("operations")).hasSize(8);
+        JsonNode policies = mapper.readTree(request("GET", "/policies", "tenant-a", null, null).body());
+        assertThat(policies.path("policy_version").asText()).isEqualTo(OpsService.POLICY_VERSION);
+        JsonNode playbooks = mapper.readTree(request("GET", "/playbooks", "tenant-a", null, null).body());
+        assertThat(playbooks.path("status").asText()).isEqualTo("not_implemented");
+    }
+
+    @Test
+    void tenant_header_is_required_and_body_tenant_cannot_override_it() throws Exception {
+        assertThat(request("GET", "/jobs", null, null, null).statusCode()).isEqualTo(400);
+        assertThat(request("POST", "/jobs", "tenant-a", null,
+                "{\"tenant_id\":\"tenant-b\"}").statusCode()).isEqualTo(403);
+    }
+
+    @Test
+    void r0_submission_is_automatic_and_idempotent() throws Exception {
+        HttpResponse<String> first = request("POST", "/jobs", "tenant-a", null,
+                jobBody("host.cpu.inspect", "1", "agent-ai"));
+        assertThat(first.statusCode()).isEqualTo(201);
+        JsonNode body = mapper.readTree(first.body());
+        assertThat(body.path("job").path("state").asText()).isEqualTo("AUTHORIZED");
+        assertThat(body.path("job").path("grant_id").asText()).startsWith("grant-");
+        String jobId = body.path("job").path("job_id").asText();
+
+        HttpResponse<String> second = request("POST", "/jobs", "tenant-a", null,
+                jobBody("host.cpu.inspect", "1", "agent-ai"));
+        assertThat(mapper.readTree(second.body()).path("job").path("job_id").asText()).isEqualTo(jobId);
+        assertThat(service.jobs("tenant-a")).hasSize(1);
+    }
+
+    @Test
+    void risky_operations_require_a_distinct_human_approver_with_exact_digest() throws Exception {
+        HttpResponse<String> submitted = request("POST", "/jobs", "tenant-a", null,
+                jobBody("service.restart", "1", "agent-ai"));
+        JsonNode body = mapper.readTree(submitted.body());
+        assertThat(body.path("job").path("state").asText()).isEqualTo("AWAITING_APPROVAL");
+        assertThat(body.path("job").path("grant_id").isNull()).isTrue();
+        String jobId = body.path("job").path("job_id").asText();
+        String digest = body.path("request_digest").asText();
+
+        String approval = mapper.writeValueAsString(Map.of(
+                "approved", true, "reason", "verified", "expected_digest", digest));
+        assertThat(request("POST", "/jobs/" + jobId + "/approve", "tenant-a", "agent-ai", approval)
+                .statusCode()).isEqualTo(400);
+        assertThat(request("POST", "/jobs/" + jobId + "/approve", "tenant-a", "operator-1",
+                mapper.writeValueAsString(Map.of("approved", true, "expected_digest", "b".repeat(64))))
+                .statusCode()).isEqualTo(400);
+
+        HttpResponse<String> approved = request("POST", "/jobs/" + jobId + "/approve",
+                "tenant-a", "operator-1", approval);
+        assertThat(approved.statusCode()).isEqualTo(200);
+        JsonNode approvedBody = mapper.readTree(approved.body());
+        assertThat(approvedBody.path("state").asText()).isEqualTo("AUTHORIZED");
+        assertThat(approvedBody.path("grant_id").asText()).startsWith("grant-");
+        assertThat(service.approval("tenant-a", approvedBody.path("approval_id").asText()).approver())
+                .isEqualTo("operator-1");
+    }
+
+    @Test
+    void high_risk_operations_are_denied_without_creating_a_job() throws Exception {
+        HttpResponse<String> denied = request("POST", "/jobs", "tenant-a", null,
+                jobBody("config.apply", "1", "agent-ai"));
+        assertThat(denied.statusCode()).isEqualTo(403);
+        assertThat(mapper.readTree(denied.body()).path("error").asText()).isEqualTo("policy_denied");
+        assertThat(service.jobs("tenant-a")).isEmpty();
+    }
+
+    @Test
+    void jobs_can_be_read_and_cancelled_and_audit_is_tenant_scoped() throws Exception {
+        HttpResponse<String> submitted = request("POST", "/jobs", "tenant-a", null,
+                jobBody("host.memory.inspect", "2", "agent-ai"));
+        String jobId = mapper.readTree(submitted.body()).path("job").path("job_id").asText();
+        assertThat(request("GET", "/jobs/" + jobId, "tenant-b", null, null).statusCode()).isEqualTo(404);
+        assertThat(mapper.readTree(request("GET", "/jobs/" + jobId, "tenant-a", null, null).body())
+                .path("job").path("state").asText()).isEqualTo("AUTHORIZED");
+        assertThat(request("POST", "/jobs/" + jobId + "/cancel", "tenant-a", null,
+                "{\"reason\":\"operator_cancelled\"}").statusCode()).isEqualTo(200);
+        assertThat(mapper.readTree(request("GET", "/jobs/" + jobId, "tenant-a", null, null).body())
+                .path("job").path("state").asText()).isEqualTo("CANCELLED");
+        JsonNode audit = mapper.readTree(request("GET", "/audit", "tenant-a", null, null).body());
+        assertThat(audit.path("events")).isNotEmpty();
+        assertThat(audit.path("events").toString()).contains("grant_issued", "job_cancelled");
+    }
+}

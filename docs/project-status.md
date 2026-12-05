@@ -17,13 +17,15 @@ that sends persisted grants over mTLS and verifies them at the assignment
 boundary, a versioned control API with tenant-bound bearer authentication and
 mTLS, and explicit or policy-driven reconciliation for uncertain sends. It is
 **not a deployed control plane or a root helper**. The R3 gateway is an allowlisted stdio
-adapter, not a deployed MCP service or an approval authority. The privileged helper binary, real privilege separation, durable
-certificate storage, CA key custody, CRL enforcement in the live TLS verifier,
-end-to-end TLS-1.3-only enforcement, production identity provider or token
-revocation for the API, trace/log
-export, OpenTelemetry, Langfuse, external exporters, and production load/failure testing
-(R4) are **not implemented or not verified**; a bounded redacted recorder and
-deterministic synthetic load tests exist. R1b, R1a, Day 15, Day 14, Day 13, Day 12, Day 11,
+adapter, not a deployed MCP service or an approval authority. The privileged
+helper binary, real privilege separation, CA key custody, CRL/OCSP enforcement
+in the rustls verifier or by external peers, end-to-end TLS-1.3-only
+enforcement, production identity provider or token revocation for the API,
+trace/log export, OpenTelemetry, Langfuse, external exporters, and production
+load/failure testing (R4) are **not implemented or not verified**; durable
+certificate metadata, gRPC Open-time revocation checks, certificate-to-agent
+identity binding, a bounded redacted recorder, and deterministic synthetic load
+tests exist. R1b, R1a, Day 15, Day 14, Day 13, Day 12, Day 11,
 and Day 8 sections remain historical.
 
 This file separates what was actually verified from what is planned or
@@ -85,6 +87,7 @@ redaction 10
 session 20
 transport 16
 CLI 5
+ops-console 3
 ```
 
 ### R1c — authorization, grants, and outbox
@@ -246,6 +249,19 @@ Not implemented:
 - a single outbox shared by `agent-outbox` and the transport adapter.
 
 Details: [docs/architecture/r1e-authorized-assignment-transport.md](docs/architecture/r1e-authorized-assignment-transport.md).
+
+### Java operations REST facade
+
+`services/operations-service` is a Java 21 JDK `HttpServer` facade with a
+versioned `/api/v1` contract for operations, jobs, approvals, policies,
+playbooks, and audit. Policy is deterministic and versioned (R0 allow, R4 deny,
+R1–R3 approval). Approval requires a distinct human approver and the exact
+request digest; self-approval and stale digests are rejected. Jobs are
+idempotent by intent, audit is tenant-scoped, and `V3__create_operations.sql`
+defines normalized MySQL tables that the local facade does not yet use.
+`mvn -q test` passed **205 Java tests, 0 failures, 0 errors**, including six
+loopback HTTP tests for this service.
+Details: [docs/architecture/java-operations-rest-facade.md](docs/architecture/java-operations-rest-facade.md).
 
 ### AI investigation workflow
 

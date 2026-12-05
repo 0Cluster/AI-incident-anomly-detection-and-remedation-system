@@ -15,6 +15,7 @@
   <modules>
     <module>services/ingestion-service</module>
     <module>services/detection-engine</module>
+    <module>services/operations-service</module>
   </modules>
 
   <properties>

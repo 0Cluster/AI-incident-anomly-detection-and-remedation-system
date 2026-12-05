@@ -55,9 +55,9 @@ OpenTelemetry/Langfuse/external telemetry exporters. The earlier Rust LSM engine
 >
 > **The Day 11/12 AI analyst is a local read-only slice.** Tenant identity comes from a single configured bearer token, not a production identity provider. The default path uses deterministic hash embeddings, fixture diagnostics, and a mock LLM/planner; hosted and live adapters were not exercised without credentials or services. The original SSE analysis endpoint does not execute tools. The Day 12 investigation path exposes only three fixed read-only diagnostics and no arbitrary SQL, shell, write, restart, or deployment path. It does not remediate systems or claim production retrieval/model quality. The MCP process is single-tenant local configuration; its SQL diagnostics do not add a tenant predicate because the existing `events` table has no tenant column.
 >
-> **The Rust agent remains an unprivileged R0 diagnostics core plus local libraries, not a deployed remote agent or control plane.** R1c adds central policy, approvals, Ed25519 grants, a local gate, durable authorization, and an authorized-only outbox. R1d adds durable session resume with rotating hashed tokens. R1e adds a transport adapter that sends persisted grants over mTLS and verifies them at the assignment boundary. R1f adds a versioned, unauthenticated control API and explicit reconciliation for uncertain sends. R2 adds an in-memory CA-side certificate library, a typed helper protocol with a mock backend, and redaction.
+> **The Rust agent remains an unprivileged R0 diagnostics core plus local libraries, not a deployed remote agent or control plane.** R1c adds central policy, approvals, Ed25519 grants, a local gate, durable authorization, and an authorized-only outbox. R1d adds durable session resume with rotating hashed tokens. R1e adds a transport adapter that sends persisted grants over mTLS and verifies them at the assignment boundary. R1f adds a versioned control API and explicit reconciliation. R1g adds tenant-bound bearer authentication with hashed tokens, mTLS, and failed-send reconciliation. R1h unifies planning and reconciliation in one shared coordinator. R2/R2b add a CA-side certificate library with durable metadata and revocation checks at gRPC Open, a typed helper protocol with a mock backend, and redaction. R3 adds an allowlisted MCP gateway. R4 adds bounded redacted telemetry. The client certificate is now bound to the enrolled tenant/host/agent identity.
 >
-> There is still no production identity provider, token rotation/revocation, CRL enforcement, distributed queue or cross-process job ownership, executor loop that consumes assignments through the gate, distributed owner for job or session state, durable certificate table, CA key custody, CRL enforcement in the live verifier, certificate-bound agent identity, installed root helper, or MCP remote-operation tool. The `node-agent` CLI opens no network listener, the transport is not started in production, and the CLI does not invoke the grant gate. The agent exposes only six fixed read-only host diagnostics, accepts no arguments, and runs unprivileged. The control store and job journal are single local files with an exclusive lock; they are not distributed stores, replication layers, or cross-system transactions. rustls in the live transport negotiates TLS 1.2/1.3; the R2 TLS-1.3-only config builder is not wired to it. No performance target is claimed or measured.
+> There is still no production identity provider, token rotation/revocation, CA key custody, external CRL/OCSP enforcement, distributed queue or cross-process job ownership, executor loop that consumes assignments through the gate, installed root helper, or deployed MCP service. The `node-agent` CLI opens no network listener, the transport is not started in production, and the CLI does not invoke the grant gate. The agent exposes only six fixed read-only host diagnostics, accepts no arguments, and runs unprivileged. The control store and job journal are single local files with an exclusive lock; they are not distributed stores, replication layers, or cross-system transactions. rustls in the live transport negotiates TLS 1.2/1.3; the R2 TLS-1.3-only config builder is not wired to it. No performance target is claimed or measured.
 
 ## Current status
 
@@ -108,6 +108,26 @@ Explicitly **NOT IMPLEMENTED OR NOT VERIFIED** in the current increment:
   load/failure tests; R4 is a local bounded recorder only.
 - Throughput, latency, disk-growth, crash-injection, or long-running
   measurement.
+
+### Java operations facade and AI investigation workflow (current)
+
+- `services/operations-service` is a local JDK `HttpServer` REST facade with a
+  versioned `/api/v1` contract, deterministic risk policy, idempotent job
+  submission, a human approval boundary with separation of duties, tenant-scoped
+  audit, and an inert MySQL V3 migration. It is not connected to the Rust
+  transport and does not use MySQL at runtime.
+- `ai_analyst.workflow` implements the explicit investigation state graph with
+  typed evidence, bounded allowlisted diagnostics, mandatory
+  policy/approval/grant/execution boundaries, untrusted tool-output filtering,
+  and redacted traces. A successful command is not resolution; separate
+  verification evidence is required.
+- `mvn -q test`: **205 Java tests passed, 0 failures, 0 errors** (including 6
+  new operations-service loopback tests).
+- `uv run pytest -q -m 'not integration'`: **136 passed, 4 deselected**
+  (including 15 new workflow tests).
+- These adapters are fixtures: no hosted LLM, Qdrant, Kafka, MySQL, or root
+  privilege was used. Playbook registry, Langfuse/OTel exporters, and the full
+  Java-to-Rust wiring remain unimplemented.
 
 Full details are in
 [docs/architecture/r1c-authorization-grants-outbox.md](docs/architecture/r1c-authorization-grants-outbox.md),
@@ -1006,13 +1026,14 @@ The version increment and the epoch are deliberately separate. A new version doe
 ├── services/ingestion-service/     # Java 21 service
 │   └── src/main/resources/db/migration/
 ├── services/detection-engine/      # Flink 2.0 detection and Iceberg sink
+├── services/operations-service/    # Java 21 versioned ops REST facade and approval boundary
 ├── services/ai-analyst/            # Day 11/12 FastAPI AI analyst and investigation slice
 │   ├── ai_analyst/                 # API, retrieval, providers, quota, MCP, ReAct, evaluation
 │   ├── data/runbooks/              # Tenant-scoped local corpus
 │   ├── data/diagnostics/           # Deterministic fixture diagnostics
 │   ├── data/eval/                  # 20 RAG cases and fixture judge outputs
 │   └── tests/                      # Offline, MCP transport, and live integration tests
-├── remote-agent/                   # Day 13/14/15 and R1a–R2 Rust diagnostics, journal, control, auth, transport, PKI, helper, redaction
+├── remote-agent/                   # Day 13/14/15 and R1a–R4 Rust diagnostics, journal, control, auth, dispatch, transport, PKI, helper, MCP, telemetry
 │   ├── crates/                     # protocol, contracts, enrollment, policy, diagnostics, journal, session, control, transport, core
 │   ├── apps/node-agent/            # Offline CLI
 │   └── README.md
@@ -1046,6 +1067,9 @@ mvn clean verify
 
 # Focused Day 8 detection/lakehouse unit tests; no live dependencies.
 mvn -pl services/detection-engine test
+
+# Operations REST facade tests; loopback HTTP only, no MySQL required.
+mvn -pl services/operations-service test
 
 # Day 8 bounded Iceberg smoke and Trino verification; starts local containers.
 scripts/day8-lakehouse-smoke.sh
@@ -1166,6 +1190,7 @@ duplicate rows from two runs because the sink is append-only.
 
 - [Architecture: R2 certificates, helper boundary, and redaction](docs/architecture/r2-certificates-helper-redaction.md)
 - [Architecture: AI investigation workflow](docs/architecture/ai-investigation-workflow.md)
+- [Architecture: Java operations REST facade](docs/architecture/java-operations-rest-facade.md)
 - [Architecture: R4 bounded redacted telemetry](docs/architecture/r4-observability.md)
 - [Architecture: R3 MCP remote operations](docs/architecture/r3-mcp-remote-operations.md)
 - [Architecture: R2b durable certificate records and CRL enforcement](docs/architecture/r2b-durable-certificates-crl.md)
