@@ -77,11 +77,15 @@ expected missing-binary warning) but are **not installed or runtime tested**.
 ```text
 cargo fmt --all -- --check                            PASS
 cargo clippy --workspace --all-targets -- -D warnings PASS
-cargo test --workspace                               238 passed, 0 failed
+cargo test --workspace                               239 passed, 0 failed
 ```
 
 Phase 1 additions: `agent-config` 7 tests, JSON logger 4 tests, `node-agent`
-4 unit tests, plus the pre-existing 5 CLI integration tests.
+4 unit tests, and a `serve` end-to-end test that runs the real binary against a
+loopback mTLS transport with real config/TLS/token files, dispatches one
+authorized R0 job, and verifies a successful exit plus `succeeded` in both the
+control store and the agent journal. The pre-existing 5 CLI integration tests
+still pass.
 
 ## 8. Resource measurements
 
@@ -122,7 +126,8 @@ targets remain targets, not guarantees.
 ## 9. Known limitations
 
 - `serve` reconnects but has no heartbeat sender on the agent side; the server
-  session drives heartbeats.
+  session drives heartbeats. The serve path is tested for one session; a
+  long-running reconnect storm is not.
 - The grant verifier is recreated per connection, so replay memory does not
   survive a reconnect (grants are short-lived and single-use).
 - Certificate rotation, agent updates, and fleet coordination are later phases.

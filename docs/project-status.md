@@ -59,7 +59,7 @@ Observed:
 ```text
 cargo fmt --check: PASS
 cargo clippy -D warnings: PASS
-cargo test --workspace: 238 passed, 0 failed
+cargo test --workspace: 239 passed, 0 failed
 ```
 
 Test groups:
@@ -87,7 +87,7 @@ protocol 4
 redaction 10
 session 20
 transport 16
-CLI 9
+CLI 10
 ops-console 3
 playbook 5
 runner 1

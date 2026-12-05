@@ -17,3 +17,14 @@ agent-transport.workspace = true
 serde_json.workspace = true
 tokio = { workspace = true, features = ["signal"] }
 tonic.workspace = true
+
+[dev-dependencies]
+agent-authorization.workspace = true
+agent-dispatch.workspace = true
+agent-control.workspace = true
+agent-enrollment.workspace = true
+agent-journal.workspace = true
+agent-transport.workspace = true
+rcgen.workspace = true
+tokio-stream.workspace = true
+tonic.workspace = true

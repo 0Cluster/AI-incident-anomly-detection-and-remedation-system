@@ -933,15 +933,21 @@ version = "0.1.0"
 dependencies = [
  "agent-authorization",
  "agent-config",
+ "agent-control",
  "agent-core",
  "agent-diagnostics",
+ "agent-dispatch",
+ "agent-enrollment",
+ "agent-journal",
  "agent-observability",
  "agent-policy",
  "agent-protocol",
  "agent-runner",
  "agent-transport",
+ "rcgen",
  "serde_json",
  "tokio",
+ "tokio-stream",
  "tonic",
 ]
 
