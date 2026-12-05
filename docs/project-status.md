@@ -1,12 +1,13 @@
 # Project Status
 
 **Snapshot date:** 2026-12-05
-**Current increment:** R1c–R1h/R2b/R3 — authorization and outbox, session
-resume, authorized grants on the wire, authenticated versioned control API,
-shared dispatch coordinator, durable certificates, helper protocol, redaction,
-and an MCP remote-operation gateway
-**Overall status:** R1c, R1d, R1e, R1f, R1g, R1h, the R2/R2b library parts, and
-the R3 MCP gateway are implemented and tested locally. The workspace now has central exact-match policy, bound
+**Current increment:** R1c–R1h/R2b/R3/R4 — authorization and outbox, session
+resume, authorized grants, authenticated control API, shared dispatch,
+durable certificates, helper protocol, redaction, MCP gateway, and bounded
+redacted telemetry
+**Overall status:** R1c, R1d, R1e, R1f, R1g, R1h, the R2/R2b library parts,
+the R3 MCP gateway, and the R4 telemetry slice are implemented and tested
+locally. The workspace now has central exact-match policy, bound
 approvals, Ed25519 signed execution grants, a local gate, durable authorization,
 an authorized-only outbox, a control-plane facade, durable session
 registration/resume with rotating hashed tokens, a CA-side certificate
@@ -20,8 +21,9 @@ adapter, not a deployed MCP service or an approval authority. The privileged hel
 certificate storage, CA key custody, CRL enforcement in the live TLS verifier,
 end-to-end TLS-1.3-only enforcement, production identity provider or token
 revocation for the API, trace/log
-export, OpenTelemetry, Langfuse, and load/failure testing (R4) are **not
-implemented or not verified**. R1b, R1a, Day 15, Day 14, Day 13, Day 12, Day 11,
+export, OpenTelemetry, Langfuse, external exporters, and production load/failure testing
+(R4) are **not implemented or not verified**; a bounded redacted recorder and
+deterministic synthetic load tests exist. R1b, R1a, Day 15, Day 14, Day 13, Day 12, Day 11,
 and Day 8 sections remain historical.
 
 This file separates what was actually verified from what is planned or
@@ -29,7 +31,7 @@ unverified. Do not read a planned or partial feature as fully implemented. The
 current workspace tests were run on 2026-12-05. Historical sections below keep
 their original snapshots and counts.
 
-## Current: R1c–R1h/R2b/R3 (2026-12-05)
+## Current: R1c–R1h/R2b/R3/R4 (2026-12-05)
 
 ### Verification environment
 
@@ -55,7 +57,7 @@ Observed:
 ```text
 cargo fmt --check: PASS
 cargo clippy -D warnings: PASS
-cargo test --workspace: 202 passed, 0 failed
+cargo test --workspace: 206 passed, 0 failed
 ```
 
 Test groups:
@@ -73,7 +75,8 @@ enrollment 10
 gate 11
 helper 7
 journal 15
-mcp 3
+mcp 4
+observability 3
 outbox 4
 pki 7
 policy 6
@@ -244,6 +247,23 @@ Not implemented:
 
 Details: [docs/architecture/r1e-authorized-assignment-transport.md](docs/architecture/r1e-authorized-assignment-transport.md).
 
+### R4 — bounded, redacted telemetry
+
+Implemented and tested:
+
+- `agent-observability::Recorder` with a bounded ring, redacted fields,
+  per-category/outcome counters, and JSON Lines export;
+- MCP gateway telemetry records only tool name, duration, and result code —
+  never tool arguments or results;
+- deterministic 200-event synthetic load, ring bounds, exact counters, and
+  oversized-input handling.
+
+Not implemented: OpenTelemetry/OTLP, Langfuse, durable logs, external
+exporters, distributed trace context, sampling, per-tenant telemetry isolation,
+benchmarks, crash injection, or long-running load tests.
+
+Details: [docs/architecture/r4-observability.md](docs/architecture/r4-observability.md).
+
 ### R3 — MCP remote-operation gateway
 
 Implemented and tested:
@@ -313,7 +333,8 @@ Not implemented or not verified:
 - redaction in exported telemetry, entropy detection, or fuzzing;
 - a deployed MCP service or approval authority (R3 gateway exists as a local
   stdio adapter);
-- OpenTelemetry, Langfuse, load/failure tests, or benchmarks (R4).
+- OpenTelemetry, Langfuse, external exporters, benchmarks, or production
+  load/failure tests; R4 provides a bounded local recorder only.
 
 Details: [docs/architecture/r2-certificates-helper-redaction.md](docs/architecture/r2-certificates-helper-redaction.md).
 

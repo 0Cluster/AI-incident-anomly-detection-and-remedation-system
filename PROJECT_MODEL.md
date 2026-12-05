@@ -33,7 +33,7 @@ persisted grants on the mTLS assignment path with verification before job
 journaling. R2 added
 certificate lifecycle, durable certificate metadata with revocation checks at
 gRPC Open, a typed helper protocol with a mock backend, redaction, and an MCP remote-operation
-gateway.
+gateway and bounded redacted telemetry.
 
 ## What the platform is for
 

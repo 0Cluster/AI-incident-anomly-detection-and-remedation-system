@@ -29,6 +29,7 @@ testable pieces:
     transport adapter.
 17. Durable certificate metadata and revocation enforcement at gRPC Open.
 18. An allowlisted MCP stdio gateway over the authenticated control API.
+19. Bounded, redacted telemetry with counters and JSON Lines export.
 
 It is **not** a deployable remote agent or control plane. The transport is a
 library with a loopback integration test; it is not started by the CLI. There is
@@ -37,8 +38,8 @@ CRL/OCSP enforcement (the gRPC API has hashed bearer tokens and mTLS on
 loopback, and revocation is checked from durable records), distributed queue
 or cross-process job ownership, executor loop consuming
 assignments through the gate, distributed job/session ownership, installed root helper, durable certificate table, CA key
-custody, end-to-end TLS-1.3 pinning, a deployed MCP service or approval authority, or OpenTelemetry/Langfuse
-integration. The node-agent CLI remains an offline R0
+custody, end-to-end TLS-1.3 pinning, a deployed MCP service or approval authority, or OpenTelemetry/Langfuse/external
+telemetry exporters. The node-agent CLI remains an offline R0
 diagnostic tool and does not invoke the gate.
 
 ## Current scope
@@ -408,6 +409,14 @@ construction, approvals are externally signed JSON only, and every tool result
 is redacted before it reaches MCP content. There is no shell/SQL/path tool and
 no approval minting.
 
+### R4 — bounded redacted telemetry
+
+`agent-observability::Recorder` keeps a bounded ring of redacted events and
+per-category/outcome counters. The MCP gateway records only tool name,
+duration, and result code — tool arguments and results are never written to
+telemetry. Synthetic load tests cover ring bounds, exact counters, and
+oversized-input handling.
+
 ### R2 — certificate lifecycle, helper boundary, and redaction
 
 `agent-pki` issues, rotates, revokes, and CRLs leaf certificates in an in-memory
@@ -428,6 +437,7 @@ See
 [docs/architecture/r1h-shared-dispatch.md](../docs/architecture/r1h-shared-dispatch.md),
 [docs/architecture/r2b-durable-certificates-crl.md](../docs/architecture/r2b-durable-certificates-crl.md),
 [docs/architecture/r3-mcp-remote-operations.md](../docs/architecture/r3-mcp-remote-operations.md),
+[docs/architecture/r4-observability.md](../docs/architecture/r4-observability.md),
 [docs/architecture/r2-certificates-helper-redaction.md](../docs/architecture/r2-certificates-helper-redaction.md),
 [docs/architecture/r1-control-plane-state.md](../docs/architecture/r1-control-plane-state.md),
 and
@@ -496,10 +506,10 @@ cargo run -q -p node-agent -- \
   --pretty
 ```
 
-Full workspace suite: **202 passed, 0 failed** (authorization 17, contracts 7,
+Full workspace suite: **206 passed, 0 failed** (authorization 17, contracts 7,
 control 27, control-api 8, control-plane 6, core 10, diagnostics 8, dispatch 2,
-enrollment 10, gate 11, helper 7, journal 15, mcp 3, outbox 4, pki 7, policy 6,
-protocol 4, redaction 10, session 20, transport 15, CLI 5).
+enrollment 10, gate 11, helper 7, journal 15, mcp 4, observability 3, outbox 4,
+pki 7, policy 6, protocol 4, redaction 10, session 20, transport 15, CLI 5).
 
 Unknown operation and extra-argument behavior:
 
@@ -543,11 +553,12 @@ consumes assignments through the gate, reconciliation of an uncertain send, a
 distributed owner for job and session state, signing-key and CA-key custody, durable certificate
 records, CRL/OCSP enforcement in the live verifier, certificate-bound agent
 identity, a real root helper with verified privilege separation, MCP
-a deployed MCP service or approval authority, and observability/load/failure
-testing.
+a deployed MCP service or approval authority, and OpenTelemetry/Langfuse or
+production load/failure testing.
 
-The next safe increment is R4 observability (redacted trace/audit export and
-load/failure tests), followed by an operator workflow and CA key custody. Any R1+ privileged operation
+The next safe increment is an operator reconciliation workflow and CA key
+custody, followed by real privilege separation and external telemetry
+exporters. Any R1+ privileged operation
 must not be added before the real helper's privilege boundary and local
 authorization path are implemented and verified; the current helper is a tested
 protocol boundary with a mock backend, not a root service.

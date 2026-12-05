@@ -11,7 +11,10 @@
 //! gRPC API. Approvals must be supplied as externally signed JSON; the gateway
 //! never issues one itself.
 
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
+
+use agent_observability::{EventCategory, EventOutcome, Recorder, now_unix_ms};
 
 use agent_control_api::v1::{self, control_api_client::ControlApiClient};
 use agent_redaction::Redactor;
@@ -76,6 +79,7 @@ pub struct McpGateway {
     token: String,
     tenant: String,
     redactor: Redactor,
+    recorder: Option<Arc<Recorder>>,
 }
 
 impl McpGateway {
@@ -91,11 +95,19 @@ impl McpGateway {
             token: token.into(),
             tenant: tenant.into(),
             redactor: Redactor::new(),
+            recorder: None,
         }
+    }
+
+    /// Attach a bounded, redacting recorder for tool-call telemetry.
+    pub fn with_recorder(mut self, recorder: Arc<Recorder>) -> Self {
+        self.recorder = Some(recorder);
+        self
     }
 
     /// Handle one line of JSON-RPC and return one line of JSON-RPC.
     pub async fn handle_line(&self, line: &str) -> String {
+        let started = now_unix_ms();
         let parsed: Result<Value, _> = serde_json::from_str(line);
         let id = parsed
             .as_ref()
@@ -103,6 +115,20 @@ impl McpGateway {
             .and_then(|value| value.get("id"))
             .cloned()
             .unwrap_or(Value::Null);
+        let tool_name = parsed
+            .as_ref()
+            .ok()
+            .and_then(|value| value.get("method").and_then(Value::as_str))
+            .filter(|method| *method == "tools/call")
+            .and_then(|_| {
+                parsed
+                    .as_ref()
+                    .ok()
+                    .and_then(|value| value.get("params"))
+                    .and_then(|params| params.get("name"))
+                    .and_then(Value::as_str)
+            })
+            .map(str::to_owned);
         let response = match parsed {
             Err(error) => error_response(&id, &McpError::Json(error)),
             Ok(request) => match self.handle_request(&request).await {
@@ -110,7 +136,40 @@ impl McpGateway {
                 Err(error) => error_response(&id, &error),
             },
         };
+        if let Some(tool) = tool_name {
+            self.record_tool(&tool, &response, started);
+        }
         response.to_string()
+    }
+
+    fn record_tool(&self, tool: &str, response: &Value, started: u64) {
+        if let Some(recorder) = &self.recorder {
+            let denied = response.get("error").is_some();
+            let outcome = if denied {
+                EventOutcome::Denied
+            } else {
+                EventOutcome::Accepted
+            };
+            let code = response
+                .get("error")
+                .and_then(|error| error.get("message"))
+                .and_then(Value::as_str)
+                .unwrap_or("tool_ok")
+                .to_owned();
+            let _ = recorder.record(
+                EventCategory::Gateway,
+                outcome,
+                tool.to_owned(),
+                Map::from_iter([
+                    ("tool".to_owned(), json!(tool)),
+                    (
+                        "duration_ms".to_owned(),
+                        json!(now_unix_ms().saturating_sub(started)),
+                    ),
+                    ("result_code".to_owned(), json!(code)),
+                ]),
+            );
+        }
     }
 
     async fn handle_request(&self, request: &Value) -> Result<Value, McpError> {
@@ -506,8 +565,10 @@ mod tests {
     use agent_journal::Journal;
     use agent_transport::TransportService;
     use std::path::PathBuf;
+    use std::sync::Arc;
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::{SystemTime, UNIX_EPOCH};
+
     use tokio::net::TcpListener;
     use tokio_stream::wrappers::TcpListenerStream;
 
@@ -576,6 +637,14 @@ mod tests {
     }
 
     async fn start_gateway(dir: &TempDir, with_transport: bool) -> McpGateway {
+        start_gateway_with_recorder(dir, with_transport, None).await
+    }
+
+    async fn start_gateway_with_recorder(
+        dir: &TempDir,
+        with_transport: bool,
+        recorder: Option<Arc<Recorder>>,
+    ) -> McpGateway {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let address = listener.local_addr().expect("address");
         let mut api = ControlApi::new(ControlPlane::from_store(seeded(&dir.store()), authorizer()));
@@ -598,11 +667,15 @@ mod tests {
                 .connect()
                 .await
                 .expect("connect");
-        McpGateway::new(
+        let gateway = McpGateway::new(
             v1::control_api_client::ControlApiClient::new(channel),
             TOKEN_A,
             "tenant-a",
-        )
+        );
+        match recorder {
+            Some(recorder) => gateway.with_recorder(recorder),
+            None => gateway,
+        }
     }
 
     fn tool_call(name: &str, arguments: Value) -> String {
@@ -762,5 +835,36 @@ mod tests {
             text.contains("unknown_outcome"),
             "unexpected reconcile result: {text}"
         );
+    }
+
+    #[tokio::test]
+    async fn tool_calls_emit_bounded_redacted_telemetry() {
+        use agent_observability::Recorder;
+
+        let dir = TempDir::new();
+        let recorder = Arc::new(Recorder::new(8));
+        let gateway = start_gateway_with_recorder(&dir, false, Some(Arc::clone(&recorder))).await;
+        gateway
+            .handle_line(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#)
+            .await;
+        assert_eq!(recorder.event_count(), 0);
+
+        let mut args = submission_arguments("job-1");
+        args["note"] = json!("token=secret password=hunter2");
+        gateway
+            .handle_line(&tool_call("control.submit", args))
+            .await;
+        gateway
+            .handle_line(&tool_call("shell.exec", json!({})))
+            .await;
+
+        assert_eq!(recorder.event_count(), 2);
+        let counters = recorder.counters();
+        assert_eq!(counters["gateway:accepted"], 1);
+        assert_eq!(counters["gateway:denied"], 1);
+        let export = recorder.export_jsonl();
+        assert!(export.contains("control.submit"));
+        assert!(!export.contains("secret"));
+        assert!(!export.contains("hunter2"));
     }
 }

@@ -13,6 +13,7 @@ members = [
   "crates/agent-outbox",
   "crates/agent-dispatch",
   "crates/agent-mcp",
+  "crates/agent-observability",
   "crates/agent-pki",
   "crates/agent-helper",
   "crates/agent-redaction",
@@ -39,6 +40,7 @@ agent-gate = { path = "crates/agent-gate" }
 agent-outbox = { path = "crates/agent-outbox" }
 agent-dispatch = { path = "crates/agent-dispatch" }
 agent-mcp = { path = "crates/agent-mcp" }
+agent-observability = { path = "crates/agent-observability" }
 agent-pki = { path = "crates/agent-pki" }
 agent-helper = { path = "crates/agent-helper" }
 agent-redaction = { path = "crates/agent-redaction" }
