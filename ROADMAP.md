@@ -66,7 +66,7 @@ Current state by boundary:
 | Session registration, rotating resume token, revocation, bounded backoff | Implemented R1d on loopback; no distributed session ownership |
 | Central policy, bound approvals, Ed25519 grants, local gate | Implemented R1c as libraries and tests; not exposed through an API |
 | Durable authorization, authorized-only outbox, control-plane facade | Implemented R1c; outbox transport is mock/synchronous, not live gRPC |
-| Authorized grants on the mTLS assignment path | Implemented R1e: `GrantEnvelope` in `JobAssignment`, transport adapter, verification before job journaling; no executor loop |
+| Authorized grants on the mTLS assignment path | Implemented R1e/R1h: `GrantEnvelope` in `JobAssignment`, transport adapter, verification before job journaling, and a runner/serve execution loop |
 | Versioned control-plane API | Implemented R1f/R1g/R1h: `control.v1` gRPC with tenant-bound bearer tokens, hashed token storage, optional mTLS, per-RPC tenant checks, and a `Dispatch` RPC using the shared coordinator |
 | Reconciliation of an uncertain send | Implemented R1f/R1g as explicit terminal resolutions plus optional `MarkUnknownOutcome` on dispatch failure; no requeue, host probe, or UI |
 | Certificate issuance/rotation/revocation/CRL | Implemented R2/R2b: durable metadata store and gRPC Open-time revocation/expiry enforcement; no CA key custody or rustls/peer CRL enforcement |
@@ -219,12 +219,13 @@ Evidence:
   playbook 5, runner 1.
 
 Not implemented: a production identity provider, token rotation/revocation,
-CRL enforcement, a distributed queue or cross-process job ownership, an executor loop
-consuming assignments through the gate, reconciliation UI, signing-key custody/rotation, durable certificate
-records, CA key custody, CRL/OCSP enforcement in the transport, end-to-end
-TLS-1.3-only pinning, a real root helper and privilege separation, a deployed
-MCP service or approval authority, OpenTelemetry/Langfuse, external exporters, benchmarks, and production
-load/failure tests. Details are in
+CRL enforcement, a distributed queue or cross-process job ownership, a
+deployed executor service, a host-outcome probe or reconciliation UI,
+signing-key custody/rotation, a MySQL certificate table, CA key custody,
+CRL/OCSP enforcement in the rustls verifier, end-to-end TLS-1.3-only pinning, a
+real root helper and privilege separation, a deployed MCP service or approval
+authority, OpenTelemetry/Langfuse, external exporters, benchmarks, and
+production load/failure tests.
 [docs/ARCHITECTURE.md#r1c-authorization-grants-outbox](docs/ARCHITECTURE.md#r1c-authorization-grants-outbox),
 [docs/ARCHITECTURE.md#r1d-session-resume](docs/ARCHITECTURE.md#r1d-session-resume),
 [docs/ARCHITECTURE.md#r1e-authorized-assignment-transport](docs/ARCHITECTURE.md#r1e-authorized-assignment-transport),

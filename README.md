@@ -31,11 +31,11 @@ recorder and deterministic synthetic load tests. R2 adds a CA-side certificate
 lifecycle library, a typed Unix-domain-socket
 helper protocol with a mock backend, and deterministic text/JSON redaction wired
 into the execution core. It does not add a production identity provider or token revocation, a
-distributed queue or cross-process job ownership, an executor loop that consumes
-assignments through the gate, distributed job/session ownership, durable
-certificate records, CA key custody, CRL enforcement in the live verifier,
-end-to-end TLS-1.3 pinning, a real root helper, a deployed MCP service or approval authority, or
-OpenTelemetry/Langfuse/external telemetry exporters. The earlier Rust LSM engine work is deferred.
+distributed queue or cross-process job ownership, a deployed executor service
+(the loop is a library), CA key custody, CRL/OCSP enforcement in the rustls
+verifier or by external peers, end-to-end TLS-1.3 pinning, a real root helper, a
+deployed MCP service or approval authority, or OpenTelemetry/Langfuse/external
+telemetry exporters. The earlier Rust LSM engine work is deferred.
 
 > **202 still means queued only.** A worker may persist accepted events to MySQL and publish them to Kafka after the response, but `202` does not wait for either the database commit or a broker acknowledgement. A crash can still lose an accepted-but-unprocessed event. There is no outbox or exactly-once claim.
 >
@@ -117,8 +117,8 @@ Explicitly **NOT IMPLEMENTED OR NOT VERIFIED** in the current increment:
 - Production identity provider, token rotation/revocation, CRL enforcement,
   operator UI, a delivery receipt, or a distributed queue; R1g/R1h paths are
   loopback-tested only.
-- A single shared outbox across adapters, an executor loop consuming assignments
-  through the gate, and reconciliation of an uncertain send.
+- A single shared outbox across adapters, and a host-outcome probe that could
+  suggest a reconciliation decision.
 - A single distributed owner for job state or sessions.
 - CA key custody, CRL/OCSP enforcement in the rustls verifier or by external
   peers, certificate-to-agent identity binding, or end-to-end TLS-1.3-only

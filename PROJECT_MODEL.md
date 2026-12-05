@@ -94,10 +94,9 @@ typed Unix-domain-socket helper protocol with server-side grant verification and
 a mock backend, and deterministic text/JSON redaction wired into the execution
 core. Still planned or partial: a production identity provider, token rotation, CA
 key custody, external CRL/OCSP enforcement, a distributed queue or
-cross-process job ownership, an executor loop consuming assignments through the
-gate, distributed job/session ownership, signing-key and
-CA key custody, durable certificate records, CRL enforcement in the transport,
-a real root helper and privilege separation, MCP remote-operation tools, and
+cross-process job ownership, a deployed executor service, distributed
+job/session ownership, signing-key custody, a MySQL certificate table, a real
+root helper with verified privilege separation, a deployed MCP service, and
 observability/load testing.
 
 The earlier Rust LSM-tree key-value engine is deferred and is not part of the
@@ -364,15 +363,15 @@ API.
 
 MySQL, Redis, and Kafka are single local containers on loopback. Their Compose limits are local-development bounds. Kafka replication factor 1 is not HA. See [ROADMAP.md](ROADMAP.md) and [docs/project-status.md](docs/project-status.md).
 
-R1a adds a durable control-plane store library, and R1b wires durable enrollment
-into the transport, but this is not a deployed control plane. The mTLS gRPC
-server binds only in tests (loopback) and is not started by the `node-agent`
-CLI. There is a durable local host/agent/enrollment/job store and durable
-transport enrollment, but no durable session store, certificate authority,
-central policy, approval, signed grant, outbox dispatcher, privileged helper, or
-MCP remote-operation tool. Job state remains journal-only in the transport. The journal and control store are local
-files with exclusive locks, not distributed job stores. The agent is not
-installed as a service and no systemd sandboxing claim is made.
+The post-capstone work adds a durable control-plane store, mTLS transport,
+enrollment and session resume, central policy, approvals, signed grants, a
+shared dispatcher, a versioned control API, an MCP gateway, and durable
+certificate metadata. This is still not a deployed control plane: the gRPC
+services bind only in tests and the `node-agent` CLI is not installed as a
+service. There is no installed privileged helper, CA key custody, external
+CRL/OCSP enforcement, or production identity provider. The journal and control
+store are local files with exclusive locks, not distributed job stores.
+systemd units are syntax-checked templates only.
 
 ## Performance philosophy
 

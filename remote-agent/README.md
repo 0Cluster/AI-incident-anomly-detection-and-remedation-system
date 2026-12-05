@@ -35,15 +35,15 @@ testable pieces:
     reports bounded results.
 
 It is **not** a deployable remote agent or control plane. The transport is a
-library with a loopback integration test; it is not started by the CLI. There is
-no production identity provider or token rotation, CA key custody, or external
-CRL/OCSP enforcement (the gRPC API has hashed bearer tokens and mTLS on
-loopback, and revocation is checked from durable records), distributed queue
-or cross-process job ownership, executor loop consuming
-assignments through the gate, distributed job/session ownership, installed root helper, durable certificate table, CA key
-custody, end-to-end TLS-1.3 pinning, a deployed MCP service or approval authority, or OpenTelemetry/Langfuse/external
-telemetry exporters. The node-agent CLI remains an offline R0
-diagnostic tool and does not invoke the gate.
+library with a loopback integration test; it is not started by the CLI. There is no production identity provider or token rotation, CA key custody, or
+external CRL/OCSP enforcement (the gRPC API has hashed bearer tokens and mTLS on
+loopback, and revocation is checked from durable records), no distributed queue
+or cross-process job ownership, no distributed job/session ownership, no
+installed root helper, no MySQL certificate table, no end-to-end TLS-1.3
+pinning, no deployed MCP service or approval authority, and no
+OpenTelemetry/Langfuse/external telemetry exporters. The one-shot `node-agent`
+CLI remains an offline R0 diagnostic tool; `serve` connects over mTLS and does
+invoke the gate.
 
 ## Current scope
 
@@ -590,14 +590,11 @@ library, the typed helper protocol, and redaction.
 
 Still missing before this can be called an operations platform: a production
 identity provider, token rotation, CA key custody, external CRL/OCSP
-enforcement, a distributed
-queue or cross-process job ownership, an executor loop that
-consumes assignments through the gate, reconciliation of an uncertain send, a
-distributed owner for job and session state, signing-key and CA-key custody, durable certificate
-records, CRL/OCSP enforcement in the live verifier, certificate-bound agent
-identity, a real root helper with verified privilege separation, MCP
-a deployed MCP service or approval authority, and OpenTelemetry/Langfuse or
-production load/failure testing.
+enforcement, a distributed queue or cross-process job ownership, a deployed
+executor service (the loop is a library), a host-outcome probe for
+reconciliation, a distributed owner for job and session state, signing-key
+custody, a MySQL certificate table, a real root helper with verified privilege
+separation, a deployed MCP service, and observability/load/failure testing.
 
 The next safe increment is an operator reconciliation workflow and CA key
 custody, followed by real privilege separation and external telemetry
