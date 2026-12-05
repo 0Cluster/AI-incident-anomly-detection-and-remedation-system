@@ -1,9 +1,9 @@
 # Playbook Registry
 
-**Status:** Implemented and tested as a Rust library (`agent-playbook`). It is
-not yet wired into grant issuance or the control-plane API: the grant binds a
-`playbook_version`, but no control-plane call currently consults this registry.
-That integration gap is explicit below.
+**Status:** Implemented and tested as a Rust library (`agent-playbook`) and
+wired into `agent-control-plane::submit` when a registry is configured. The
+control API does not yet construct a control plane with a registry, and the
+grant binds only the numeric `playbook_version`, not the playbook content hash.
 
 ## 1. Contract
 
@@ -51,10 +51,19 @@ conflict; tampered content, bad signature, and untrusted publisher; unknown
 operation, wrong operation version, approval/risk mismatch, zero timeout;
 parameter-hash and capability mismatch; unknown version.
 
-## 4. Not implemented
+## 4. Control-plane integration
 
-- Wiring the registry into `agent-control-plane::submit` or grant issuance so a
-  job cannot name an unpublished playbook version.
+`ControlPlane::with_playbook_registry` enables an exact check before a grant is
+issued: the operation, operation version, playbook version, and parameter hash
+must resolve to exactly one published playbook. Ambiguity is an error. If the
+playbook declares `approval_required`, submission without an approval is
+rejected even when the policy set would allow it. A test proves an unpublished
+playbook version is rejected and leaves no job behind.
+
+## 5. Not implemented
+
+- Constructing the control API or transport with a playbook registry.
+- Binding the playbook content hash into the signed grant.
 - A durable playbook table or signed distribution mechanism.
 - Playbook content addressed by the grant itself (the grant binds only the
   numeric `playbook_version`).

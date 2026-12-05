@@ -21,6 +21,7 @@ use agent_control::{
     ReconciliationResolution,
 };
 use agent_outbox::{DispatchOutcome, JobTransport, Outbox};
+use agent_playbook::PlaybookRegistry;
 
 /// A caller-supplied job intent. The environment is deliberately absent: it is
 /// resolved from the registered host so a caller cannot claim a different
@@ -75,6 +76,8 @@ pub enum ControlPlaneError {
     Control(#[from] ControlError),
     #[error(transparent)]
     Authorization(#[from] AuthorizationError),
+    #[error(transparent)]
+    Playbook(#[from] agent_playbook::PlaybookError),
 }
 
 impl ControlPlaneError {
@@ -82,6 +85,7 @@ impl ControlPlaneError {
         match self {
             Self::Control(error) => error.code(),
             Self::Authorization(error) => error.code(),
+            Self::Playbook(error) => error.code(),
         }
     }
 }
@@ -90,6 +94,7 @@ impl ControlPlaneError {
 pub struct ControlPlane {
     store: ControlStore,
     authorizer: Authorizer,
+    playbooks: Option<PlaybookRegistry>,
 }
 
 impl ControlPlane {
@@ -100,12 +105,28 @@ impl ControlPlane {
         Ok(Self {
             store: ControlStore::open(path)?,
             authorizer,
+            playbooks: None,
         })
     }
 
     /// Build a facade around an already-open store, for embedders and tests.
     pub fn from_store(store: ControlStore, authorizer: Authorizer) -> Self {
-        Self { store, authorizer }
+        Self {
+            store,
+            authorizer,
+            playbooks: None,
+        }
+    }
+
+    /// Require every submission to reference a published, signed playbook for
+    /// the exact operation, version, playbook version, and parameter hash.
+    pub fn with_playbook_registry(mut self, playbooks: PlaybookRegistry) -> Self {
+        self.playbooks = Some(playbooks);
+        self
+    }
+
+    pub fn playbooks(&self) -> Option<&PlaybookRegistry> {
+        self.playbooks.as_ref()
     }
 
     pub fn store(&self) -> &ControlStore {
@@ -136,6 +157,20 @@ impl ControlPlane {
         now_ms: u64,
     ) -> Result<Submitted, ControlPlaneError> {
         let request = self.authorization_request(submission)?;
+
+        if let Some(playbooks) = &self.playbooks {
+            let playbook = playbooks.find_for_operation(
+                &submission.operation_id,
+                submission.operation_version,
+                submission.playbook_version,
+                &submission.parameter_hash,
+            )?;
+            // A playbook that requires approval cannot run without one, even
+            // if the policy set would otherwise allow it.
+            if playbook.content.approval_required && approval.is_none() {
+                return Err(AuthorizationError::ApprovalRequired.into());
+            }
+        }
 
         // Re-create (idempotently) or reject a conflicting existing intent
         // before issuing a new grant, so resubmission does not mint a second
@@ -331,6 +366,10 @@ mod tests {
     };
     use agent_control::{ControlError, ControlJobState};
     use agent_outbox::{JobTransport, TransportFailure};
+    use agent_playbook::{
+        PlaybookContent, PlaybookPublisher, PlaybookRegistry, RiskClass, TrustedPublisher,
+    };
+    use std::collections::BTreeSet;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -687,5 +726,59 @@ mod tests {
             .expect_err("unknown host");
         assert_eq!(error.code(), "not_found");
         assert_eq!(plane.store().job_count(), 0);
+    }
+
+    fn playbook_registry(version: u32, parameter_hash: &str) -> PlaybookRegistry {
+        let publisher = PlaybookPublisher::from_seed("publisher-1", [21u8; 32]).expect("publisher");
+        let trusted =
+            TrustedPublisher::new(publisher.key_id(), publisher.public_key_hex()).expect("trusted");
+        let mut registry = PlaybookRegistry::new();
+        registry.trust(trusted);
+        registry
+            .publish(
+                publisher
+                    .publish(PlaybookContent {
+                        playbook_id: "pb.uptime".to_owned(),
+                        version,
+                        description: "read uptime".to_owned(),
+                        supported_os: vec!["linux".to_owned()],
+                        required_capabilities: BTreeSet::from(["host.uptime.inspect".to_owned()]),
+                        operation_id: "host.uptime.inspect".to_owned(),
+                        operation_version: 1,
+                        risk_class: RiskClass::R0,
+                        approval_required: false,
+                        timeout_ms: 5_000,
+                        max_output_bytes: 16_384,
+                        idempotent: true,
+                        verification_steps: vec!["non-negative".to_owned()],
+                        recovery_procedure: "none".to_owned(),
+                        parameter_hash: parameter_hash.to_owned(),
+                    })
+                    .expect("publish"),
+            )
+            .expect("verified");
+        registry
+    }
+
+    #[test]
+    fn submissions_must_reference_a_published_playbook() {
+        let dir = TempDir::new();
+        let path = dir.store_path();
+        let (authorizer, _) = build_authorizer(PolicyEffect::Allow);
+        let mut plane = ControlPlane::from_store(seeded(&path), authorizer)
+            .with_playbook_registry(playbook_registry(3, HASH));
+
+        let submitted = plane
+            .submit(&submission("job-1"), None, TTL, NOW + 1)
+            .expect("published playbook");
+        assert_eq!(submitted.job.state, ControlJobState::Created);
+
+        let mut missing = submission("job-2");
+        missing.playbook_version = 4;
+        let error = plane
+            .submit(&missing, None, TTL, NOW + 2)
+            .expect_err("unpublished version");
+        assert_eq!(error.code(), "playbook_unknown");
+        assert_eq!(plane.store().job_count(), 1);
     }
 }

@@ -59,7 +59,7 @@ Observed:
 ```text
 cargo fmt --check: PASS
 cargo clippy -D warnings: PASS
-cargo test --workspace: 215 passed, 0 failed
+cargo test --workspace: 216 passed, 0 failed
 ```
 
 Test groups:
@@ -69,7 +69,7 @@ authorization 17
 contracts 7
 control 27
 control-api 8
-control-plane 6
+control-plane 7
 core 10
 diagnostics 8
 dispatch 2
@@ -256,8 +256,9 @@ Details: [docs/architecture/r1e-authorized-assignment-transport.md](docs/archite
 `agent-playbook` implements an immutable, versioned, Ed25519-signed playbook
 registry: content hashing, trusted publishers, registered typed operations only,
 risk/approval consistency, bounded timeout and output, and capability-checked
-selection with an exact parameter hash. It is a tested library (5 tests) and is
-not yet consulted by grant issuance. Details:
+selection with an exact parameter hash. It is tested (5 tests) and is consulted by
+`ControlPlane::submit` when a registry is configured; the control API does not
+construct one yet. Details:
 [docs/architecture/playbook-registry.md](docs/architecture/playbook-registry.md).
 
 ### Java operations REST facade

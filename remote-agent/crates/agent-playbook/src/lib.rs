@@ -357,6 +357,35 @@ impl PlaybookRegistry {
         Ok(())
     }
 
+    /// Find the single published playbook that matches an operation, the
+    /// operation version, the playbook version, and the exact parameter hash.
+    /// Ambiguity is an error rather than an arbitrary choice.
+    pub fn find_for_operation(
+        &self,
+        operation_id: &str,
+        operation_version: u32,
+        playbook_version: u32,
+        parameter_hash: &str,
+    ) -> Result<&PublishedPlaybook, PlaybookError> {
+        let matches: Vec<&PublishedPlaybook> = self
+            .published
+            .values()
+            .filter(|playbook| {
+                playbook.content.operation_id == operation_id
+                    && playbook.content.operation_version == operation_version
+                    && playbook.content.version == playbook_version
+                    && playbook.content.parameter_hash == parameter_hash
+            })
+            .collect();
+        match matches.as_slice() {
+            [] => Err(PlaybookError::UnknownPlaybook(format!(
+                "{operation_id}@{operation_version}/pb{playbook_version}"
+            ))),
+            [single] => Ok(*single),
+            _ => Err(PlaybookError::InvalidField("ambiguous_playbook")),
+        }
+    }
+
     /// Select a published version for a job. Parameters are canonical JSON and
     /// must match the playbook parameter hash exactly, so the AI cannot widen
     /// the procedure by supplying different arguments.

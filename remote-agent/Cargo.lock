@@ -74,6 +74,7 @@ dependencies = [
  "agent-contracts",
  "agent-control",
  "agent-outbox",
+ "agent-playbook",
  "agent-protocol",
  "thiserror",
 ]

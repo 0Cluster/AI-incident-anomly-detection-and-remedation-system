@@ -398,8 +398,8 @@ for `Dispatch`.
 `agent-playbook` verifies Ed25519-signed, content-hashed playbooks from trusted
 publishers, rejects mutable versions and unregistered operations, enforces
 risk/approval and timeout/output bounds, and selects a version only for the
-exact canonical parameter hash and granted capabilities. It is not yet wired
-into grant issuance.
+exact canonical parameter hash and granted capabilities. `ControlPlane::with_playbook_registry` enforces it before a grant is issued;
+the control API does not construct a registry yet.
 
 ### R2b — durable certificate records and revocation enforcement
 
@@ -515,8 +515,8 @@ cargo run -q -p node-agent -- \
   --pretty
 ```
 
-Full workspace suite: **215 passed, 0 failed** (authorization 17, contracts 7,
-control 27, control-api 8, control-plane 6, core 10, diagnostics 8, dispatch 2,
+Full workspace suite: **216 passed, 0 failed** (authorization 17, contracts 7,
+control 27, control-api 8, control-plane 7, core 10, diagnostics 8, dispatch 2,
 enrollment 10, gate 11, helper 7, journal 15, mcp 4, observability 3, outbox 4,
 pki 7, policy 6, protocol 4, redaction 10, session 20, transport 16, CLI 5, ops-console 3, playbook 5).
 
