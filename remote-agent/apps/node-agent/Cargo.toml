@@ -13,6 +13,7 @@ agent-observability.workspace = true
 agent-policy.workspace = true
 agent-protocol.workspace = true
 agent-runner.workspace = true
+agent-services.workspace = true
 agent-transport.workspace = true
 serde_json.workspace = true
 tokio = { workspace = true, features = ["signal"] }

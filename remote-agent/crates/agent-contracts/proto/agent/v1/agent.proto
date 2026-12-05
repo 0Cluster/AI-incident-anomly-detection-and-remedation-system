@@ -21,6 +21,7 @@ message AgentMessage {
     JobCancellationAck cancellation_ack = 15;
     Capabilities capabilities = 16;
     ResumeHello resume = 17;
+    ServiceInventoryReport service_inventory = 18;
   }
 }
 
@@ -117,6 +118,31 @@ message JobAssignment {
   // optional approval). Empty for legacy/un-gated assignments; an
   // authorization-required receiver must reject that case.
   bytes authorization_json = 10;
+}
+
+// Bounded service-observability snapshot from one agent. It is inventory and
+// point-in-time metrics only: no command, no log content, no process control.
+message ServiceInstanceReport {
+  string service_id = 1;
+  string instance_id = 2;
+  uint32 pid = 3;
+  string name = 4;
+  string executable = 5;
+  string cgroup = 6;
+  uint32 uid = 7;
+  string state = 8;
+  uint32 threads = 9;
+  uint64 rss_kib = 10;
+  uint32 fd_count = 11;
+  uint64 uptime_ms = 12;
+  // Absent on the first sample of a process lifetime.
+  optional double cpu_percent = 13;
+}
+
+message ServiceInventoryReport {
+  uint64 generated_at_unix_ms = 1;
+  bool truncated = 2;
+  repeated ServiceInstanceReport instances = 3;
 }
 
 message JobProgress {

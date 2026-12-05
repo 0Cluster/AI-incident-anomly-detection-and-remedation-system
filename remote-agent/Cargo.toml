@@ -3,6 +3,7 @@ resolver = "2"
 members = [
   "crates/agent-protocol",
   "crates/agent-config",
+  "crates/agent-services",
   "crates/agent-contracts",
   "crates/agent-enrollment",
   "crates/agent-session",
@@ -37,6 +38,7 @@ license = "Apache-2.0"
 [workspace.dependencies]
 agent-contracts = { path = "crates/agent-contracts" }
 agent-config = { path = "crates/agent-config" }
+agent-services = { path = "crates/agent-services" }
 agent-control = { path = "crates/agent-control" }
 agent-control-plane = { path = "crates/agent-control-plane" }
 agent-control-api = { path = "crates/agent-control-api" }

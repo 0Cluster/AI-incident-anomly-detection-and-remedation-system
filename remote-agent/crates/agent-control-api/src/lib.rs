@@ -24,7 +24,7 @@ use std::sync::{Arc, Mutex};
 
 use agent_authorization::{Approval, AuthorizationError, GrantEnvelope};
 use agent_contracts::{JobAssignment, MAX_MESSAGE_BYTES, ResultStatus, validate_id};
-use agent_control::{ControlJob, ReconciliationResolution};
+use agent_control::{ControlJob, ManagedService, ReconciliationResolution};
 use agent_control_plane::{ControlPlane, ControlPlaneError, JobSubmission};
 use agent_dispatch::{
     DispatchError, DispatchFailurePolicy, DispatchPlan as SharedPlan, mark_dispatched,
@@ -229,6 +229,39 @@ fn job_view(job: &ControlJob) -> v1::JobView {
         dispatched_at_unix_ms: job.dispatched_at_unix_ms.unwrap_or(0),
         session_id: job.session_id.clone().unwrap_or_default(),
         error_code: job.error_code.clone().unwrap_or_default(),
+    }
+}
+
+fn service_view(service: &ManagedService) -> v1::ServiceView {
+    v1::ServiceView {
+        tenant_id: service.tenant_id.clone(),
+        host_id: service.host_id.clone(),
+        agent_id: service.agent_id.clone(),
+        service_id: service.service_id.clone(),
+        observed_at_unix_ms: service.observed_at_unix_ms,
+        truncated: service.truncated,
+        instance_count: service.instance_count() as u32,
+        total_rss_kib: service.total_rss_kib(),
+        total_fds: service.total_fds(),
+        instances: service
+            .instances
+            .iter()
+            .map(|instance| v1::ServiceInstanceView {
+                instance_id: instance.instance_id.clone(),
+                pid: instance.pid,
+                name: instance.name.clone(),
+                executable: instance.executable.clone(),
+                cgroup: instance.cgroup.clone(),
+                uid: instance.uid,
+                state: instance.state.clone(),
+                threads: instance.threads,
+                rss_kib: instance.rss_kib,
+                fd_count: instance.fd_count,
+                uptime_ms: instance.uptime_ms,
+                cpu_percent: instance.cpu_percent.unwrap_or(0.0),
+                cpu_measured: instance.cpu_percent.is_some(),
+            })
+            .collect(),
     }
 }
 
@@ -591,6 +624,39 @@ impl v1::control_api_server::ControlApi for ControlApi {
         Ok(Response::new(v1::JobResponse {
             api_version: API_VERSION,
             job: Some(job_view(&job)),
+        }))
+    }
+
+    async fn list_services(
+        &self,
+        request: Request<v1::ListServicesRequest>,
+    ) -> Result<Response<v1::ListServicesResponse>, Status> {
+        let message = request.get_ref();
+        require_version(message.api_version)?;
+        require_tenant(&request, &message.tenant_id)?;
+        let services = lock(&self.control)?.store().services(&message.tenant_id);
+        Ok(Response::new(v1::ListServicesResponse {
+            api_version: API_VERSION,
+            services: services.iter().map(service_view).collect(),
+        }))
+    }
+
+    async fn get_service(
+        &self,
+        request: Request<v1::GetServiceRequest>,
+    ) -> Result<Response<v1::ServiceResponse>, Status> {
+        let message = request.get_ref();
+        require_version(message.api_version)?;
+        require_tenant(&request, &message.tenant_id)?;
+        let control = lock(&self.control)?;
+        let service = control
+            .store()
+            .service(&message.tenant_id, &message.service_id)
+            .ok_or_else(|| Status::not_found("service_not_found"))?;
+        let view = service_view(service);
+        Ok(Response::new(v1::ServiceResponse {
+            api_version: API_VERSION,
+            service: Some(view),
         }))
     }
 
@@ -1322,5 +1388,108 @@ mod tests {
             .await
             .expect_err("no transport");
         assert_eq!(error.code(), tonic::Code::FailedPrecondition);
+    }
+
+    #[tokio::test]
+    async fn services_are_listed_read_and_tenant_scoped() {
+        use agent_control::{ManagedService, ManagedServiceInstance};
+
+        let dir = TempDir::new();
+        let mut store = seeded(&dir.store_path());
+        store
+            .record_service_inventory(
+                "tenant-a",
+                "host-1",
+                "agent-1",
+                NOW,
+                false,
+                vec![ManagedService {
+                    tenant_id: "tenant-a".to_owned(),
+                    host_id: "host-1".to_owned(),
+                    agent_id: "agent-1".to_owned(),
+                    service_id: "unit:worker".to_owned(),
+                    observed_at_unix_ms: NOW,
+                    truncated: false,
+                    instances: vec![ManagedServiceInstance {
+                        instance_id: "inst-1".to_owned(),
+                        pid: 123,
+                        name: "worker".to_owned(),
+                        executable: "/usr/bin/worker".to_owned(),
+                        cgroup: "/system.slice/worker.service".to_owned(),
+                        uid: 1000,
+                        state: "sleeping".to_owned(),
+                        threads: 4,
+                        rss_kib: 2048,
+                        fd_count: 9,
+                        uptime_ms: 60_000,
+                        cpu_percent: Some(3.5),
+                    }],
+                }],
+            )
+            .expect("record services");
+
+        let (mut client, _) = start_api(store, PolicyEffect::Allow).await;
+        let listed = client
+            .list_services(authed(
+                v1::ListServicesRequest {
+                    api_version: API_VERSION,
+                    tenant_id: "tenant-a".to_owned(),
+                },
+                TOKEN_A,
+            ))
+            .await
+            .expect("list")
+            .into_inner();
+        assert_eq!(listed.services.len(), 1);
+        let view = &listed.services[0];
+        assert_eq!(view.service_id, "unit:worker");
+        assert_eq!(view.instance_count, 1);
+        assert_eq!(view.total_rss_kib, 2048);
+        assert_eq!(view.total_fds, 9);
+        assert_eq!(view.instances[0].cpu_percent, 3.5);
+        assert!(view.instances[0].cpu_measured);
+
+        let got = client
+            .get_service(authed(
+                v1::GetServiceRequest {
+                    api_version: API_VERSION,
+                    tenant_id: "tenant-a".to_owned(),
+                    service_id: "unit:worker".to_owned(),
+                },
+                TOKEN_A,
+            ))
+            .await
+            .expect("get")
+            .into_inner()
+            .service
+            .expect("service");
+        assert_eq!(got.agent_id, "agent-1");
+
+        let missing = client
+            .get_service(authed(
+                v1::GetServiceRequest {
+                    api_version: API_VERSION,
+                    tenant_id: "tenant-a".to_owned(),
+                    service_id: "unit:missing".to_owned(),
+                },
+                TOKEN_A,
+            ))
+            .await
+            .expect_err("missing");
+        assert_eq!(missing.code(), tonic::Code::NotFound);
+
+        let other = client
+            .list_services(authed(
+                v1::ListServicesRequest {
+                    api_version: API_VERSION,
+                    tenant_id: "tenant-a".to_owned(),
+                },
+                TOKEN_B,
+            ))
+            .await;
+        assert_eq!(
+            other.expect_err("tenant mismatch").code(),
+            tonic::Code::PermissionDenied
+        );
     }
 }

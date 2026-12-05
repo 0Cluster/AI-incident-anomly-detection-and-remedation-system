@@ -280,6 +280,7 @@ dependencies = [
  "agent-journal",
  "agent-policy",
  "agent-protocol",
+ "agent-services",
  "agent-session",
  "agent-transport",
  "rcgen",
@@ -288,6 +289,16 @@ dependencies = [
  "tokio",
  "tokio-stream",
  "tonic",
+]
+
+[[package]]
+name = "agent-services"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "sha2",
+ "thiserror",
 ]
 
 [[package]]
@@ -943,6 +954,7 @@ dependencies = [
  "agent-policy",
  "agent-protocol",
  "agent-runner",
+ "agent-services",
  "agent-transport",
  "rcgen",
  "serde_json",

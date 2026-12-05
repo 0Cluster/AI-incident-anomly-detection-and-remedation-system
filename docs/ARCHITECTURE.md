@@ -62,6 +62,7 @@ written. For current verified status and test counts see
 - [Agent Execution Loop](#agent-execution-loop)
 - [Remote Agent Deployment Artifacts](#deployment-artifacts)
 - [R4 — Bounded, Redacted Telemetry and Load/Failure Tests](#r4-observability)
+- [Service Observability Foundation](#service-observability)
 
 ## Part I — Control Plane
 
@@ -6399,3 +6400,123 @@ harness.
 - live Kafka/MySQL/host diagnostics or hosted LLM/judge calls.
 
 The Java ingestion/AI stack was not changed in this increment.
+
+---
+
+<a id="service-observability"></a>
+
+### 35. Service Observability Foundation
+
+**Status:** Implemented and tested for the local slices; not a complete
+service-observability platform. systemd D-Bus discovery, container runtime
+APIs, HTTPS health checks, cgroup throttling metrics, a time-series database, a
+running Flink anomaly job, anomaly history in MCP, and the two-service
+acceptance demonstration are not implemented.
+
+#### Discovery and identity
+
+`agent-services` scans a bounded `/proc` (default 4096 processes), reads each
+process's stat/status/cgroup/exe/fd entries with byte bounds, and groups
+instances into services:
+
+```text
+container:<12-hex>   from docker-/libpod-/cri-containerd- cgroup markers
+unit:<name>          from a .service or .scope cgroup segment
+process:<basename>   fallback when neither is present
+```
+
+Instance identity is `inst-` + truncated SHA-256 of `pid:start_time_ticks`, so
+a restarted process with the same PID gets a new identity. Kernel threads are
+excluded. Snapshots are capped at 256 services and 64 KiB of JSON. A
+`ServiceTracker` counts appeared/disappeared instances and restarts with
+bounded state.
+
+#### Monitoring
+
+`ProcessSampler` reports per-instance CPU percent (from `/proc` tick deltas),
+RSS, thread count, FD count, and uptime, filtered by an enabled-metric set.
+The first sample of an instance has no CPU value rather than a fabricated zero.
+cgroup v2 limits and CPU throttling counters are read from the instance's
+cgroup when available; PSI, network counters, and per-container runtime APIs
+are not collected yet.
+
+#### Health checks
+
+`HealthCheckConfig` validates bounded host, port, interval, timeout, and
+thresholds. `probe` implements:
+
+- TCP connect with a timeout;
+- plain HTTP GET with a fixed request shape, bounded response read, and an
+  expected status code.
+
+`HealthCheckState` requires `failure_threshold` consecutive failures before
+`Down` and `recovery_threshold` successes before `Up`; a single probe never
+declares an outage or a recovery. HTTPS is not implemented because no verified
+TLS client is wired here.
+
+#### Control-plane integration
+
+`agent.v1` adds a bounded `ServiceInventoryReport` on the existing
+bidirectional stream. The durable control store validates the snapshot against
+the registered agent/host, replaces that agent's previous snapshot, and keeps
+tenant-scoped service records. Memory-mode transport refuses the report with
+`service_inventory_requires_durable_store`. The `control.v1` API exposes
+`ListServices` and `GetService`, and the MCP gateway exposes `services.list`,
+`services.get`, and `services.inspect`.
+
+#### AI integration
+
+The investigation workflow has an optional `ServiceEvidencePort`. Service
+inventory and metrics become `TOOL_OUTPUT` evidence, are always untrusted, and
+pass through the same instruction-filtering and trace-redaction path as other
+tool output. The AI can correlate them but cannot approve or execute based on
+them.
+
+#### Flink detection logic
+
+`ServiceAnomalyDetector` computes EWMA plus median/MAD scores per
+tenant/host/service/instance/metric with a bounded window and bounded LRU series
+map. It emits a `ServiceAnomaly` carrying the observed value, baseline, score,
+severity, method, window size, detector version, and timestamp. A constant
+series uses a relative scale floor instead of dividing by zero. This is detector
+logic in `detection-engine`; it is not yet wired to a Kafka metrics topic or a
+Flink job.
+
+#### Time-series storage decision
+
+High-frequency samples are not written to MySQL. The control store keeps only
+the latest bounded inventory snapshot per agent. A Prometheus-compatible
+backend (Prometheus or VictoriaMetrics) is the intended long-term store, but no
+backend is deployed or verified here; there is no retention policy or query
+interface yet.
+
+#### Verification
+
+```text
+Rust   cargo fmt + clippy -D warnings PASS   255 tests, 0 failed
+Java   mvn test                             221 tests, 0 failures, 0 errors
+Python ruff + mypy PASS                     151 passed, 4 deselected
+```
+
+New Rust tests cover /proc fixture discovery, identity stability, service
+grouping, truncation, kernel-thread exclusion, restart tracking, bounded
+sampling, CPU deltas, health thresholds and recovery, TCP/HTTP probes, durable
+inventory persistence/replacement, transport recording (durable and memory
+modes), control API list/get, and MCP service tools. New Java tests cover
+stable-series suppression, spike detection, constant-series change detection,
+instance isolation, bounded series state, and invalid metrics/configs. New
+Python tests cover untrusted service evidence in the workflow and the FastAPI
+endpoint.
+
+#### Remaining
+
+- systemd D-Bus and real container runtime discovery, plus manual logical
+  service registration overrides.
+- Service-to-process relationship beyond instance grouping; listening ports.
+- PSI, network counters, and configurable collection intervals.
+- HTTPS health checks with a verified CA.
+- MySQL service inventory/anomaly tables and a metrics backend.
+- A Flink 2.0 job, Kafka anomaly topic, correlation, and incident creation.
+- Anomaly history and service logs/traces in MCP.
+- Live AI-to-MCP service diagnostics.
+- Two-example-service acceptance demonstration.

@@ -114,8 +114,9 @@ enforcement, deployment artifacts, and telemetry.
 - **Implemented locally:** six bounded R0 diagnostics, journal recovery, mTLS
   bidirectional gRPC, hashed enrollment, rotating session resume, grant
   verification before execution, typed helper protocol with durable audit,
-  runner/serve with heartbeats and graceful shutdown, redacted telemetry, and
-  measured one-shot/idle resource use.
+  runner/serve with heartbeats and graceful shutdown, redacted telemetry,
+  bounded service discovery/monitoring/health checks, and measured
+  one-shot/idle resource use.
 - **Not implemented:** a real root/setuid helper and verified privilege
   separation, systemd deployment (templates only), TLS-1.3-only enforcement in
   the live transport, and external telemetry exporters.
@@ -429,7 +430,7 @@ must use a real cancellation or subprocess-kill path.
 | Lakehouse | Iceberg 1.11 + Trino 476, local REST catalog + MinIO | Implemented Day 8 | Append-only alert table, checkpoint-committed snapshots, `$files`/`$snapshots` and historical reads; Paimon not implemented |
 | Retrieval | Qdrant | Implemented Day 11 | Tenant-scoped dense + BM25/RRF runbook evidence; lexical hash embedding by default |
 | AI | Groq + offline mock fallback | Implemented Day 11/12; hosted unverified | RAG/ReAct investigation and read-only Platform MCP; hosted calls require credentials |
-| Rust remote agent | Rust 1.99 + Tokio + tonic/prost + JSONL journal/control store | Implemented through R4 (R0 diagnostics, journal, mTLS transport, control store, enrollment, policy, grants, dispatch, API, MCP, runner, telemetry) | Durable job/session state, signed grants verified before execution, certificate-bound sessions, a serve loop, and redacted telemetry; real root helper, KMS custody, and external CRL/OCSP not implemented |
+| Rust remote agent | Rust 1.99 + Tokio + tonic/prost + JSONL journal/control store | Implemented through R4 plus service observability (R0 diagnostics, journal, mTLS transport, control store, enrollment, policy, grants, dispatch, API, MCP, runner, telemetry, bounded service inventory) | Durable job/session state, signed grants verified before execution, certificate-bound sessions, a serve loop, and redacted telemetry; real root helper, KMS custody, and external CRL/OCSP not implemented |
 
 ### The Spring Boot override
 

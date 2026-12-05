@@ -256,6 +256,13 @@ class DiagnosticPort(Protocol):
 
 
 @runtime_checkable
+class ServiceEvidencePort(Protocol):
+    """Read-only service inventory/metrics for one host."""
+
+    def services(self, host_id: str) -> tuple[dict[str, Any], ...]: ...
+
+
+@runtime_checkable
 class PolicyPort(Protocol):
     def evaluate(
         self,
@@ -353,6 +360,7 @@ class WorkflowEngine:
         grants: GrantPort | None = None,
         execution: ExecutionPort | None = None,
         planner: PlannerPort | None = None,
+        services: ServiceEvidencePort | None = None,
         tracer: WorkflowTracer | None = None,
         host_id: str = "host-1",
         max_hops: int = MAX_HOPS,
@@ -363,6 +371,7 @@ class WorkflowEngine:
         self.grants = grants
         self.execution = execution
         self.planner = planner
+        self.services = services
         self.tracer = tracer
         self.host_id = host_id
         self.max_hops = max(1, min(max_hops, MAX_HOPS))
@@ -381,6 +390,38 @@ class WorkflowEngine:
             {"incident_id": context.incident_id},
         )
 
+        if self.services is not None:
+            reported: tuple[dict[str, Any], ...] = ()
+            try:
+                reported = tuple(self.services.services(self.host_id))[:MAX_EVIDENCE]
+            except Exception:  # noqa: BLE001 - an unavailable evidence source is not a fact
+                reported = ()
+            for index, item in enumerate(reported):
+                statement = neutralise_untrusted_text(
+                    "service={} state={} instances={} rss_kib={} note={}".format(
+                        item.get("service_id", "unknown"),
+                        item.get("state", "unknown"),
+                        item.get("instances", 0),
+                        item.get("rss_kib", 0),
+                        item.get("note", ""),
+                    )
+                )
+                evidence.append(
+                    Evidence(
+                        id=f"svc-{index}",
+                        kind=EvidenceKind.TOOL_OUTPUT,
+                        statement=statement,
+                        source="service-inventory",
+                        confidence=Confidence.LOW,
+                    )
+                )
+            self._trace(
+                states,
+                trace,
+                WorkflowState.COLLECT_INITIAL_EVIDENCE,
+                "service_evidence",
+                {"count": len(reported), "trusted": False},
+            )
         self._trace(
             states,
             trace,

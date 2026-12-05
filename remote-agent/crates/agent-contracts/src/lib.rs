@@ -14,7 +14,8 @@ use prost::Message;
 pub use v1::{
     AgentError, AgentHello, AgentMessage, Capabilities, Heartbeat, HeartbeatAck, JobAssignment,
     JobCancellation, JobCancellationAck, JobProgress, JobResult, JobResultAck, ResultStatus,
-    ResumeHello, ServerError, ServerHello, ServerMessage,
+    ResumeHello, ServerError, ServerHello, ServerMessage, ServiceInstanceReport,
+    ServiceInventoryReport,
 };
 
 /// The only wire protocol version this build implements.
@@ -33,6 +34,9 @@ pub const MAX_SESSION_TOKEN_CHARS: usize = 128;
 pub const MAX_ERROR_CODE_CHARS: usize = 64;
 pub const MAX_ERROR_MESSAGE_CHARS: usize = 512;
 pub const MAX_CAPABILITIES: usize = 32;
+pub const MAX_SERVICE_REPORTS: usize = 256;
+pub const MAX_SERVICE_INSTANCES: usize = 64;
+pub const MAX_SERVICE_TEXT_CHARS: usize = 512;
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum ContractError {
@@ -152,6 +156,60 @@ pub fn validate_capabilities(capabilities: &[String]) -> Result<(), ContractErro
         {
             return Err(ContractError::InvalidField("capability"));
         }
+    }
+    Ok(())
+}
+
+/// Validate a bounded service inventory report from an agent.
+///
+/// The report is inventory data, never an instruction. Text fields must be
+/// bounded and free of control characters, counts are capped, and CPU values
+/// must be finite and non-negative.
+pub fn validate_service_inventory(report: &ServiceInventoryReport) -> Result<(), ContractError> {
+    if report.generated_at_unix_ms == 0 {
+        return Err(ContractError::InvalidField("generated_at_unix_ms"));
+    }
+    if report.instances.len() > MAX_SERVICE_REPORTS {
+        return Err(ContractError::InvalidField("service_inventory"));
+    }
+    for instance in &report.instances {
+        validate_service_text(&instance.service_id, "service_id")?;
+        validate_service_text(&instance.instance_id, "instance_id")?;
+        validate_service_text(&instance.name, "name")?;
+        if instance.pid == 0 {
+            return Err(ContractError::InvalidField("pid"));
+        }
+        if instance.cgroup.chars().count() > MAX_SERVICE_TEXT_CHARS
+            || instance.cgroup.chars().any(char::is_control)
+        {
+            return Err(ContractError::InvalidField("cgroup"));
+        }
+        if instance.executable.chars().count() > MAX_SERVICE_TEXT_CHARS
+            || instance.executable.chars().any(char::is_control)
+        {
+            return Err(ContractError::InvalidField("executable"));
+        }
+        if instance.state.chars().count() > 32 || instance.state.chars().any(char::is_control) {
+            return Err(ContractError::InvalidField("state"));
+        }
+        if instance.threads == 0 || instance.threads > 65_536 {
+            return Err(ContractError::InvalidField("threads"));
+        }
+        if instance.fd_count > 1_000_000 {
+            return Err(ContractError::InvalidField("fd_count"));
+        }
+        if let Some(cpu) = instance.cpu_percent
+            && (!cpu.is_finite() || cpu < 0.0 || cpu > 100.0 * 1024.0)
+        {
+            return Err(ContractError::InvalidField("cpu_percent"));
+        }
+    }
+    Ok(())
+}
+
+fn validate_service_text(value: &str, field: &'static str) -> Result<(), ContractError> {
+    if value.is_empty() || value.chars().count() > 128 || value.chars().any(char::is_control) {
+        return Err(ContractError::InvalidField(field));
     }
     Ok(())
 }

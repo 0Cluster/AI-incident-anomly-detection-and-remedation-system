@@ -43,7 +43,9 @@ use agent_contracts::{
     AgentMessage, JobAssignment, MAX_MESSAGE_BYTES, PROTOCOL_VERSION, ResultStatus, ServerError,
     ServerHello, ServerMessage,
 };
-use agent_control::{ControlError, ControlJob, ControlStore};
+use agent_control::{
+    ControlError, ControlJob, ControlStore, ManagedService, ManagedServiceInstance,
+};
 use agent_dispatch::{
     DispatchError, DispatchFailurePolicy, DispatchOutcome, DispatchPlan, mark_dispatched,
     prepare as prepare_dispatch, reconcile as reconcile_job_in_store, send_failure,
@@ -98,6 +100,9 @@ impl PublishedEnrollment {
 /// Where enrollment grants live. `Memory` is the Day 15 authority and loses
 /// state on restart. `Durable` is the R1a/R1b control store and survives a
 /// restart. Both use the same single-use semantics.
+// Constructed once per service; the store is intentionally inline so the
+// durable path does not add an allocation and indirection per call.
+#[allow(clippy::large_enum_variant)]
 pub enum EnrollmentSource {
     Memory(EnrollmentAuthority),
     Durable(ControlStore),
@@ -671,6 +676,11 @@ impl TransportService {
         })??)
     }
 
+    /// Services currently recorded in the durable control store.
+    pub fn services(&self, tenant_id: &str) -> Result<Vec<ManagedService>, TransportError> {
+        self.with_control_store_mut(|store| store.services(tenant_id))
+    }
+
     /// Read one job from the durable control store, not the agent journal.
     pub fn control_job(
         &self,
@@ -958,6 +968,67 @@ impl TransportService {
                     Ok(ack) => server_message(server_message::Body::ResultAck(ack)),
                     Err(error) => server_error(error.code(), &result.job_id),
                 })
+            }
+            agent_message::Body::ServiceInventory(report) => {
+                if agent_contracts::validate_service_inventory(&report).is_err() {
+                    return Some(server_error("invalid_service_inventory", ""));
+                }
+                let identity = {
+                    let session = session.lock().ok()?;
+                    (
+                        session.tenant_id().to_owned(),
+                        session.host_id().to_owned(),
+                        session.agent_id().to_owned(),
+                    )
+                };
+                let mut grouped: std::collections::BTreeMap<String, Vec<ManagedServiceInstance>> =
+                    std::collections::BTreeMap::new();
+                for instance in &report.instances {
+                    grouped
+                        .entry(instance.service_id.clone())
+                        .or_default()
+                        .push(ManagedServiceInstance {
+                            instance_id: instance.instance_id.clone(),
+                            pid: instance.pid,
+                            name: instance.name.clone(),
+                            executable: instance.executable.clone(),
+                            cgroup: instance.cgroup.clone(),
+                            uid: instance.uid,
+                            state: instance.state.clone(),
+                            threads: instance.threads,
+                            rss_kib: instance.rss_kib,
+                            fd_count: instance.fd_count,
+                            uptime_ms: instance.uptime_ms,
+                            cpu_percent: instance.cpu_percent,
+                        });
+                }
+                let services: Vec<ManagedService> = grouped
+                    .into_iter()
+                    .map(|(service_id, instances)| ManagedService {
+                        tenant_id: identity.0.clone(),
+                        host_id: identity.1.clone(),
+                        agent_id: identity.2.clone(),
+                        service_id,
+                        observed_at_unix_ms: report.generated_at_unix_ms,
+                        truncated: report.truncated,
+                        instances,
+                    })
+                    .collect();
+                let mut authority = self.inner.authority.lock().ok()?;
+                let EnrollmentSource::Durable(store) = &mut *authority else {
+                    return Some(server_error("service_inventory_requires_durable_store", ""));
+                };
+                match store.record_service_inventory(
+                    &identity.0,
+                    &identity.1,
+                    &identity.2,
+                    report.generated_at_unix_ms,
+                    report.truncated,
+                    services,
+                ) {
+                    Ok(_) => None,
+                    Err(error) => Some(server_error(error.code(), "")),
+                }
             }
             // Progress and capability advertisements are informational until a
             // later contract version defines an acknowledgement.
@@ -2263,5 +2334,116 @@ mod tests {
         };
         assert_eq!(denial.denial_code, "certificate_binding_mismatch");
         assert_eq!(server.service.connected_sessions().expect("sessions"), 0);
+    }
+
+    fn service_inventory(now: u64) -> agent_contracts::ServiceInventoryReport {
+        agent_contracts::ServiceInventoryReport {
+            generated_at_unix_ms: now,
+            truncated: false,
+            instances: vec![agent_contracts::ServiceInstanceReport {
+                service_id: "unit:worker".to_owned(),
+                instance_id: "inst-1".to_owned(),
+                pid: 1234,
+                name: "worker".to_owned(),
+                executable: "/usr/bin/worker".to_owned(),
+                cgroup: "/system.slice/worker.service".to_owned(),
+                uid: 1000,
+                state: "sleeping".to_owned(),
+                threads: 4,
+                rss_kib: 2048,
+                fd_count: 7,
+                uptime_ms: 60_000,
+                cpu_percent: Some(2.5),
+            }],
+        }
+    }
+
+    #[tokio::test]
+    async fn a_durable_session_records_a_bounded_service_inventory() {
+        let (server, _path) = start_durable_server("service-inventory").await;
+        let issued = server
+            .service
+            .issue_enrollment(
+                "tenant-a",
+                "host-1",
+                "prod",
+                "agent-1",
+                capabilities(&["host.uptime.inspect"]),
+                MIN_TTL_MS,
+                now_unix_ms(),
+            )
+            .expect("issue");
+        let (_client, sender, _stream, hello) = connect(&server, issued.expose_secret()).await;
+        assert!(hello.denial_code.is_empty());
+        let now = now_unix_ms();
+        sender
+            .send(AgentMessage {
+                protocol_version: PROTOCOL_VERSION,
+                body: Some(agent_message::Body::ServiceInventory(service_inventory(
+                    now,
+                ))),
+            })
+            .await
+            .expect("send inventory");
+
+        let mut services = Vec::new();
+        for _ in 0..200 {
+            services = server.service.services("tenant-a").expect("services");
+            if !services.is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(services.len(), 1);
+        let service = &services[0];
+        assert_eq!(service.service_id, "unit:worker");
+        assert_eq!(service.host_id, "host-1");
+        assert_eq!(service.agent_id, "agent-1");
+        assert_eq!(service.instances.len(), 1);
+        assert_eq!(service.instances[0].cpu_percent, Some(2.5));
+        assert_eq!(service.total_rss_kib(), 2048);
+        assert_eq!(service.total_fds(), 7);
+        // Status queries are tenant-scoped.
+        assert!(
+            server
+                .service
+                .services("tenant-b")
+                .expect("services")
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn memory_mode_refuses_service_inventory() {
+        let server = start_server("service-inventory-memory").await;
+        let issued = server
+            .service
+            .issue_enrollment(
+                "tenant-a",
+                "host-1",
+                "prod",
+                "agent-1",
+                capabilities(&["host.uptime.inspect"]),
+                MIN_TTL_MS,
+                now_unix_ms(),
+            )
+            .expect("issue");
+        let (_client, sender, mut stream, _hello) = connect(&server, issued.expose_secret()).await;
+        sender
+            .send(AgentMessage {
+                protocol_version: PROTOCOL_VERSION,
+                body: Some(agent_message::Body::ServiceInventory(service_inventory(
+                    now_unix_ms(),
+                ))),
+            })
+            .await
+            .expect("send inventory");
+        let response = stream.message().await.expect("response").expect("message");
+        match response.body {
+            Some(server_message::Body::Error(error)) => {
+                assert_eq!(error.code, "service_inventory_requires_durable_store");
+            }
+            other => panic!("expected server error, got {other:?}"),
+        }
     }
 }

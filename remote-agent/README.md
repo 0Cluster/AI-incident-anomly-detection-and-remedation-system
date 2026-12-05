@@ -31,6 +31,7 @@ testable pieces:
 18. An allowlisted MCP stdio gateway over the authenticated control API.
 19. Bounded, redacted telemetry with counters and JSON Lines export.
 20. An immutable, signed, versioned playbook registry.
+21. Bounded service discovery, monitoring, and health checks.
 21. An agent-side execution loop that consumes assignments through the gate and
     reports bounded results.
 
@@ -403,6 +404,19 @@ JSON result. The transport mirrors accepted results into the durable control
 store. It is a library loop, not a daemon: no reconnect, heartbeat, or
 cancellation handling yet.
 
+### Service observability
+
+`agent-services` discovers bounded `/proc` process instances, groups them by
+cgroup container or systemd unit into stable service identities, tracks
+restarts, samples CPU/RSS/threads/FDs/uptime, and runs bounded TCP/HTTP health
+checks with failure and recovery thresholds. `node-agent services` prints the
+bounded inventory. Agents report inventories over the mTLS stream into the
+durable control store; the control API exposes `ListServices`/`GetService` and
+the MCP gateway exposes `services.list`/`get`/`inspect`. The AI workflow can
+consume service evidence only as untrusted tool output. The Flink module has a
+bounded EWMA + median/MAD detector; it is not yet wired to a Kafka topic or a
+running job.
+
 ### Playbook registry
 
 `agent-playbook` verifies Ed25519-signed, content-hashed playbooks from trusted
@@ -548,11 +562,11 @@ cargo run -q -p node-agent -- \
   --pretty
 ```
 
-Full workspace suite: **239 passed, 0 failed** (authorization 17, config 7, contracts 7,
-control 27, control-api 8, control-plane 7, core 10, diagnostics 8, dispatch 2,
-enrollment 10, gate 14, helper 10, journal 15, mcp 4, observability 7, outbox 4,
-pki 7, policy 6, protocol 4, redaction 10, session 20, transport 16, CLI 10,
-ops-console 3, playbook 5, runner 1).
+Full workspace suite: **256 passed, 0 failed** (authorization 17, config 7, contracts 7,
+control 29, control-api 9, control-plane 7, core 10, diagnostics 8, dispatch 2,
+enrollment 10, gate 14, helper 10, journal 15, mcp 5, observability 7, outbox 4,
+pki 7, policy 6, protocol 4, redaction 10, session 20, transport 18, CLI 10,
+ops-console 3, playbook 5, runner 1, services 9).
 
 Unknown operation and extra-argument behavior:
 

@@ -85,3 +85,32 @@ fn help_exits_zero_without_running_a_diagnostic() {
     assert!(stdout.contains("host.memory.inspect"));
     assert!(stdout.contains("accepts no shell or SQL command"));
 }
+
+#[test]
+fn services_discovery_returns_a_bounded_structured_inventory() {
+    let (code, value) = run(&["services", "--max-processes", "128", "--max-services", "16"]);
+    assert_eq!(code, 0, "{value}");
+    assert_eq!(value["schema_version"], 1);
+    assert!(value["instances"].is_array());
+    assert!(value["instances"].as_array().expect("instances").len() <= 128);
+    assert!(value["services"].as_u64().expect("services") <= 16);
+    for instance in value["instances"].as_array().expect("instances") {
+        assert!(instance["service_id"].as_str().expect("id").len() <= 128);
+        assert!(
+            instance["instance_id"]
+                .as_str()
+                .expect("id")
+                .starts_with("inst-")
+        );
+        assert!(instance["pid"].as_u64().is_some());
+    }
+}
+
+#[test]
+fn services_rejects_invalid_bounds() {
+    let output = Command::new(env!("CARGO_BIN_EXE_node-agent"))
+        .args(["services", "--max-processes", "not-a-number"])
+        .output()
+        .expect("run");
+    assert_eq!(output.status.code(), Some(2));
+}

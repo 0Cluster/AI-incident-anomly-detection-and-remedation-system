@@ -42,6 +42,16 @@ class EvidenceInput(BaseModel):
     confidence: Literal["low", "medium", "high"] = "medium"
 
 
+class ServiceInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    service_id: str = Field(min_length=1, max_length=128)
+    state: str = Field(default="unknown", max_length=64)
+    instances: int = Field(default=0, ge=0, le=1_000)
+    rss_kib: int = Field(default=0, ge=0)
+    note: str = Field(default="", max_length=500)
+
+
 class ApprovalInput(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -62,6 +72,7 @@ class InvestigationRequest(BaseModel):
     playbook_version: int = Field(default=1, ge=1, le=100_000)
     risk_class: Literal["R0", "R1", "R2", "R3", "R4"] = "R3"
     approval: ApprovalInput | None = None
+    services: list[ServiceInput] = Field(default_factory=list, max_length=32)
     verify: bool = True
 
     @model_validator(mode="after")
@@ -187,6 +198,23 @@ class _FixtureApprovals:
         )
 
 
+class _FixtureServices:
+    def __init__(self, services: list[ServiceInput]) -> None:
+        self._services = services
+
+    def services(self, host_id: str) -> tuple[dict[str, object], ...]:
+        return tuple(
+            {
+                "service_id": item.service_id,
+                "state": item.state,
+                "instances": item.instances,
+                "rss_kib": item.rss_kib,
+                "note": item.note,
+            }
+            for item in self._services
+        )
+
+
 class _FixtureExecution:
     def __init__(self, verify: bool) -> None:
         self._verify = verify
@@ -230,6 +258,7 @@ def run_investigation(auth: AuthContext, request: InvestigationRequest) -> dict[
         grants=approvals,
         execution=_FixtureExecution(request.verify),
         planner=_RequestPlanner(request),
+        services=_FixtureServices(request.services) if request.services else None,
     )
     result = engine.run(context, evidence)
     return {

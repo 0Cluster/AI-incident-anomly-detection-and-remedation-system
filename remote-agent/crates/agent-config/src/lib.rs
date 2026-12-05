@@ -174,6 +174,13 @@ pub struct AgentConfig {
     pub log_level: LogLevel,
     #[serde(default)]
     pub diagnostics: BTreeSet<String>,
+    /// Report a bounded service inventory when a session is established.
+    #[serde(default = "default_true")]
+    pub service_reporting: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 const OVERRIDES: &[&str] = &[
@@ -331,6 +338,7 @@ impl AgentConfig {
             "reconnect_max_ms": self.reconnect_max_ms,
             "log_level": self.log_level.as_str(),
             "diagnostics": self.diagnostics,
+            "service_reporting": self.service_reporting,
             "enrollment_token": "<file>",
         })
     }
@@ -428,6 +436,7 @@ mod tests {
         let config = AgentConfig::load(&path, &env(&[])).expect("load");
         assert_eq!(config.agent_id, "agent-1");
         assert_eq!(config.max_concurrent_jobs, 4);
+        assert!(config.service_reporting);
         let summary = config.summary().to_string();
         assert!(summary.contains("host.memory.inspect"));
         assert!(!summary.contains("enr_"));

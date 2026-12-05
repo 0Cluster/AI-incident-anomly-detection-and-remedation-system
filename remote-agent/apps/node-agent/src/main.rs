@@ -23,6 +23,7 @@ use agent_observability::{JsonLogger, LogLevel as EventLevel};
 use agent_policy::LocalPolicy;
 use agent_protocol::{OperationRequest, OperationStatus, now_unix_ms};
 use agent_runner::{AgentRunner, RunnerConfig};
+use agent_services::{DiscoveryConfig, discover};
 use agent_transport::client_tls_config;
 use serde_json::{Map, Value, json};
 use tonic::transport::Channel;
@@ -38,6 +39,12 @@ enum Command {
         config: String,
         max_results: Option<usize>,
         max_sessions: Option<usize>,
+    },
+    Services {
+        proc_root: String,
+        max_processes: Option<usize>,
+        max_services: Option<usize>,
+        pretty: bool,
     },
     Help,
     Version,
@@ -72,6 +79,12 @@ async fn main() -> ExitCode {
         }
         Command::Once(cli) => run_once(cli).await,
         Command::Status { config } => run_status(&config),
+        Command::Services {
+            proc_root,
+            max_processes,
+            max_services,
+            pretty,
+        } => run_services(&proc_root, max_processes, max_services, pretty),
         Command::Serve {
             config,
             max_results,
@@ -115,6 +128,50 @@ async fn run_once(cli: Cli) -> ExitCode {
         | OperationStatus::InvalidArguments
         | OperationStatus::Unsupported => ExitCode::from(2),
         OperationStatus::Timeout | OperationStatus::Error => ExitCode::from(3),
+    }
+}
+
+fn run_services(
+    proc_root: &str,
+    max_processes: Option<usize>,
+    max_services: Option<usize>,
+    pretty: bool,
+) -> ExitCode {
+    let mut config = DiscoveryConfig::with_proc_root(proc_root);
+    if let Some(value) = max_processes {
+        config.max_processes = value;
+    }
+    if let Some(value) = max_services {
+        config.max_services = value;
+    }
+    let inventory = match discover(&config) {
+        Ok(inventory) => inventory,
+        Err(error) => {
+            eprintln!("node-agent: {error}");
+            return ExitCode::from(3);
+        }
+    };
+    let bytes = match inventory.to_json_bounded() {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            eprintln!("node-agent: {error}");
+            return ExitCode::from(3);
+        }
+    };
+    let value: Value = match serde_json::from_slice(&bytes) {
+        Ok(value) => value,
+        Err(_) => return ExitCode::from(3),
+    };
+    match if pretty {
+        serde_json::to_string_pretty(&value)
+    } else {
+        serde_json::to_string(&value)
+    } {
+        Ok(json) => {
+            println!("{json}");
+            ExitCode::SUCCESS
+        }
+        Err(_) => ExitCode::from(3),
     }
 }
 
@@ -263,7 +320,7 @@ async fn run_serve(
             Arc::new(SystemDiagnostics),
             MAX_OUTPUT_BYTES,
         );
-        let runner = AgentRunner::new(
+        let mut runner = AgentRunner::new(
             RunnerConfig::new(
                 config.tenant_id.clone(),
                 config.host_id.clone(),
@@ -276,6 +333,9 @@ async fn run_serve(
             GrantVerifier::new(trusted.clone()),
             runtime,
         );
+        if config.service_reporting {
+            runner = runner.with_service_reporting(agent_services::DiscoveryConfig::default());
+        }
         logger.info(
             "session_connecting",
             Map::from_iter([
@@ -401,6 +461,17 @@ fn parse_command(args: &[String]) -> Result<Command, String> {
         "status" => Ok(Command::Status {
             config: option_value(args, "--config")?.to_owned(),
         }),
+        "services" => Ok(Command::Services {
+            proc_root: args
+                .iter()
+                .position(|arg| arg == "--root")
+                .and_then(|index| args.get(index + 1))
+                .cloned()
+                .unwrap_or_else(|| "/proc".to_owned()),
+            max_processes: optional_number(args, "--max-processes")?,
+            max_services: optional_number(args, "--max-services")?,
+            pretty: args.iter().any(|arg| arg == "--pretty"),
+        }),
         "serve" => Ok(Command::Serve {
             config: option_value(args, "--config")?.to_owned(),
             max_results: optional_number(args, "--max-results")?,
@@ -485,6 +556,7 @@ fn print_usage() {
          Usage:\n\
            node-agent --operation <operation-id> [--arguments <json>] [--request-id <id>] [--pretty]\n\
            node-agent status --config <path>\n\
+           node-agent services [--root /proc] [--max-processes N] [--max-services N] [--pretty]\n\
            node-agent serve --config <path> [--max-results <n>] [--max-sessions <n>]\n\
          \n\
          Registered R0 operations:\n\
@@ -495,7 +567,9 @@ fn print_usage() {
            host.network.inspect\n\
            host.uptime.inspect\n\
          \n\
-         The agent is unprivileged and accepts no shell or SQL command.\n\
+         `services` performs read-only /proc discovery, grouping processes by\n\
+         cgroup unit or container, with bounded output. The agent is\n\
+         unprivileged and accepts no shell or SQL command.\n\
          `serve` uses the control-plane endpoint, TLS files, enrollment token\n\
          file, and trusted grant key from the configuration document.\n\
          OPS_AGENT_<FIELD> environment variables override allowlisted fields.",

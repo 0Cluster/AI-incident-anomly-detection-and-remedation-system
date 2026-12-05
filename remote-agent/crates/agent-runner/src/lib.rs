@@ -17,6 +17,7 @@ use agent_contracts::{AgentMessage, JobResult, PROTOCOL_VERSION, ResultStatus};
 use agent_core::AgentRuntime;
 use agent_gate::{AuthorizedExecutor, GateError, SessionBinding};
 use agent_protocol::OperationStatus;
+use agent_services::{DiscoveryConfig, MonitorConfig, ProcessSampler, ServiceError, discover};
 use serde_json::Value;
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
@@ -97,6 +98,8 @@ pub struct RunnerSummary {
     pub assignments_executed: usize,
     pub results_accepted: usize,
     pub heartbeats_acknowledged: u64,
+    pub services_reported: usize,
+    pub service_report_error: Option<String>,
 }
 
 /// One bounded agent session.
@@ -105,6 +108,7 @@ pub struct AgentRunner {
     executor: AuthorizedExecutor,
     session_id: Option<String>,
     binding: Option<(String, String, String)>,
+    service_reporting: Option<DiscoveryConfig>,
 }
 
 impl AgentRunner {
@@ -114,7 +118,15 @@ impl AgentRunner {
             executor: AuthorizedExecutor::new(verifier, runtime),
             session_id: None,
             binding: None,
+            service_reporting: None,
         }
+    }
+
+    /// Report a bounded service inventory once the session is established.
+    /// Discovery failure never drops the session; it is recorded in the summary.
+    pub fn with_service_reporting(mut self, config: DiscoveryConfig) -> Self {
+        self.service_reporting = Some(config);
+        self
     }
 
     pub fn session_id(&self) -> Option<&str> {
@@ -202,6 +214,15 @@ impl AgentRunner {
         } else {
             None
         };
+        let mut services_reported = 0usize;
+        let mut service_report_error: Option<String> = None;
+        if let Some(discovery) = &self.service_reporting {
+            match report_services(&sender, discovery).await {
+                Ok(count) => services_reported = count,
+                Err(error) => service_report_error = Some(error.to_owned()),
+            }
+        }
+
         let mut heartbeats_acknowledged = 0u64;
         let mut assignments_executed = 0usize;
         let mut results_accepted = 0usize;
@@ -272,6 +293,8 @@ impl AgentRunner {
             assignments_executed,
             results_accepted,
             heartbeats_acknowledged,
+            services_reported,
+            service_report_error,
         })
     }
 }
@@ -322,6 +345,58 @@ pub fn payload_value(result: &JobResult) -> Result<Value, RunnerError> {
         return Ok(Value::Null);
     }
     serde_json::from_slice(&result.payload_json).map_err(|_| RunnerError::Serialization)
+}
+
+async fn report_services(
+    sender: &mpsc::Sender<AgentMessage>,
+    config: &DiscoveryConfig,
+) -> Result<usize, &'static str> {
+    let inventory = discover(config).map_err(|error: ServiceError| error.code())?;
+    let mut sampler = ProcessSampler::new(MonitorConfig::default());
+    let samples = sampler.sample(&inventory);
+    let cpu: std::collections::BTreeMap<&str, f64> = samples
+        .iter()
+        .filter_map(|sample| {
+            sample
+                .cpu_percent
+                .map(|value| (sample.instance_id.as_str(), value))
+        })
+        .collect();
+    let instances = inventory
+        .instances
+        .iter()
+        .take(agent_contracts::MAX_SERVICE_REPORTS)
+        .map(|instance| agent_contracts::ServiceInstanceReport {
+            service_id: instance.service_id.clone(),
+            instance_id: instance.instance_id.clone(),
+            pid: instance.pid,
+            name: instance.name.clone(),
+            executable: instance.executable.clone(),
+            cgroup: instance.cgroup.clone(),
+            uid: instance.uid,
+            state: format!("{:?}", instance.state).to_lowercase(),
+            threads: instance.threads,
+            rss_kib: instance.rss_kib,
+            fd_count: instance.fd_count,
+            uptime_ms: instance.uptime_ms,
+            cpu_percent: cpu.get(instance.instance_id.as_str()).copied(),
+        })
+        .collect();
+    let report = agent_contracts::ServiceInventoryReport {
+        generated_at_unix_ms: inventory.generated_at_unix_ms,
+        truncated: inventory.truncated,
+        instances,
+    };
+    agent_contracts::validate_service_inventory(&report)
+        .map_err(|_| "invalid_service_inventory")?;
+    sender
+        .send(AgentMessage {
+            protocol_version: PROTOCOL_VERSION,
+            body: Some(agent_message::Body::ServiceInventory(report)),
+        })
+        .await
+        .map_err(|_| "service_inventory_send_failed")?;
+    Ok(inventory.services)
 }
 
 pub fn now_unix_ms() -> u64 {
@@ -533,7 +608,8 @@ mod tests {
             ),
             GrantVerifier::new(trusted),
             runtime,
-        );
+        )
+        .with_service_reporting(agent_services::DiscoveryConfig::default());
         let handle = tokio::spawn(async move { runner.run(channel, 1).await });
 
         let mut session_id = None;
@@ -587,5 +663,8 @@ mod tests {
                 .state,
             ControlJobState::Succeeded
         );
+        assert!(summary.services_reported >= 1);
+        assert!(summary.service_report_error.is_none());
+        assert!(!service.services("tenant-a").expect("services").is_empty());
     }
 }

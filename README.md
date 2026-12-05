@@ -74,7 +74,7 @@ external service, root privilege, hosted credential, or benchmark was used.
 
 - `cargo fmt --all -- --check`: **PASS**.
 - `cargo clippy --workspace --all-targets -- -D warnings`: **PASS**.
-- `cargo test --workspace`: **239 passed, 0 failed**.
+- `cargo test --workspace`: **256 passed, 0 failed**.
 - R1c: exact-match policy, bound approvals, Ed25519 grants, local gate, durable
   job authorization, authorized-only outbox, and control-plane facade.
 - R1d: durable session registration/resume with rotating hashed tokens,
@@ -92,6 +92,12 @@ external service, root privilege, hosted credential, or benchmark was used.
   at gRPC Open.
 - R3: allowlisted MCP tools with fixed tenant/token and redacted results.
 - R4: bounded redacted event recorder, counters, and synthetic load tests.
+- Service observability: bounded `/proc` discovery grouped by cgroup unit or
+  container, stable instance IDs, restart tracking, CPU/RSS/threads/FDs/uptime
+  sampling, TCP/HTTP health checks with failure/recovery thresholds, inventory
+  reporting over the agent transport into the durable control store, control API
+  `ListServices`/`GetService`, MCP `services.list`/`get`/`inspect`, AI
+  service-evidence port, and a bounded EWMA + median/MAD Java detector.
 - R2: CA-side issue/rotate/revoke/CRL library and TLS-1.3-only config builder,
   typed Unix-socket helper protocol with peer-UID and grant checks plus a mock
   backend, and deterministic text/JSON redaction wired into the execution core.
@@ -145,8 +151,8 @@ Explicitly **NOT IMPLEMENTED OR NOT VERIFIED** in the current increment:
   policy/approval/grant/execution boundaries, untrusted tool-output filtering,
   and redacted traces. A successful command is not resolution; separate
   verification evidence is required.
-- `mvn -q test`: **216 Java tests, 0 failures, 0 errors** (4 MySQL and 2 Kafka integration tests skipped unless opt-in flags are set).
-- `uv run pytest -q -m 'not integration'`: **149 passed, 4 deselected**
+- `mvn -q test`: **221 Java tests, 0 failures, 0 errors** (4 MySQL and 2 Kafka integration tests skipped unless opt-in flags are set).
+- `uv run pytest -q -m 'not integration'`: **151 passed, 4 deselected**
   (including 15 new workflow tests).
 - These adapters are fixtures: no hosted LLM, Qdrant, Kafka, MySQL, or root
   privilege was used. Playbook registry, Langfuse/OTel exporters, and the full
@@ -1156,7 +1162,7 @@ uv run pytest -q
 uv run python -m ai_analyst.evaluation
 ```
 
-The Rust workspace suite is **239 passed, 0 failed**; `cargo fmt` and
+The Rust workspace suite is **256 passed, 0 failed**; `cargo fmt` and
 `cargo clippy --workspace --all-targets -- -D warnings` passed. The tests cover
 the Protobuf contracts, single-use hashed enrollment, session resume and token
 rotation, a real loopback mTLS tonic stream, the durable control-plane store,
@@ -1170,7 +1176,7 @@ credential, or performance measurement was used.
 The Day 12 offline suite was **121 passed, 4 deselected**; the optional
 integration subset was **4 passed** with Qdrant `v1.20.3` and Redis
 `7.4.2-alpine`; the full suite was **125 passed**. The current offline suite,
-including the new workflow and tracing tests, is **149 passed, 4 deselected**. A real stdio MCP subprocess
+including the new workflow and tracing tests, is **151 passed, 4 deselected**. A real stdio MCP subprocess
 smoke completed in 3 hops with three diagnostic observations and three runbook
 sources, and the deterministic evaluation gate passed **17/20** with zero
 inconclusive cases. Hosted provider/planner/judge calls, live Kafka/MySQL, and

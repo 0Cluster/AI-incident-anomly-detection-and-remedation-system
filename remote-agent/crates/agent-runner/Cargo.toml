@@ -10,6 +10,7 @@ agent-contracts.workspace = true
 agent-core.workspace = true
 agent-gate.workspace = true
 agent-protocol.workspace = true
+agent-services.workspace = true
 agent-transport.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

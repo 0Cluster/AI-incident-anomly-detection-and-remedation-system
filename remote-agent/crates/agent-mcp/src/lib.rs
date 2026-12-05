@@ -35,6 +35,9 @@ pub const TOOLS: &[&str] = &[
     "control.reconcile",
     "control.record_result",
     "control.cancel",
+    "services.list",
+    "services.get",
+    "services.inspect",
 ];
 
 #[derive(Debug, thiserror::Error)]
@@ -384,6 +387,41 @@ impl McpGateway {
                     .collect();
                 Ok(json!({"outcomes": outcomes}))
             }
+            "services.list" => {
+                let response = client
+                    .list_services(self.authed(v1::ListServicesRequest {
+                        api_version: 1,
+                        tenant_id: self.tenant.clone(),
+                    }))
+                    .await
+                    .map_err(status_error)?
+                    .into_inner();
+                let services: Vec<Value> =
+                    response.services.iter().map(service_view_json).collect();
+                Ok(json!({"services": services}))
+            }
+            "services.get" | "services.inspect" => {
+                let service_id = Self::text(args, "service_id")
+                    .ok_or(McpError::InvalidArguments("service_id"))?;
+                let response = client
+                    .get_service(self.authed(v1::GetServiceRequest {
+                        api_version: 1,
+                        tenant_id: self.tenant.clone(),
+                        service_id,
+                    }))
+                    .await
+                    .map_err(status_error)?
+                    .into_inner();
+                let view = response.service.as_ref().map(service_view_json);
+                if name == "services.inspect" {
+                    Ok(json!({
+                        "service": view,
+                        "observation": "inventory and point-in-time metrics; no log content"
+                    }))
+                } else {
+                    Ok(json!({"service": view}))
+                }
+            }
             "control.get_job" => {
                 let response = Self::get_job(&mut client, &self.tenant, &self.token, args).await?;
                 Ok(json!({"job": response.job.map(|job| job_view_json(&job))}))
@@ -508,6 +546,35 @@ fn hex_encode(bytes: &[u8]) -> String {
     output
 }
 
+fn service_view_json(service: &v1::ServiceView) -> Value {
+    json!({
+        "service_id": service.service_id,
+        "tenant_id": service.tenant_id,
+        "host_id": service.host_id,
+        "agent_id": service.agent_id,
+        "observed_at_unix_ms": service.observed_at_unix_ms,
+        "truncated": service.truncated,
+        "instance_count": service.instance_count,
+        "total_rss_kib": service.total_rss_kib,
+        "total_fds": service.total_fds,
+        "instances": service.instances.iter().map(|instance| json!({
+            "instance_id": instance.instance_id,
+            "pid": instance.pid,
+            "name": instance.name,
+            "executable": instance.executable,
+            "cgroup": instance.cgroup,
+            "uid": instance.uid,
+            "state": instance.state,
+            "threads": instance.threads,
+            "rss_kib": instance.rss_kib,
+            "fd_count": instance.fd_count,
+            "uptime_ms": instance.uptime_ms,
+            "cpu_percent": instance.cpu_percent,
+            "cpu_measured": instance.cpu_measured
+        })).collect::<Vec<Value>>()
+    })
+}
+
 fn job_view_json(job: &v1::JobView) -> Value {
     json!({
         "tenant_id": job.tenant_id,
@@ -614,6 +681,37 @@ mod tests {
         store
             .register_agent("tenant-a", "host-1", "agent-1", "ab".repeat(32), NOW)
             .expect("agent");
+        store
+            .record_service_inventory(
+                "tenant-a",
+                "host-1",
+                "agent-1",
+                NOW,
+                false,
+                vec![agent_control::ManagedService {
+                    tenant_id: "tenant-a".to_owned(),
+                    host_id: "host-1".to_owned(),
+                    agent_id: "agent-1".to_owned(),
+                    service_id: "unit:worker".to_owned(),
+                    observed_at_unix_ms: NOW,
+                    truncated: false,
+                    instances: vec![agent_control::ManagedServiceInstance {
+                        instance_id: "inst-1".to_owned(),
+                        pid: 4242,
+                        name: "worker".to_owned(),
+                        executable: "/usr/bin/worker".to_owned(),
+                        cgroup: "/system.slice/worker.service".to_owned(),
+                        uid: 1000,
+                        state: "sleeping".to_owned(),
+                        threads: 4,
+                        rss_kib: 1024,
+                        fd_count: 5,
+                        uptime_ms: 1000,
+                        cpu_percent: Some(1.25),
+                    }],
+                }],
+            )
+            .expect("services");
         store
     }
 
@@ -866,5 +964,49 @@ mod tests {
         assert!(export.contains("control.submit"));
         assert!(!export.contains("secret"));
         assert!(!export.contains("hunter2"));
+    }
+
+    #[tokio::test]
+    async fn service_tools_are_bounded_and_tenant_scoped() {
+        let dir = TempDir::new();
+        let gateway = start_gateway(&dir, false).await;
+
+        let listed: Value = serde_json::from_str(
+            &gateway
+                .handle_line(&tool_call("services.list", json!({})))
+                .await,
+        )
+        .expect("list");
+        let text = listed["result"]["content"][0]["text"]
+            .as_str()
+            .expect("text");
+        assert!(text.contains("unit:worker"));
+        assert!(text.contains("inst-1"));
+
+        let inspected: Value = serde_json::from_str(
+            &gateway
+                .handle_line(&tool_call(
+                    "services.inspect",
+                    json!({"service_id": "unit:worker"}),
+                ))
+                .await,
+        )
+        .expect("inspect");
+        let text = inspected["result"]["content"][0]["text"]
+            .as_str()
+            .expect("text");
+        assert!(text.contains("\"cpu_measured\":true"));
+        assert!(text.contains("no log content"));
+
+        let missing: Value = serde_json::from_str(
+            &gateway
+                .handle_line(&tool_call(
+                    "services.get",
+                    json!({"service_id": "unit:missing"}),
+                ))
+                .await,
+        )
+        .expect("missing");
+        assert!(missing.get("error").is_some());
     }
 }

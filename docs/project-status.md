@@ -37,7 +37,7 @@ Observed:
 ```text
 cargo fmt --check: PASS
 cargo clippy -D warnings: PASS
-cargo test --workspace: 239 passed, 0 failed
+cargo test --workspace: 256 passed, 0 failed
 ```
 
 Test groups:
@@ -46,8 +46,8 @@ Test groups:
 authorization 17
 config 7
 contracts 7
-control 27
-control-api 8
+control 29
+control-api 9
 control-plane 7
 core 10
 diagnostics 8
@@ -56,7 +56,7 @@ enrollment 10
 gate 14
 helper 10
 journal 15
-mcp 4
+mcp 5
 observability 7
 outbox 4
 pki 7
@@ -64,11 +64,12 @@ policy 6
 protocol 4
 redaction 10
 session 20
-transport 16
+transport 18
 CLI 10
 ops-console 3
 playbook 5
 runner 1
+services 9
 ```
 
 ### Control Plane
@@ -297,7 +298,32 @@ endpoint).
 
 Details: [docs/ARCHITECTURE.md#ai-investigation-workflow](ARCHITECTURE.md#ai-investigation-workflow).
 
-#### R3 — MCP remote-operation gateway
+#### Service observability foundation
+
+Implemented and tested:
+
+- `agent-services`: bounded `/proc` discovery grouped by cgroup unit or container,
+  stable instance IDs, kernel-thread exclusion, restart tracking, bounded metric
+  sampling (CPU delta, RSS, threads, FDs, uptime), and TCP/plain-HTTP health checks
+  with failure/recovery thresholds;
+- `node-agent services` exposes the bounded inventory locally;
+- `agent.v1` service-inventory reports are validated, persisted in the durable
+  control store, and refused in memory mode;
+- `control.v1` `ListServices`/`GetService`; MCP `services.list`, `services.get`,
+  `services.inspect`;
+- the AI workflow has an untrusted `ServiceEvidencePort` with instruction
+  filtering and redacted traces;
+- `ServiceAnomalyDetector` in the Flink module: EWMA + median/MAD, bounded window
+  and series state, evidence-carrying anomaly events.
+
+Not implemented: systemd D-Bus/container runtime discovery, manual service
+registration, cgroup/PSI metrics, HTTPS health checks, a time-series backend,
+MySQL service/anomaly tables, a running Flink job or Kafka anomaly topic,
+anomaly history in MCP, live AI-to-MCP diagnostics, and the two-service
+acceptance demo. Details:
+[docs/ARCHITECTURE.md#service-observability](ARCHITECTURE.md#service-observability).
+
+### R3 — MCP remote-operation gateway
 
 Implemented and tested:
 

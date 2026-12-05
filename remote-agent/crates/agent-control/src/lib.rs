@@ -41,6 +41,8 @@ pub const CONTROL_SCHEMA_VERSION: u32 = 1;
 pub const MAX_LINE_BYTES: usize = 256 * 1024;
 pub const MAX_RECORDS: usize = 1_000_000;
 pub const MAX_SESSION_ID_CHARS: usize = 128;
+pub const MAX_MANAGED_SERVICES: usize = 256;
+pub const MAX_INSTANCES_PER_SERVICE: usize = 64;
 
 /// A registered host. A host ID is scoped to a tenant.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -260,6 +262,63 @@ impl SessionRecord {
     }
 }
 
+/// One process instance associated with a managed service.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ManagedServiceInstance {
+    pub instance_id: String,
+    pub pid: u32,
+    pub name: String,
+    pub executable: String,
+    pub cgroup: String,
+    pub uid: u32,
+    pub state: String,
+    pub threads: u32,
+    pub rss_kib: u64,
+    pub fd_count: u32,
+    pub uptime_ms: u64,
+    pub cpu_percent: Option<f64>,
+}
+
+/// A service reported by one agent on one host. Inventory and point-in-time
+/// metrics only: it carries no log content and cannot control a process.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ManagedService {
+    pub tenant_id: String,
+    pub host_id: String,
+    pub agent_id: String,
+    pub service_id: String,
+    pub observed_at_unix_ms: u64,
+    pub truncated: bool,
+    pub instances: Vec<ManagedServiceInstance>,
+}
+
+impl ManagedService {
+    pub fn instance_count(&self) -> usize {
+        self.instances.len()
+    }
+
+    pub fn total_rss_kib(&self) -> u64 {
+        self.instances.iter().map(|instance| instance.rss_kib).sum()
+    }
+
+    pub fn total_fds(&self) -> u32 {
+        self.instances
+            .iter()
+            .map(|instance| instance.fd_count)
+            .sum()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct ServiceInventorySnapshot {
+    tenant_id: String,
+    host_id: String,
+    agent_id: String,
+    observed_at_unix_ms: u64,
+    truncated: bool,
+    services: Vec<ManagedService>,
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum ControlError {
     #[error("control store I/O failed: {0}")]
@@ -401,6 +460,7 @@ struct State {
     sessions: BTreeMap<String, SessionRecord>,
     session_tokens: BTreeMap<String, String>,
     reconciliations: BTreeMap<(String, String), Vec<ReconciliationRecord>>,
+    services: BTreeMap<(String, String), ManagedService>,
 }
 
 /// File-backed control-plane store. Dropping it releases the exclusive lock.
@@ -1056,6 +1116,53 @@ impl ControlStore {
         self.transition(tenant_id, job_id, ControlJobState::Cancelled, code, now_ms)
     }
 
+    /// Replace the service inventory reported by one agent on one host.
+    ///
+    /// The prior snapshot for the same tenant/host/agent is replaced, so a
+    /// disappeared service does not linger. The whole snapshot is one event.
+    pub fn record_service_inventory(
+        &mut self,
+        tenant_id: &str,
+        host_id: &str,
+        agent_id: &str,
+        observed_at_unix_ms: u64,
+        truncated: bool,
+        services: Vec<ManagedService>,
+    ) -> Result<usize, ControlError> {
+        let count = services.len();
+        self.append(
+            Event::ServiceInventoryReported(Box::new(ServiceInventorySnapshot {
+                tenant_id: tenant_id.to_owned(),
+                host_id: host_id.to_owned(),
+                agent_id: agent_id.to_owned(),
+                observed_at_unix_ms,
+                truncated,
+                services,
+            })),
+            observed_at_unix_ms,
+        )?;
+        Ok(count)
+    }
+
+    pub fn services(&self, tenant_id: &str) -> Vec<ManagedService> {
+        self.state
+            .services
+            .values()
+            .filter(|service| service.tenant_id == tenant_id)
+            .cloned()
+            .collect()
+    }
+
+    pub fn service(&self, tenant_id: &str, service_id: &str) -> Option<&ManagedService> {
+        self.state
+            .services
+            .get(&(tenant_id.to_owned(), service_id.to_owned()))
+    }
+
+    pub fn service_count(&self) -> usize {
+        self.state.services.len()
+    }
+
     /// Resolve a dispatched job whose delivery outcome is uncertain.
     ///
     /// `ConfirmedDelivered` records an operator confirmation and leaves the
@@ -1228,6 +1335,7 @@ enum Event {
     JobDispatched(JobDispatch),
     JobStateChanged(JobTransition),
     JobReconciled(ReconciliationRecord),
+    ServiceInventoryReported(Box<ServiceInventorySnapshot>),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1694,7 +1802,80 @@ impl State {
                 }
                 Ok(())
             }
+            Event::ServiceInventoryReported(snapshot) => self.validate_service_snapshot(snapshot),
         }
+    }
+
+    fn validate_service_snapshot(
+        &self,
+        snapshot: &ServiceInventorySnapshot,
+    ) -> Result<(), ControlError> {
+        validate_id(&snapshot.tenant_id, "tenant_id")
+            .map_err(|_| ControlError::InvalidField("tenant_id"))?;
+        validate_id(&snapshot.host_id, "host_id")
+            .map_err(|_| ControlError::InvalidField("host_id"))?;
+        validate_id(&snapshot.agent_id, "agent_id")
+            .map_err(|_| ControlError::InvalidField("agent_id"))?;
+        validate_timestamp(snapshot.observed_at_unix_ms)?;
+        if snapshot.services.len() > MAX_MANAGED_SERVICES {
+            return Err(ControlError::InvalidField("services"));
+        }
+        let agent = self
+            .agents
+            .get(&(snapshot.tenant_id.clone(), snapshot.agent_id.clone()))
+            .ok_or_else(|| ControlError::NotFound {
+                kind: "agent",
+                id: snapshot.agent_id.clone(),
+            })?;
+        if agent.host_id != snapshot.host_id {
+            return Err(ControlError::InvalidField("host_id"));
+        }
+        let mut service_ids: BTreeSet<&str> = BTreeSet::new();
+        for service in &snapshot.services {
+            if service.tenant_id != snapshot.tenant_id
+                || service.host_id != snapshot.host_id
+                || service.agent_id != snapshot.agent_id
+                || service.observed_at_unix_ms != snapshot.observed_at_unix_ms
+                || service.truncated != snapshot.truncated
+            {
+                return Err(ControlError::InvalidField("service_binding"));
+            }
+            validate_id(&service.service_id, "service_id")
+                .map_err(|_| ControlError::InvalidField("service_id"))?;
+            if !service_ids.insert(&service.service_id) {
+                return Err(ControlError::InvalidField("service_id"));
+            }
+            if service.instances.len() > MAX_INSTANCES_PER_SERVICE {
+                return Err(ControlError::InvalidField("instances"));
+            }
+            let mut instance_ids: BTreeSet<&str> = BTreeSet::new();
+            for instance in &service.instances {
+                validate_id(&instance.instance_id, "instance_id")
+                    .map_err(|_| ControlError::InvalidField("instance_id"))?;
+                if !instance_ids.insert(&instance.instance_id) || instance.pid == 0 {
+                    return Err(ControlError::InvalidField("instance_id"));
+                }
+                for (value, field) in [
+                    (&instance.name, "name"),
+                    (&instance.executable, "executable"),
+                    (&instance.cgroup, "cgroup"),
+                    (&instance.state, "state"),
+                ] {
+                    if value.chars().count() > 512 || value.chars().any(char::is_control) {
+                        return Err(ControlError::InvalidField(field));
+                    }
+                }
+                if instance.threads == 0
+                    || instance.fd_count > 1_000_000
+                    || instance
+                        .cpu_percent
+                        .is_some_and(|cpu| !cpu.is_finite() || cpu < 0.0 || cpu > 102_400.0)
+                {
+                    return Err(ControlError::InvalidField("instance"));
+                }
+            }
+        }
+        Ok(())
     }
 
     fn apply_event(&mut self, event: &Event) -> Result<(), ControlError> {
@@ -1798,6 +1979,19 @@ impl State {
                     job.state = record.resulting_state;
                     job.finished_at_unix_ms = Some(record.reconciled_at_unix_ms);
                     job.error_code = record.reason_code.clone();
+                }
+            }
+            Event::ServiceInventoryReported(snapshot) => {
+                self.services.retain(|_, service| {
+                    !(service.tenant_id == snapshot.tenant_id
+                        && service.host_id == snapshot.host_id
+                        && service.agent_id == snapshot.agent_id)
+                });
+                for service in &snapshot.services {
+                    self.services.insert(
+                        (service.tenant_id.clone(), service.service_id.clone()),
+                        service.clone(),
+                    );
                 }
             }
         }
@@ -3664,5 +3858,152 @@ mod tests {
             )
             .expect_err("never dispatched");
         assert!(matches!(error, ControlError::InvalidTransition { .. }));
+    }
+
+    fn managed_service(service_id: &str, instance_id: &str, pid: u32) -> ManagedService {
+        ManagedService {
+            tenant_id: "tenant-a".to_owned(),
+            host_id: "host-1".to_owned(),
+            agent_id: "agent-1".to_owned(),
+            service_id: service_id.to_owned(),
+            observed_at_unix_ms: NOW + 50,
+            truncated: false,
+            instances: vec![ManagedServiceInstance {
+                instance_id: instance_id.to_owned(),
+                pid,
+                name: "worker".to_owned(),
+                executable: "/usr/bin/worker".to_owned(),
+                cgroup: "/system.slice/worker.service".to_owned(),
+                uid: 1_000,
+                state: "sleeping".to_owned(),
+                threads: 4,
+                rss_kib: 1_024,
+                fd_count: 3,
+                uptime_ms: 5_000,
+                cpu_percent: Some(1.5),
+            }],
+        }
+    }
+
+    #[test]
+    fn service_inventory_is_tenant_scoped_and_replaced() {
+        let dir = TempDir::new();
+        let path = dir.store_path();
+        {
+            let mut store = ControlStore::open(&path).expect("open");
+            seed(&mut store);
+            store
+                .record_service_inventory(
+                    "tenant-a",
+                    "host-1",
+                    "agent-1",
+                    NOW + 50,
+                    false,
+                    vec![
+                        managed_service("unit:worker", "inst-1", 10),
+                        managed_service("unit:redis", "inst-2", 20),
+                    ],
+                )
+                .expect("record");
+            assert_eq!(store.service_count(), 2);
+            assert_eq!(store.services("tenant-b"), Vec::new());
+            let worker = store.service("tenant-a", "unit:worker").expect("worker");
+            assert_eq!(worker.instance_count(), 1);
+            assert_eq!(worker.total_rss_kib(), 1_024);
+            assert_eq!(worker.total_fds(), 3);
+
+            // A later snapshot replaces this agent's inventory entirely.
+            let mut replacement = managed_service("unit:worker", "inst-3", 30);
+            replacement.observed_at_unix_ms = NOW + 60;
+            replacement.truncated = true;
+            store
+                .record_service_inventory(
+                    "tenant-a",
+                    "host-1",
+                    "agent-1",
+                    NOW + 60,
+                    true,
+                    vec![replacement],
+                )
+                .expect("replace");
+            assert_eq!(store.service_count(), 1);
+            assert!(store.service("tenant-a", "unit:redis").is_none());
+            assert_eq!(
+                store
+                    .service("tenant-a", "unit:worker")
+                    .expect("worker")
+                    .instances[0]
+                    .instance_id,
+                "inst-3"
+            );
+            assert!(
+                store
+                    .service("tenant-a", "unit:worker")
+                    .expect("worker")
+                    .truncated
+            );
+        }
+
+        let store = ControlStore::open(&path).expect("reopen");
+        assert_eq!(store.service_count(), 1);
+        assert_eq!(store.services("tenant-a").len(), 1);
+    }
+
+    #[test]
+    fn malformed_service_inventory_is_rejected_before_append() {
+        let dir = TempDir::new();
+        let mut store = ControlStore::open(dir.store_path()).expect("open");
+        seed(&mut store);
+
+        let mut wrong_agent = managed_service("unit:worker", "inst-1", 10);
+        wrong_agent.agent_id = "agent-9".to_owned();
+        let error = store
+            .record_service_inventory(
+                "tenant-a",
+                "host-1",
+                "agent-1",
+                NOW + 50,
+                false,
+                vec![wrong_agent],
+            )
+            .expect_err("binding");
+        assert!(matches!(
+            error,
+            ControlError::InvalidField("service_binding")
+        ));
+
+        let mut duplicate = managed_service("unit:worker", "inst-1", 10);
+        duplicate.instances.push(duplicate.instances[0].clone());
+        let error = store
+            .record_service_inventory(
+                "tenant-a",
+                "host-1",
+                "agent-1",
+                NOW + 50,
+                false,
+                vec![duplicate],
+            )
+            .expect_err("duplicate instance");
+        assert!(matches!(error, ControlError::InvalidField("instance_id")));
+
+        let mut bad_cpu = managed_service("unit:worker", "inst-1", 10);
+        bad_cpu.instances[0].cpu_percent = Some(f64::NAN);
+        let error = store
+            .record_service_inventory(
+                "tenant-a",
+                "host-1",
+                "agent-1",
+                NOW + 50,
+                false,
+                vec![bad_cpu],
+            )
+            .expect_err("nan cpu");
+        assert!(matches!(error, ControlError::InvalidField("instance")));
+
+        let error = store
+            .record_service_inventory("tenant-a", "host-1", "agent-9", NOW + 50, false, Vec::new())
+            .expect_err("unknown agent");
+        assert!(matches!(error, ControlError::NotFound { .. }));
+        assert_eq!(store.service_count(), 0);
     }
 }
