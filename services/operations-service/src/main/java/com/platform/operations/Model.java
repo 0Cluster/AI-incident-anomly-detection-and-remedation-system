@@ -43,5 +43,6 @@ public final class Model {
     public record PolicyDecision(
             String decisionId, String effect, String riskClass, String policyVersion, String reasonCode) {}
 
-    public record AuditEvent(long sequence, String type, String jobId, String detail, Instant at) {}
+    public record AuditEvent(
+            long sequence, String tenantId, String type, String jobId, String detail, Instant at) {}
 }

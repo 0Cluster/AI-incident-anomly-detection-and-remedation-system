@@ -278,9 +278,12 @@ playbooks, and audit. Policy is deterministic and versioned (R0 allow, R4 deny,
 R1–R3 approval). Approval requires a distinct human approver and the exact
 request digest; self-approval and stale digests are rejected. Jobs are
 idempotent by intent, audit is tenant-scoped, and `V3__create_operations.sql`
-defines normalized MySQL tables that the local facade does not yet use.
-`mvn -q test` passed **205 Java tests, 0 failures, 0 errors**, including six
-loopback HTTP tests for this service.
+defines normalized MySQL tables; `JdbcOperationsRepository` writes a job, its
+audit events, and its outbox event in one transaction when `OPS_DB_URL` is
+configured.
+`mvn -q test` ran **207 Java tests with 0 failures and 0 errors**: six loopback
+HTTP tests, plus two JDBC tests that are skipped unless `OPS_IT=true` (both
+passed against a local MySQL 8.0.40 container when enabled).
 Details: [docs/architecture/java-operations-rest-facade.md](docs/architecture/java-operations-rest-facade.md).
 
 ### AI investigation workflow

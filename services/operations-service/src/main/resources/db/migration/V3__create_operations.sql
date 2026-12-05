@@ -1,6 +1,7 @@
--- Versioned operations metadata schema for a future MySQL-backed adapter.
--- This migration is intentionally inert in the local REST facade: the facade
--- uses an in-process store and does not claim MySQL durability.
+-- Versioned operations metadata schema for the MySQL-backed adapter.
+-- The local REST facade can run in memory; when a JDBC repository is
+-- configured, jobs, approvals, audit events, and the outbox row for a job are
+-- written in the same transaction.
 
 CREATE TABLE IF NOT EXISTS operations_definitions (
   operation_id VARCHAR(128) NOT NULL,
@@ -16,10 +17,12 @@ CREATE TABLE IF NOT EXISTS operation_jobs (
   tenant_id VARCHAR(128) NOT NULL,
   host_id VARCHAR(128) NOT NULL,
   agent_id VARCHAR(128) NOT NULL,
+  proposer VARCHAR(128) NOT NULL,
   operation_id VARCHAR(128) NOT NULL,
   operation_version INT NOT NULL,
   parameter_hash CHAR(64) NOT NULL,
   playbook_version INT NOT NULL,
+  intent_digest CHAR(64) NOT NULL,
   state VARCHAR(32) NOT NULL,
   policy_version INT NOT NULL,
   decision_id VARCHAR(128) NULL,
@@ -27,7 +30,7 @@ CREATE TABLE IF NOT EXISTS operation_jobs (
   grant_id VARCHAR(128) NULL,
   created_at TIMESTAMP(3) NOT NULL,
   PRIMARY KEY (job_id),
-  UNIQUE KEY uq_job_intent (tenant_id, host_id, agent_id, operation_id, operation_version, parameter_hash, playbook_version),
+  UNIQUE KEY uq_job_intent (tenant_id, intent_digest),
   KEY ix_job_tenant_state (tenant_id, state)
 ) ENGINE=InnoDB;
 
@@ -45,11 +48,26 @@ CREATE TABLE IF NOT EXISTS operation_approvals (
 ) ENGINE=InnoDB;
 
 CREATE TABLE IF NOT EXISTS operation_audit_events (
-  sequence BIGINT NOT NULL,
   tenant_id VARCHAR(128) NOT NULL,
+  sequence BIGINT NOT NULL,
   job_id VARCHAR(128) NULL,
   event_type VARCHAR(64) NOT NULL,
   detail VARCHAR(500) NULL,
   recorded_at TIMESTAMP(3) NOT NULL,
   PRIMARY KEY (tenant_id, sequence)
+) ENGINE=InnoDB;
+
+-- Transactional outbox: a job row and its outbox row commit together, so a
+-- dispatch event cannot be lost between the database and a broker.
+CREATE TABLE IF NOT EXISTS operation_outbox (
+  outbox_id BIGINT NOT NULL AUTO_INCREMENT,
+  tenant_id VARCHAR(128) NOT NULL,
+  job_id VARCHAR(128) NOT NULL,
+  event_type VARCHAR(64) NOT NULL,
+  payload_json JSON NOT NULL,
+  created_at TIMESTAMP(3) NOT NULL,
+  dispatched_at TIMESTAMP(3) NULL,
+  PRIMARY KEY (outbox_id),
+  UNIQUE KEY uq_outbox_job_event (job_id, event_type),
+  KEY ix_outbox_pending (tenant_id, dispatched_at)
 ) ENGINE=InnoDB;

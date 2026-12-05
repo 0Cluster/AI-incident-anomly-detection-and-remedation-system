@@ -137,7 +137,7 @@ public final class OpsHttpApi {
             return;
         }
         requireMethod(exchange, method, "GET");
-        String digest = service.digestFor(id);
+        String digest = service.digestFor(tenant, id);
         send(exchange, 200, mapper.writeValueAsBytes(Map.of("job", job, "request_digest", digest == null ? "" : digest)));
     }
 
@@ -158,7 +158,7 @@ public final class OpsHttpApi {
                 text(body, "proposer"));
         Job job = service.submit(request);
         send(exchange, 201, mapper.writeValueAsBytes(Map.of(
-                "job", job, "request_digest", service.digestFor(job.jobId()))));
+                "job", job, "request_digest", service.digestFor(tenant, job.jobId()))));
     }
 
     private void decideApproval(HttpExchange exchange, String tenant, String id, boolean approved) throws IOException {

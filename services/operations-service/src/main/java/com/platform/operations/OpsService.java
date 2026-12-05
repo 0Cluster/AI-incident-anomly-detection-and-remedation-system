@@ -9,25 +9,21 @@ import com.platform.operations.Model.JobRequest;
 import com.platform.operations.Model.OperationDefinition;
 import com.platform.operations.Model.PolicyDecision;
 
-import java.nio.charset.StandardCharsets;
-import java.security.MessageDigest;
 import java.time.Instant;
 import java.util.ArrayList;
-import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.UUID;
-import java.util.concurrent.ConcurrentHashMap;
 
 /**
- * Deterministic in-process control-plane contract facade.
+ * Deterministic control-plane contract facade.
  *
- * <p>This is not a deployed control plane and it is not connected to the Rust
- * agent transport. It exists to pin the versioned REST contract, the policy
- * boundary, and the human-approval flow. A production adapter must replace the
- * in-memory store with MySQL and the opaque grant reference with a real signed
- * grant from a protected signing component.</p>
+ * <p>Policy and approval rules live here; durable state lives behind
+ * {@link OperationsRepository}. The in-memory repository is the default. A JDBC
+ * repository can persist jobs, approvals, audit events, and an outbox record in
+ * MySQL. This class never signs a grant: {@code grant_id} is an opaque reference
+ * for a protected authority that is not part of this service.</p>
  */
 public final class OpsService {
     public static final String POLICY_VERSION = "3";
@@ -36,14 +32,15 @@ public final class OpsService {
     private static final String REQUIRE_APPROVAL = "REQUIRE_APPROVAL";
 
     private final ObjectMapper mapper;
-    private final Map<String, OperationDefinition> operations = new ConcurrentHashMap<>();
-    private final Map<String, Job> jobs = new ConcurrentHashMap<>();
-    private final Map<String, Approval> approvals = new ConcurrentHashMap<>();
-    private final List<AuditEvent> audit = new ArrayList<>();
-    private long auditSequence;
+    private final OperationsRepository repository;
 
     public OpsService(ObjectMapper mapper) {
+        this(mapper, new InMemoryOperationsRepository());
+    }
+
+    public OpsService(ObjectMapper mapper, OperationsRepository repository) {
         this.mapper = mapper;
+        this.repository = repository;
         register(new OperationDefinition("host.cpu.inspect", 1, "R0", "r0_diagnostics", false));
         register(new OperationDefinition("host.memory.inspect", 1, "R0", "r0_diagnostics", false));
         register(new OperationDefinition("host.disk.inspect", 1, "R0", "r0_diagnostics", false));
@@ -55,48 +52,31 @@ public final class OpsService {
     }
 
     public void register(OperationDefinition definition) {
-        operations.put(definition.operationId(), definition);
+        repository.saveOperation(definition);
     }
 
     public List<OperationDefinition> operations() {
-        return List.copyOf(operations.values());
+        return repository.operations();
     }
 
     public Job job(String tenantId, String jobId) {
-        Job job = jobs.get(jobId);
-        return job != null && job.request().tenantId().equals(tenantId) ? job : null;
+        return repository.job(tenantId, jobId);
     }
 
     public List<Job> jobs(String tenantId) {
-        return jobs.values().stream()
-                .filter(job -> job.request().tenantId().equals(tenantId))
-                .toList();
+        return repository.jobs(tenantId);
     }
 
     public Approval approval(String tenantId, String approvalId) {
-        Approval approval = approvals.get(approvalId);
-        Job job = approval == null ? null : job(tenantId, approval.jobId());
-        return job == null ? null : approval;
+        return repository.approval(tenantId, approvalId);
     }
 
     public List<Approval> approvals(String tenantId) {
-        return approvals.values().stream()
-                .filter(approval -> {
-                    Job job = jobs.get(approval.jobId());
-                    return job != null && job.request().tenantId().equals(tenantId);
-                })
-                .toList();
+        return repository.approvals(tenantId);
     }
 
     public List<AuditEvent> audit(String tenantId) {
-        synchronized (audit) {
-            return audit.stream()
-                    .filter(event -> {
-                        Job job = jobs.get(event.jobId());
-                        return job != null && job.request().tenantId().equals(tenantId);
-                    })
-                    .toList();
-        }
+        return repository.audit(tenantId);
     }
 
     public synchronized Job submit(JobRequest request) {
@@ -109,43 +89,47 @@ public final class OpsService {
         if (request.playbookVersion() < 1 || request.operationVersion() < 1) {
             throw new IllegalArgumentException("invalid_field:version");
         }
-        OperationDefinition definition = operations.get(request.operationId());
+        OperationDefinition definition = repository.operations().stream()
+                .filter(item -> item.operationId().equals(request.operationId()))
+                .findFirst()
+                .orElse(null);
         if (definition == null || definition.version() != request.operationVersion()) {
             throw new IllegalArgumentException("unsupported_operation");
         }
 
-        // Idempotent resubmission: never mint a second grant for the same
-        // tenant/host/agent/operation/parameter/playbook intent.
-        String digest = digest(request);
-        for (Job existing : jobs.values()) {
-            if (digest(existing.request()).equals(digest)) {
-                return existing;
-            }
+        String digest = IntentDigest.of(request);
+        Job existing = repository.jobByIntent(request.tenantId(), digest);
+        if (existing != null) {
+            return existing;
         }
 
         PolicyDecision decision = evaluate(definition);
         String decisionId = "dec-" + UUID.randomUUID();
         String jobId = "job-" + UUID.randomUUID();
         if (DENY.equals(decision.effect())) {
-            appendAudit("policy_denied", "", decisionId + ":" + request.operationId());
+            repository.recordAudit(
+                    request.tenantId(),
+                    auditEvents(request.tenantId(), "", List.of(
+                            new PendingAudit("policy_denied", "", decisionId + ":" + request.operationId()))));
             throw new PolicyDeniedException(decision);
         }
 
         String state = REQUIRE_APPROVAL.equals(decision.effect()) ? "AWAITING_APPROVAL" : "AUTHORIZED";
         String grantId = "AUTHORIZED".equals(state) ? "grant-" + UUID.randomUUID() : null;
         Job job = new Job(jobId, request, state, POLICY_VERSION, decisionId, null, grantId, Instant.now());
-        jobs.put(jobId, job);
-        appendAudit("job_created", jobId, request.operationId());
-        appendAudit("policy_decision", jobId, decision.effect() + ":" + decision.reasonCode());
+        List<PendingAudit> pending = new ArrayList<>();
+        pending.add(new PendingAudit("job_created", jobId, request.operationId()));
+        pending.add(new PendingAudit("policy_decision", jobId, decision.effect() + ":" + decision.reasonCode()));
         if (grantId != null) {
-            appendAudit("grant_issued", jobId, grantId);
+            pending.add(new PendingAudit("grant_issued", jobId, grantId));
         }
+        repository.createJob(job, auditEvents(request.tenantId(), jobId, pending));
         return job;
     }
 
     public synchronized Job approve(String tenantId, String jobId, String approver, ApprovalRequest request) {
         requireText(approver, "approver");
-        Job job = job(tenantId, jobId);
+        Job job = repository.job(tenantId, jobId);
         if (job == null) {
             throw new IllegalArgumentException("job_not_found");
         }
@@ -156,7 +140,7 @@ public final class OpsService {
             throw new IllegalStateException("job_not_awaiting_approval");
         }
         if (request == null || request.expectedDigest() == null
-                || !request.expectedDigest().equals(digest(job.request()))) {
+                || !request.expectedDigest().equals(IntentDigest.of(job.request()))) {
             throw new IllegalArgumentException("approval_digest_mismatch");
         }
         String approvalId = "appr-" + UUID.randomUUID();
@@ -165,20 +149,21 @@ public final class OpsService {
         Job updated = new Job(
                 job.jobId(), job.request(), state, job.policyVersion(), job.decisionId(),
                 approvalId, grantId, job.createdAt());
-        jobs.put(jobId, updated);
         Approval approval = new Approval(
                 approvalId, jobId, request.expectedDigest(), approver, request.approved(),
                 request.reason() == null ? "" : request.reason(), Instant.now());
-        approvals.put(approvalId, approval);
-        appendAudit("approval_decision", jobId, (request.approved() ? "approved" : "rejected") + ":" + approver);
+        List<PendingAudit> pending = new ArrayList<>();
+        pending.add(new PendingAudit(
+                "approval_decision", jobId, (request.approved() ? "approved" : "rejected") + ":" + approver));
         if (grantId != null) {
-            appendAudit("grant_issued", jobId, grantId);
+            pending.add(new PendingAudit("grant_issued", jobId, grantId));
         }
+        repository.decideApproval(approval, updated, auditEvents(tenantId, jobId, pending));
         return updated;
     }
 
     public synchronized Job cancel(String tenantId, String jobId, String reason) {
-        Job job = job(tenantId, jobId);
+        Job job = repository.job(tenantId, jobId);
         if (job == null) {
             throw new IllegalArgumentException("job_not_found");
         }
@@ -189,9 +174,17 @@ public final class OpsService {
         Job updated = new Job(
                 job.jobId(), job.request(), "CANCELLED", job.policyVersion(), job.decisionId(),
                 job.approvalId(), null, job.createdAt());
-        jobs.put(jobId, updated);
-        appendAudit("job_cancelled", jobId, reason == null ? "operator" : reason);
+        repository.updateJob(
+                updated,
+                auditEvents(
+                        tenantId, jobId,
+                        List.of(new PendingAudit("job_cancelled", jobId, reason == null ? "operator" : reason))));
         return updated;
+    }
+
+    public String digestFor(String tenantId, String jobId) {
+        Job job = repository.job(tenantId, jobId);
+        return job == null ? null : IntentDigest.of(job.request());
     }
 
     private PolicyDecision evaluate(OperationDefinition definition) {
@@ -207,42 +200,28 @@ public final class OpsService {
                 "sensitive_operation");
     }
 
-    private String digest(JobRequest request) {
-        try {
-            Map<String, Object> canonical = new LinkedHashMap<>();
-            canonical.put("agent_id", request.agentId());
-            canonical.put("host_id", request.hostId());
-            canonical.put("operation_id", request.operationId());
-            canonical.put("operation_version", request.operationVersion());
-            canonical.put("parameter_hash", request.parameterHash());
-            canonical.put("playbook_version", request.playbookVersion());
-            canonical.put("tenant_id", request.tenantId());
-            byte[] bytes = mapper.writeValueAsBytes(canonical);
-            byte[] hash = MessageDigest.getInstance("SHA-256").digest(bytes);
-            StringBuilder out = new StringBuilder(hash.length * 2);
-            for (byte value : hash) {
-                out.append(String.format("%02x", value));
-            }
-            return out.toString();
-        } catch (Exception error) {
-            throw new IllegalStateException("digest_failed", error);
+    private List<AuditEvent> auditEvents(String tenantId, String jobId, List<PendingAudit> pending) {
+        long base = repository.audit(tenantId).stream()
+                .mapToLong(AuditEvent::sequence)
+                .max()
+                .orElse(-1) + 1;
+        Instant at = Instant.now();
+        List<AuditEvent> events = new ArrayList<>(pending.size());
+        for (int index = 0; index < pending.size(); index++) {
+            PendingAudit item = pending.get(index);
+            events.add(new AuditEvent(
+                    base + index, tenantId, item.type(), jobId, item.detail(), at));
         }
+        return events;
     }
 
-    public String digestFor(String jobId) {
-        Job job = jobs.get(jobId);
-        return job == null ? null : digest(job.request());
-    }
-
-    private void requireText(String value, String field) {
+    private static void requireText(String value, String field) {
         if (value == null || value.isBlank() || value.length() > 256) {
             throw new IllegalArgumentException("invalid_field:" + field);
         }
     }
 
-    private void appendAudit(String type, String jobId, String detail) {
-        audit.add(new AuditEvent(auditSequence++, type, jobId, detail, Instant.now()));
-    }
+    private record PendingAudit(String type, String jobId, String detail) {}
 
     public static final class PolicyDeniedException extends RuntimeException {
         private final PolicyDecision decision;
