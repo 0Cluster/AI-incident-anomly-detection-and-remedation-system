@@ -1193,6 +1193,8 @@ duplicate rows from two runs because the sink is append-only.
 - [Architecture: Java operations REST facade](docs/architecture/java-operations-rest-facade.md)
 - [Architecture: Playbook registry](docs/architecture/playbook-registry.md)
 - [Architecture: Agent foundation (Phase 1)](docs/architecture/agent-foundation.md)
+- [Architecture: Kafka topics and event schemas](docs/architecture/kafka-event-schemas.md)
+- [Architecture: Database ERD](docs/architecture/database-erd.md)
 - [Architecture: Threat model](docs/architecture/threat-model.md)
 - [Architecture: Remote agent deployment artifacts](docs/architecture/deployment-artifacts.md)
 - [Architecture: R4 bounded redacted telemetry](docs/architecture/r4-observability.md)
