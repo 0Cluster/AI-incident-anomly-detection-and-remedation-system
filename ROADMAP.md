@@ -40,7 +40,7 @@ days:
 |---|---|---|
 | R1 | Control plane, host/agent registry, durable jobs, central policy, approval binding, signed execution grants | **Implemented as libraries (R1a–R1h)**: durable host/agent/enrollment/job/session state, durable transport enrollment, central policy, bound approvals, Ed25519 grants, local gate, durable authorization, outbox, control-plane facade, session resume, authorized-grant dispatch over mTLS, a tenant-authenticated versioned control API with mTLS, and one shared dispatch/reconciliation coordinator used by both adapters. No production identity provider, distributed queue, or reconciliation UI |
 | R2 | Separate privileged helper, Unix-domain socket, local grant validation, post-execution verification | **Partially implemented**: CA-side certificate lifecycle with durable metadata records and gRPC revocation enforcement, typed Unix-socket helper protocol with grant validation and a mock backend, and redaction. No installed root helper, privilege separation, CA key custody, external CRL/OCSP enforcement, or TLS-1.3 pinning in the live transport |
-| R3 | MCP gateway remote-diagnostic tools and proposal/approval/remediation flow | Planned |
+| R3 | MCP gateway remote-diagnostic tools and proposal/approval/remediation flow | **Partially implemented**: allowlisted `agent-mcp` stdio JSON-RPC tools over the authenticated control API with fixed tenant/token, redacted results, and explicit reconciliation. No deployed MCP service, approval minting, or hosted-model integration |
 | R4 | OpenTelemetry, Langfuse, production redaction, load/failure tests, end-to-end review | **Partially implemented**: redaction library wired into the execution core. No trace/log export, OpenTelemetry, Langfuse, benchmarks, or load/failure tests |
 
 ## Remote operations track
@@ -72,10 +72,10 @@ Current state by boundary:
 | Certificate issuance/rotation/revocation/CRL | Implemented R2/R2b: durable metadata store and gRPC Open-time revocation/expiry enforcement; no CA key custody or rustls/peer CRL enforcement |
 | Privileged helper and signed-grant validation | Typed Unix-socket protocol and local grant check implemented R2 with a mock backend; real root helper not installed |
 | Production redaction | Implemented as a library and wired into the execution core; not wired to trace/log exporters |
-| MCP gateway for remote operations | Not implemented |
+| MCP gateway for remote operations | Implemented R3 as an allowlisted Rust stdio JSON-RPC gateway; no full MCP framing, operator UI, or approval authority |
 | OpenTelemetry, Langfuse, load/failure tests | Not implemented |
 
-## Current post-capstone increments: R1c–R1h and R2/R2b libraries (Done)
+## Current post-capstone increments: R1c–R1h, R2/R2b, and R3 gateway (Done)
 
 R1c adds the authorization boundary and outbox:
 
@@ -149,6 +149,14 @@ R1h adds one shared dispatch coordinator:
   `Dispatch` RPC that requires an attached transport;
 - neither adapter retries or requeues an uncertain operation.
 
+R3 adds an MCP-style remote-operation gateway:
+
+- allowlisted tools for policy evaluation, submission, dispatch planning,
+  dispatch, status, result, cancellation, and reconciliation;
+- tenant and bearer token fixed at construction, tenant overrides rejected,
+  approvals accepted only as externally signed JSON;
+- redaction applied to every tool result; no shell/SQL/path tools.
+
 R2b adds durable certificate metadata and revocation enforcement:
 
 - `CertificateStore` persists issued/revoked metadata in a locked, fsynced
@@ -172,18 +180,18 @@ Evidence:
 
 - `cargo fmt --all -- --check`: PASS.
 - `cargo clippy --workspace --all-targets -- -D warnings`: PASS.
-- `cargo test --workspace`: **199 passed, 0 failed**.
+- `cargo test --workspace`: **202 passed, 0 failed**.
 - Groups: authorization 17, contracts 7, control 27, control-api 8,
   control-plane 6, core 10, diagnostics 8, dispatch 2, enrollment 10, gate 11,
-  helper 7, journal 15, outbox 4, pki 7, policy 6, protocol 4, redaction 10,
-  session 20, transport 15, CLI 5.
+  helper 7, journal 15, mcp 3, outbox 4, pki 7, policy 6, protocol 4,
+  redaction 10, session 20, transport 15, CLI 5.
 
 Not implemented: a production identity provider, token rotation/revocation,
 CRL enforcement, a distributed queue or cross-process job ownership, an executor loop
 consuming assignments through the gate, reconciliation UI, signing-key custody/rotation, durable certificate
 records, CA key custody, CRL/OCSP enforcement in the transport, end-to-end
-TLS-1.3-only pinning, a real root helper and privilege separation, MCP
-remote-operation tools, OpenTelemetry/Langfuse, benchmarks, and load/failure
+TLS-1.3-only pinning, a real root helper and privilege separation, a deployed
+MCP service or approval authority, OpenTelemetry/Langfuse, benchmarks, and load/failure
 tests. Details are in
 [docs/architecture/r1c-authorization-grants-outbox.md](docs/architecture/r1c-authorization-grants-outbox.md),
 [docs/architecture/r1d-session-resume.md](docs/architecture/r1d-session-resume.md),
@@ -192,6 +200,7 @@ tests. Details are in
 [docs/architecture/r1g-api-auth-mtls-reconciled-dispatch.md](docs/architecture/r1g-api-auth-mtls-reconciled-dispatch.md),
 [docs/architecture/r1h-shared-dispatch.md](docs/architecture/r1h-shared-dispatch.md),
 [docs/architecture/r2b-durable-certificates-crl.md](docs/architecture/r2b-durable-certificates-crl.md),
+[docs/architecture/r3-mcp-remote-operations.md](docs/architecture/r3-mcp-remote-operations.md),
 and
 [docs/architecture/r2-certificates-helper-redaction.md](docs/architecture/r2-certificates-helper-redaction.md).
 

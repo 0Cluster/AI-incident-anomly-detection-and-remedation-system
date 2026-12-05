@@ -1,0 +1,766 @@
+//! MCP-style gateway for remote control-plane operations.
+//!
+//! The gateway speaks versioned JSON-RPC 2.0 over line-delimited JSON. It is a
+//! thin, allowlisted adapter over `agent_control_api`: the model can ask for
+//! policy decisions, job submission, dispatch planning, status, and explicit
+//! reconciliation, but it cannot set the tenant or the API token, and there is
+//! no tool for arbitrary shell, SQL, paths, or approval minting.
+//!
+//! This is not the Day 12 Java Platform MCP server and does not execute local
+//! host diagnostics. It exposes control-plane operations over the authenticated
+//! gRPC API. Approvals must be supplied as externally signed JSON; the gateway
+//! never issues one itself.
+
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use agent_control_api::v1::{self, control_api_client::ControlApiClient};
+use agent_redaction::Redactor;
+use serde_json::{Map, Value, json};
+use tonic::transport::Channel;
+use tonic::{Request, Status};
+
+pub const MCP_PROTOCOL_VERSION: &str = "2025-06-18";
+pub const SERVER_NAME: &str = "agent-control-mcp";
+pub const SERVER_VERSION: &str = "1.0.0";
+
+pub const TOOLS: &[&str] = &[
+    "control.evaluate",
+    "control.submit",
+    "control.prepare_dispatch",
+    "control.dispatch",
+    "control.get_job",
+    "control.reconcile",
+    "control.record_result",
+    "control.cancel",
+];
+
+#[derive(Debug, thiserror::Error)]
+pub enum McpError {
+    #[error("invalid JSON-RPC request: {0}")]
+    InvalidRequest(&'static str),
+    #[error("unknown method: {0}")]
+    UnknownMethod(String),
+    #[error("unknown tool: {0}")]
+    UnknownTool(String),
+    #[error("invalid arguments: {0}")]
+    InvalidArguments(&'static str),
+    #[error("control API failed: {0}")]
+    Control(String),
+    #[error(transparent)]
+    Json(#[from] serde_json::Error),
+}
+
+impl McpError {
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::InvalidRequest(_) => "mcp_invalid_request",
+            Self::UnknownMethod(_) => "mcp_unknown_method",
+            Self::UnknownTool(_) => "mcp_unknown_tool",
+            Self::InvalidArguments(field) => field,
+            Self::Control(_) => "mcp_control_error",
+            Self::Json(_) => "mcp_json_error",
+        }
+    }
+
+    fn jsonrpc_code(&self) -> i64 {
+        match self {
+            Self::UnknownMethod(_) => -32601,
+            Self::UnknownTool(_) | Self::InvalidArguments(_) | Self::InvalidRequest(_) => -32602,
+            _ => -32000,
+        }
+    }
+}
+
+pub struct McpGateway {
+    client: tokio::sync::Mutex<ControlApiClient<Channel>>,
+    token: String,
+    tenant: String,
+    redactor: Redactor,
+}
+
+impl McpGateway {
+    /// The bearer token and tenant are fixed at construction. A tool caller
+    /// cannot override either; the API server also checks the body tenant.
+    pub fn new(
+        client: ControlApiClient<Channel>,
+        token: impl Into<String>,
+        tenant: impl Into<String>,
+    ) -> Self {
+        Self {
+            client: tokio::sync::Mutex::new(client),
+            token: token.into(),
+            tenant: tenant.into(),
+            redactor: Redactor::new(),
+        }
+    }
+
+    /// Handle one line of JSON-RPC and return one line of JSON-RPC.
+    pub async fn handle_line(&self, line: &str) -> String {
+        let parsed: Result<Value, _> = serde_json::from_str(line);
+        let id = parsed
+            .as_ref()
+            .ok()
+            .and_then(|value| value.get("id"))
+            .cloned()
+            .unwrap_or(Value::Null);
+        let response = match parsed {
+            Err(error) => error_response(&id, &McpError::Json(error)),
+            Ok(request) => match self.handle_request(&request).await {
+                Ok(result) => json!({"jsonrpc": "2.0", "id": id, "result": result}),
+                Err(error) => error_response(&id, &error),
+            },
+        };
+        response.to_string()
+    }
+
+    async fn handle_request(&self, request: &Value) -> Result<Value, McpError> {
+        if request.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
+            return Err(McpError::InvalidRequest("jsonrpc_version"));
+        }
+        let method = request
+            .get("method")
+            .and_then(Value::as_str)
+            .ok_or(McpError::InvalidRequest("method"))?;
+        let params = request.get("params").cloned().unwrap_or_else(|| json!({}));
+        match method {
+            "initialize" => Ok(json!({
+                "protocolVersion": MCP_PROTOCOL_VERSION,
+                "capabilities": {"tools": {}},
+                "serverInfo": {"name": SERVER_NAME, "version": SERVER_VERSION}
+            })),
+            "ping" => Ok(json!({})),
+            "tools/list" => Ok(json!({"tools": tool_definitions()})),
+            "tools/call" => self.call_tool(params).await,
+            other => Err(McpError::UnknownMethod(other.to_owned())),
+        }
+    }
+
+    async fn call_tool(&self, params: Value) -> Result<Value, McpError> {
+        let name = params
+            .get("name")
+            .and_then(Value::as_str)
+            .ok_or(McpError::InvalidRequest("tool_name"))?;
+        if !TOOLS.contains(&name) {
+            return Err(McpError::UnknownTool(name.to_owned()));
+        }
+        let arguments = params
+            .get("arguments")
+            .cloned()
+            .unwrap_or_else(|| json!({}));
+        if !arguments.is_object() {
+            return Err(McpError::InvalidArguments("arguments"));
+        }
+        let tool_result = self.invoke(name, &arguments).await?;
+        // Diagnostic and result payloads are untrusted. Redact before they can
+        // reach a model, a trace, or a log.
+        let redacted = self.redactor.redact_json(&tool_result);
+        Ok(json!({
+            "content": [{"type": "text", "text": redacted.to_string()}],
+            "isError": false
+        }))
+    }
+
+    fn authed<T>(&self, message: T) -> Request<T> {
+        let mut request = Request::new(message);
+        request.metadata_mut().insert(
+            "authorization",
+            format!("Bearer {}", self.token)
+                .parse()
+                .expect("valid metadata value"),
+        );
+        request
+    }
+
+    fn identity(&self, arguments: &Map<String, Value>) -> Result<v1::JobIdentity, McpError> {
+        if let Some(tenant) = arguments.get("tenant_id").and_then(Value::as_str)
+            && tenant != self.tenant
+        {
+            return Err(McpError::InvalidArguments("tenant_id"));
+        }
+        let required = |field: &str| -> Result<String, McpError> {
+            arguments
+                .get(field)
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+                .ok_or(McpError::InvalidArguments("missing_field"))
+        };
+        let number = |field: &str| -> Result<u32, McpError> {
+            arguments
+                .get(field)
+                .and_then(Value::as_u64)
+                .and_then(|value| u32::try_from(value).ok())
+                .ok_or(McpError::InvalidArguments("missing_field"))
+        };
+        Ok(v1::JobIdentity {
+            api_version: 1,
+            tenant_id: self.tenant.clone(),
+            host_id: required("host_id")?,
+            agent_id: required("agent_id")?,
+            job_id: required("job_id")?,
+            operation_id: required("operation_id")?,
+            operation_version: number("operation_version")?,
+            parameter_hash: required("parameter_hash")?,
+            playbook_version: number("playbook_version")?,
+        })
+    }
+
+    fn now_ms(arguments: &Map<String, Value>) -> u64 {
+        arguments
+            .get("now_ms")
+            .and_then(Value::as_u64)
+            .unwrap_or_else(|| {
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|duration| duration.as_millis() as u64)
+                    .unwrap_or(0)
+            })
+    }
+
+    fn text(arguments: &Map<String, Value>, field: &str) -> Option<String> {
+        arguments
+            .get(field)
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned)
+    }
+
+    async fn invoke(&self, name: &str, arguments: &Value) -> Result<Value, McpError> {
+        let args = arguments
+            .as_object()
+            .ok_or(McpError::InvalidArguments("arguments"))?;
+        let mut client = self.client.lock().await;
+        match name {
+            "control.evaluate" => {
+                let job = self.identity(args)?;
+                let response = client
+                    .evaluate(self.authed(v1::EvaluateRequest {
+                        api_version: 1,
+                        job: Some(job),
+                    }))
+                    .await
+                    .map_err(status_error)?
+                    .into_inner();
+                Ok(json!({
+                    "effect": response.effect,
+                    "policy_version": response.policy_version,
+                    "reason_code": response.reason_code
+                }))
+            }
+            "control.submit" => {
+                let job = self.identity(args)?;
+                let approval_json = match args.get("approval") {
+                    None | Some(Value::Null) => Vec::new(),
+                    Some(value) => serde_json::to_vec(value)?,
+                };
+                let response = client
+                    .submit(
+                        self.authed(v1::SubmitRequest {
+                            api_version: 1,
+                            job: Some(job),
+                            ttl_ms: args
+                                .get("ttl_ms")
+                                .and_then(Value::as_u64)
+                                .ok_or(McpError::InvalidArguments("ttl_ms"))?,
+                            now_ms: Self::now_ms(args),
+                            approval_json,
+                        }),
+                    )
+                    .await
+                    .map_err(status_error)?
+                    .into_inner();
+                Ok(json!({
+                    "job": response.job.map(|job| job_view_json(&job)),
+                    "grant_nonce": response.grant_nonce,
+                    "authorization_hex": hex_encode(&response.authorization_json)
+                }))
+            }
+            "control.prepare_dispatch" => {
+                let response = client
+                    .prepare_dispatch(self.authed(v1::PrepareDispatchRequest {
+                        api_version: 1,
+                        tenant_id: self.tenant.clone(),
+                    }))
+                    .await
+                    .map_err(status_error)?
+                    .into_inner();
+                let plans: Vec<Value> = response
+                    .plans
+                    .iter()
+                    .map(|plan| {
+                        json!({
+                            "job_id": plan.job_id,
+                            "operation_id": plan.operation_id,
+                            "operation_version": plan.operation_version,
+                            "playbook_version": plan.playbook_version,
+                            "expires_at_unix_ms": plan.expires_at_unix_ms,
+                            "authorization_hex": hex_encode(&plan.authorization_json)
+                        })
+                    })
+                    .collect();
+                Ok(json!({"plans": plans}))
+            }
+            "control.dispatch" => {
+                let session_id = Self::text(args, "session_id")
+                    .ok_or(McpError::InvalidArguments("session_id"))?;
+                let response = client
+                    .dispatch(self.authed(v1::DispatchRequest {
+                        api_version: 1,
+                        tenant_id: self.tenant.clone(),
+                        session_id,
+                        now_ms: Self::now_ms(args),
+                    }))
+                    .await
+                    .map_err(status_error)?
+                    .into_inner();
+                let outcomes: Vec<Value> = response
+                    .outcomes
+                    .iter()
+                    .map(|outcome| {
+                        json!({
+                            "job_id": outcome.job_id,
+                            "status": outcome.status,
+                            "uncertain": outcome.uncertain
+                        })
+                    })
+                    .collect();
+                Ok(json!({"outcomes": outcomes}))
+            }
+            "control.get_job" => {
+                let response = Self::get_job(&mut client, &self.tenant, &self.token, args).await?;
+                Ok(json!({"job": response.job.map(|job| job_view_json(&job))}))
+            }
+            "control.reconcile" => {
+                let job_id =
+                    Self::text(args, "job_id").ok_or(McpError::InvalidArguments("job_id"))?;
+                let resolution = Self::text(args, "resolution")
+                    .ok_or(McpError::InvalidArguments("resolution"))?;
+                if !matches!(
+                    resolution.as_str(),
+                    "confirmed_delivered" | "unknown_outcome" | "cancelled"
+                ) {
+                    return Err(McpError::InvalidArguments("resolution"));
+                }
+                let response = client
+                    .reconcile(self.authed(v1::ReconcileRequest {
+                        api_version: 1,
+                        tenant_id: self.tenant.clone(),
+                        job_id,
+                        resolution,
+                        reason_code: Self::text(args, "reason_code").unwrap_or_default(),
+                        now_ms: Self::now_ms(args),
+                    }))
+                    .await
+                    .map_err(status_error)?
+                    .into_inner();
+                Ok(json!({
+                    "job": response.job.map(|job| job_view_json(&job)),
+                    "resolution": response.resolution
+                }))
+            }
+            "control.record_result" => {
+                let job_id =
+                    Self::text(args, "job_id").ok_or(McpError::InvalidArguments("job_id"))?;
+                let status =
+                    Self::text(args, "status").ok_or(McpError::InvalidArguments("status"))?;
+                if !matches!(
+                    status.as_str(),
+                    "ok" | "failed" | "denied" | "timeout" | "unknown_outcome"
+                ) {
+                    return Err(McpError::InvalidArguments("status"));
+                }
+                let response = client
+                    .record_result(self.authed(v1::RecordResultRequest {
+                        api_version: 1,
+                        tenant_id: self.tenant.clone(),
+                        job_id,
+                        status,
+                        error_code: Self::text(args, "error_code").unwrap_or_default(),
+                        now_ms: Self::now_ms(args),
+                    }))
+                    .await
+                    .map_err(status_error)?
+                    .into_inner();
+                Ok(json!({"job": response.job.map(|job| job_view_json(&job))}))
+            }
+            "control.cancel" => {
+                let job_id =
+                    Self::text(args, "job_id").ok_or(McpError::InvalidArguments("job_id"))?;
+                let response = client
+                    .cancel(self.authed(v1::CancelRequest {
+                        api_version: 1,
+                        tenant_id: self.tenant.clone(),
+                        job_id,
+                        reason_code: Self::text(args, "reason_code").unwrap_or_default(),
+                        now_ms: Self::now_ms(args),
+                    }))
+                    .await
+                    .map_err(status_error)?
+                    .into_inner();
+                Ok(json!({"job": response.job.map(|job| job_view_json(&job))}))
+            }
+            _ => Err(McpError::UnknownTool(name.to_owned())),
+        }
+    }
+
+    async fn get_job(
+        client: &mut ControlApiClient<Channel>,
+        tenant: &str,
+        token: &str,
+        args: &Map<String, Value>,
+    ) -> Result<v1::JobResponse, McpError> {
+        let job_id = Self::text(args, "job_id").ok_or(McpError::InvalidArguments("job_id"))?;
+        let mut request = Request::new(v1::GetJobRequest {
+            api_version: 1,
+            tenant_id: tenant.to_owned(),
+            job_id,
+        });
+        request.metadata_mut().insert(
+            "authorization",
+            format!("Bearer {token}")
+                .parse()
+                .expect("valid metadata value"),
+        );
+        Ok(client
+            .get_job(request)
+            .await
+            .map_err(status_error)?
+            .into_inner())
+    }
+}
+
+fn status_error(error: Status) -> McpError {
+    McpError::Control(format!("{}: {}", error.code(), error.message()))
+}
+
+fn error_response(id: &Value, error: &McpError) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "error": {"code": error.jsonrpc_code(), "message": error.code(), "data": error.to_string()}
+    })
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+    let mut output = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(&mut output, "{byte:02x}");
+    }
+    output
+}
+
+fn job_view_json(job: &v1::JobView) -> Value {
+    json!({
+        "tenant_id": job.tenant_id,
+        "host_id": job.host_id,
+        "agent_id": job.agent_id,
+        "job_id": job.job_id,
+        "operation_id": job.operation_id,
+        "operation_version": job.operation_version,
+        "parameter_hash": job.parameter_hash,
+        "state": job.state,
+        "created_at_unix_ms": job.created_at_unix_ms,
+        "dispatched_at_unix_ms": job.dispatched_at_unix_ms,
+        "session_id": job.session_id,
+        "error_code": job.error_code
+    })
+}
+
+fn tool_definitions() -> Vec<Value> {
+    TOOLS
+        .iter()
+        .map(|name| {
+            let description = match *name {
+                "control.evaluate" => "Evaluate the tenant's central policy for one job intent.",
+                "control.submit" => {
+                    "Submit a job with an externally signed approval when required."
+                }
+                "control.prepare_dispatch" => "List authorized jobs with signed grant envelopes.",
+                "control.dispatch" => "Dispatch prepared jobs to a connected agent session.",
+                "control.get_job" => "Read one job's durable state.",
+                "control.reconcile" => "Explicitly resolve a dispatched job; never requeues.",
+                "control.record_result" => "Record a terminal result for a dispatched job.",
+                _ => "Cancel a job before it reaches a terminal state.",
+            };
+            json!({
+                "name": name,
+                "description": description,
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {},
+                    "additionalProperties": true
+                }
+            })
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use agent_authorization::{Authorizer, GrantIssuer, PolicyEffect, PolicyRule, PolicySet};
+    use agent_control::ControlStore;
+    use agent_control_api::{ApiAuth, ControlApi, server};
+    use agent_control_plane::ControlPlane;
+    use agent_enrollment::EnrollmentAuthority;
+    use agent_journal::Journal;
+    use agent_transport::TransportService;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
+    use tokio::net::TcpListener;
+    use tokio_stream::wrappers::TcpListenerStream;
+
+    static NEXT_DIR: AtomicU64 = AtomicU64::new(0);
+    const TOKEN_A: &str = "ctl_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const TOKEN_B: &str = "ctl_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    const NOW: u64 = 1_700_000_000_000;
+    const HASH: &str = "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a";
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new() -> Self {
+            let unique = NEXT_DIR.fetch_add(1, Ordering::Relaxed);
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos();
+            let path = std::env::temp_dir().join(format!(
+                "agent-mcp-test-{}-{nanos}-{unique}",
+                std::process::id()
+            ));
+            std::fs::create_dir_all(&path).expect("temp dir");
+            Self(path)
+        }
+
+        fn store(&self) -> PathBuf {
+            self.0.join("control.jsonl")
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn seeded(path: &std::path::Path) -> ControlStore {
+        let mut store = ControlStore::open(path).expect("store");
+        store
+            .register_host("tenant-a", "host-1", "prod", NOW)
+            .expect("host");
+        store
+            .register_agent("tenant-a", "host-1", "agent-1", "ab".repeat(32), NOW)
+            .expect("agent");
+        store
+    }
+
+    fn authorizer() -> Authorizer {
+        let issuer = GrantIssuer::from_seed("key-1", [2u8; 32]).expect("issuer");
+        let policy = PolicySet::new(
+            7,
+            vec![
+                PolicyRule::new(
+                    "tenant-a",
+                    "prod",
+                    "host.uptime.inspect",
+                    1,
+                    PolicyEffect::Allow,
+                )
+                .expect("rule"),
+            ],
+        )
+        .expect("policy");
+        Authorizer::new(policy, issuer)
+    }
+
+    async fn start_gateway(dir: &TempDir, with_transport: bool) -> McpGateway {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let address = listener.local_addr().expect("address");
+        let mut api = ControlApi::new(ControlPlane::from_store(seeded(&dir.store()), authorizer()));
+        if with_transport {
+            let journal_path = dir.0.join("journal.jsonl");
+            let journal = Journal::open(journal_path).expect("journal");
+            let transport = TransportService::new(EnrollmentAuthority::new(), journal);
+            api = api.with_transport(transport);
+        }
+        let auth = ApiAuth::new([("tenant-a", TOKEN_A), ("tenant-b", TOKEN_B)]).expect("auth");
+        let router = tonic::transport::Server::builder().add_service(server(api, auth));
+        tokio::spawn(async move {
+            let _ = router
+                .serve_with_incoming(TcpListenerStream::new(listener))
+                .await;
+        });
+        let channel =
+            tonic::transport::Channel::from_shared(format!("http://127.0.0.1:{}", address.port()))
+                .expect("endpoint")
+                .connect()
+                .await
+                .expect("connect");
+        McpGateway::new(
+            v1::control_api_client::ControlApiClient::new(channel),
+            TOKEN_A,
+            "tenant-a",
+        )
+    }
+
+    fn tool_call(name: &str, arguments: Value) -> String {
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {"name": name, "arguments": arguments}
+        })
+        .to_string()
+    }
+
+    fn submission_arguments(job_id: &str) -> Value {
+        json!({
+            "host_id": "host-1",
+            "agent_id": "agent-1",
+            "job_id": job_id,
+            "operation_id": "host.uptime.inspect",
+            "operation_version": 1,
+            "parameter_hash": HASH,
+            "playbook_version": 3,
+            "ttl_ms": 60_000,
+            "now_ms": NOW + 1
+        })
+    }
+
+    #[tokio::test]
+    async fn initialize_and_tools_list_are_allowlisted() {
+        let dir = TempDir::new();
+        let gateway = start_gateway(&dir, false).await;
+        let response: Value = serde_json::from_str(
+            &gateway
+                .handle_line(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#)
+                .await,
+        )
+        .expect("initialize");
+        assert_eq!(response["result"]["protocolVersion"], MCP_PROTOCOL_VERSION);
+
+        let response: Value = serde_json::from_str(
+            &gateway
+                .handle_line(r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#)
+                .await,
+        )
+        .expect("tools/list");
+        let names: Vec<&str> = response["result"]["tools"]
+            .as_array()
+            .expect("tools")
+            .iter()
+            .map(|tool| tool["name"].as_str().expect("name"))
+            .collect();
+        for expected in TOOLS {
+            assert!(names.contains(expected), "missing tool {expected}");
+        }
+        assert!(!names.iter().any(|name| name.contains("shell")));
+        assert!(!names.iter().any(|name| name.contains("sql")));
+
+        let response: Value = serde_json::from_str(
+            &gateway
+                .handle_line(&tool_call("host.execute_shell", json!({})))
+                .await,
+        )
+        .expect("unknown tool");
+        assert!(response.get("error").is_some());
+    }
+
+    #[tokio::test]
+    async fn the_model_cannot_change_the_tenant_or_mint_an_approval() {
+        let dir = TempDir::new();
+        let gateway = start_gateway(&dir, false).await;
+
+        let mut args = submission_arguments("job-1");
+        args["tenant_id"] = json!("tenant-b");
+        let response: Value = serde_json::from_str(
+            &gateway
+                .handle_line(&tool_call("control.submit", args))
+                .await,
+        )
+        .expect("tenant override");
+        assert_eq!(response["error"]["code"], -32602);
+
+        let mut args = submission_arguments("job-1");
+        args["approval"] = json!({"approval_id": "forged"});
+        let response: Value = serde_json::from_str(
+            &gateway
+                .handle_line(&tool_call("control.submit", args))
+                .await,
+        )
+        .expect("forged approval");
+        assert!(response.get("error").is_some());
+    }
+
+    #[tokio::test]
+    async fn a_full_submission_dispatch_and_reconciliation_flow_is_reachable() {
+        let dir = TempDir::new();
+        let gateway = start_gateway(&dir, true).await;
+
+        let response: Value = serde_json::from_str(
+            &gateway
+                .handle_line(&tool_call("control.submit", submission_arguments("job-1")))
+                .await,
+        )
+        .expect("submit");
+        let text = response["result"]["content"][0]["text"]
+            .as_str()
+            .expect("text");
+        assert!(text.contains("created"), "unexpected submit result: {text}");
+
+        let response: Value = serde_json::from_str(
+            &gateway
+                .handle_line(&tool_call(
+                    "control.dispatch",
+                    json!({
+                        "session_id": "ses_missing",
+                        "now_ms": NOW + 2
+                    }),
+                ))
+                .await,
+        )
+        .expect("dispatch");
+        let text = response["result"]["content"][0]["text"]
+            .as_str()
+            .expect("text");
+        assert!(
+            text.contains("send_failed"),
+            "unexpected dispatch result: {text}"
+        );
+
+        let response: Value = serde_json::from_str(
+            &gateway
+                .handle_line(&tool_call("control.get_job", json!({"job_id": "job-1"})))
+                .await,
+        )
+        .expect("get job");
+        let text = response["result"]["content"][0]["text"]
+            .as_str()
+            .expect("text");
+        assert!(text.contains("dispatched"), "unexpected job state: {text}");
+
+        let response: Value = serde_json::from_str(
+            &gateway
+                .handle_line(&tool_call(
+                    "control.reconcile",
+                    json!({
+                        "job_id": "job-1",
+                        "resolution": "unknown_outcome",
+                        "reason_code": "operator_unconfirmed",
+                        "now_ms": NOW + 3
+                    }),
+                ))
+                .await,
+        )
+        .expect("reconcile");
+        let text = response["result"]["content"][0]["text"]
+            .as_str()
+            .expect("text");
+        assert!(
+            text.contains("unknown_outcome"),
+            "unexpected reconcile result: {text}"
+        );
+    }
+}

@@ -6,7 +6,7 @@ A 15-day capstone monorepo with two resume projects:
 2. **Rust infrastructure operations agent**: typed, policy-controlled remote diagnostics starting from a bounded, unprivileged R0 core. The earlier Rust LSM-tree storage-engine idea is deferred and is not part of the remote-operations claims.
 
 The repository is built in small, verifiable increments. The current
-post-capstone increments are **R1c–R1h/R2b**, building on the R1b durable
+post-capstone increments are **R1c–R1h/R2b/R3**, building on the R1b durable
 enrollment in the mTLS transport, the R1a durable control-plane store, the
 Day 15 mTLS gRPC transport, the Day 14 durable job journal, the Day 13 offline
 Rust R0 diagnostics core, the Day 12 bounded ReAct investigation and read-only
@@ -25,14 +25,15 @@ uncertain sends. R1g adds tenant-bound API authentication with hashed tokens,
 optional mTLS, and a dispatch path that reconciles failed sends instead of
 retrying. R1h adds one shared dispatch/reconciliation coordinator used by both
 the control API and the transport adapter. R2b adds durable certificate
-metadata and revocation enforcement at gRPC Open. R2 adds a CA-side certificate
+metadata and revocation enforcement at gRPC Open. R3 adds an allowlisted MCP
+stdio gateway over the authenticated control API. R2 adds a CA-side certificate
 lifecycle library, a typed Unix-domain-socket
 helper protocol with a mock backend, and deterministic text/JSON redaction wired
 into the execution core. It does not add a production identity provider or token revocation, a
 distributed queue or cross-process job ownership, an executor loop that consumes
 assignments through the gate, distributed job/session ownership, durable
 certificate records, CA key custody, CRL enforcement in the live verifier,
-end-to-end TLS-1.3 pinning, a real root helper, MCP remote-operation tools, or
+end-to-end TLS-1.3 pinning, a real root helper, a deployed MCP service or approval authority, or
 OpenTelemetry/Langfuse. The earlier Rust LSM engine work is deferred.
 
 > **202 still means queued only.** A worker may persist accepted events to MySQL and publish them to Kafka after the response, but `202` does not wait for either the database commit or a broker acknowledgement. A crash can still lose an accepted-but-unprocessed event. There is no outbox or exactly-once claim.
@@ -59,7 +60,7 @@ OpenTelemetry/Langfuse. The earlier Rust LSM engine work is deferred.
 
 ## Current status
 
-### R1c–R1h/R2b authorization, session resume, authorized wire grants, control API (current)
+### R1c–R1h/R2b/R3 authorization, session resume, authorized wire grants, control API (current)
 
 The current workspace was verified on 2026-12-05 with Rust 1.99.0 and Cargo
 1.99.0. It uses local temporary files, loopback TLS, and a local Unix socket; no
@@ -67,7 +68,7 @@ external service, root privilege, hosted credential, or benchmark was used.
 
 - `cargo fmt --all -- --check`: **PASS**.
 - `cargo clippy --workspace --all-targets -- -D warnings`: **PASS**.
-- `cargo test --workspace`: **199 passed, 0 failed**.
+- `cargo test --workspace`: **202 passed, 0 failed**.
 - R1c: exact-match policy, bound approvals, Ed25519 grants, local gate, durable
   job authorization, authorized-only outbox, and control-plane facade.
 - R1d: durable session registration/resume with rotating hashed tokens,
@@ -83,6 +84,7 @@ external service, root privilege, hosted credential, or benchmark was used.
   in the control API.
 - R2b: durable certificate metadata and revoked/expired certificate rejection
   at gRPC Open.
+- R3: allowlisted MCP tools with fixed tenant/token and redacted results.
 - R2: CA-side issue/rotate/revoke/CRL library and TLS-1.3-only config builder,
   typed Unix-socket helper protocol with peer-UID and grant checks plus a mock
   backend, and deterministic text/JSON redaction wired into the execution core.
@@ -99,7 +101,7 @@ Explicitly **NOT IMPLEMENTED OR NOT VERIFIED** in the current increment:
   peers, certificate-to-agent identity binding, or end-to-end TLS-1.3-only
   pinning. R2b enforces revocation from the durable record set at gRPC Open.
 - A real root/setuid helper or verified privilege separation.
-- MCP remote-operation tools.
+- A deployed MCP service, full MCP framing, operator UI, or approval authority.
 - OpenTelemetry, Langfuse, trace/log export redaction, benchmarks, or
   load/failure tests.
 - Throughput, latency, disk-growth, crash-injection, or long-running
@@ -1071,10 +1073,10 @@ mvn -Dday3.it=true verify
 # Historical thread microbenchmark.
 ./tools/virtual-thread-benchmark/run.sh
 
-# Day 13/14/15 and R1a–R1h/R2b Rust remote-agent, journal, control, authorization,
+# Day 13/14/15 and R1a–R1h/R2b/R3 Rust remote-agent, journal, control, authorization,
 # gate, outbox, shared dispatch, authorized transport dispatch, control API,
-# authentication, reconciliation, durable certificates, helper, redaction, and
-# transport checks
+# authentication, reconciliation, durable certificates, MCP gateway, helper,
+# redaction, and transport checks
 # (offline; loopback and Unix socket only; no service, root, or hosted credential).
 cd remote-agent
 cargo fmt --all -- --check
@@ -1107,15 +1109,15 @@ uv run pytest -q
 uv run python -m ai_analyst.evaluation
 ```
 
-The Rust workspace suite is **199 passed, 0 failed**; `cargo fmt` and
+The Rust workspace suite is **202 passed, 0 failed**; `cargo fmt` and
 `cargo clippy --workspace --all-targets -- -D warnings` passed. The tests cover
 the Protobuf contracts, single-use hashed enrollment, session resume and token
 rotation, a real loopback mTLS tonic stream, the durable control-plane store,
 policy/approval/grant verification, the local gate, the outbox, the shared dispatch coordinator, the
 control-plane facade, authorized grants over the mTLS stream, the versioned
 control API, API authentication and mTLS, reconciliation, durable certificate records and
-revocation checks, certificate issuance/rotation/CRL, the helper protocol with a
-mock backend, and redaction. No external network, root privilege, hosted
+revocation checks, certificate issuance/rotation/CRL, the MCP gateway, the
+helper protocol with a mock backend, and redaction. No external network, root privilege, hosted
 credential, or performance measurement was used.
 
 The Day 12 offline suite was **121 passed, 4 deselected**; the optional
@@ -1161,6 +1163,7 @@ duplicate rows from two runs because the sink is append-only.
 ## Documentation
 
 - [Architecture: R2 certificates, helper boundary, and redaction](docs/architecture/r2-certificates-helper-redaction.md)
+- [Architecture: R3 MCP remote operations](docs/architecture/r3-mcp-remote-operations.md)
 - [Architecture: R2b durable certificate records and CRL enforcement](docs/architecture/r2b-durable-certificates-crl.md)
 - [Architecture: R1h shared dispatch coordinator](docs/architecture/r1h-shared-dispatch.md)
 - [Architecture: R1g API authentication and reconciled dispatch](docs/architecture/r1g-api-auth-mtls-reconciled-dispatch.md)

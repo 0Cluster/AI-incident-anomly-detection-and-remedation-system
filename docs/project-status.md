@@ -1,12 +1,12 @@
 # Project Status
 
 **Snapshot date:** 2026-12-05
-**Current increment:** R1c–R1h/R2b — authorization and outbox, session resume,
-authorized grants on the wire, authenticated versioned control API, shared
-dispatch coordinator, durable certificate records with revocation enforcement,
-helper protocol, and redaction
-**Overall status:** R1c, R1d, R1e, R1f, R1g, R1h, and the R2/R2b library parts
-are implemented and tested locally. The workspace now has central exact-match policy, bound
+**Current increment:** R1c–R1h/R2b/R3 — authorization and outbox, session
+resume, authorized grants on the wire, authenticated versioned control API,
+shared dispatch coordinator, durable certificates, helper protocol, redaction,
+and an MCP remote-operation gateway
+**Overall status:** R1c, R1d, R1e, R1f, R1g, R1h, the R2/R2b library parts, and
+the R3 MCP gateway are implemented and tested locally. The workspace now has central exact-match policy, bound
 approvals, Ed25519 signed execution grants, a local gate, durable authorization,
 an authorized-only outbox, a control-plane facade, durable session
 registration/resume with rotating hashed tokens, a CA-side certificate
@@ -15,8 +15,8 @@ a redaction library wired into the execution core, plus a transport adapter
 that sends persisted grants over mTLS and verifies them at the assignment
 boundary, a versioned control API with tenant-bound bearer authentication and
 mTLS, and explicit or policy-driven reconciliation for uncertain sends. It is
-**not a deployed control plane or a root helper**. MCP
-remote-operation tools (R3) are not implemented. The privileged helper binary, real privilege separation, durable
+**not a deployed control plane or a root helper**. The R3 gateway is an allowlisted stdio
+adapter, not a deployed MCP service or an approval authority. The privileged helper binary, real privilege separation, durable
 certificate storage, CA key custody, CRL enforcement in the live TLS verifier,
 end-to-end TLS-1.3-only enforcement, production identity provider or token
 revocation for the API, trace/log
@@ -29,7 +29,7 @@ unverified. Do not read a planned or partial feature as fully implemented. The
 current workspace tests were run on 2026-12-05. Historical sections below keep
 their original snapshots and counts.
 
-## Current: R1c–R1h/R2b (2026-12-05)
+## Current: R1c–R1h/R2b/R3 (2026-12-05)
 
 ### Verification environment
 
@@ -55,7 +55,7 @@ Observed:
 ```text
 cargo fmt --check: PASS
 cargo clippy -D warnings: PASS
-cargo test --workspace: 199 passed, 0 failed
+cargo test --workspace: 202 passed, 0 failed
 ```
 
 Test groups:
@@ -73,6 +73,7 @@ enrollment 10
 gate 11
 helper 7
 journal 15
+mcp 3
 outbox 4
 pki 7
 policy 6
@@ -243,6 +244,27 @@ Not implemented:
 
 Details: [docs/architecture/r1e-authorized-assignment-transport.md](docs/architecture/r1e-authorized-assignment-transport.md).
 
+### R3 — MCP remote-operation gateway
+
+Implemented and tested:
+
+- allowlisted JSON-RPC tools for evaluate, submit, prepare-dispatch, dispatch,
+  get-job, reconcile, record-result, and cancel;
+- bearer token and tenant fixed at construction, with tenant override rejected;
+- approvals accepted only as externally signed JSON, never minted by the
+  gateway;
+- results pass through text/JSON redaction before reaching MCP content;
+- an end-to-end submit → dispatch → get → reconcile flow over the authenticated
+  API on loopback.
+
+Not implemented:
+
+- full MCP stdio framing, resources, prompts, or sampling;
+- a deployed MCP service, operator UI, hosted model, or audit sink;
+- per-caller rate limits or budgets.
+
+Details: [docs/architecture/r3-mcp-remote-operations.md](docs/architecture/r3-mcp-remote-operations.md).
+
 ### R2b — durable certificate records and revocation enforcement
 
 Implemented and tested:
@@ -289,7 +311,8 @@ Not implemented or not verified:
   activation, or durable helper audit sink;
 - TLS-1.3-only enforcement in the actual `agent-transport` configuration;
 - redaction in exported telemetry, entropy detection, or fuzzing;
-- MCP gateway remote-operation tools (R3);
+- a deployed MCP service or approval authority (R3 gateway exists as a local
+  stdio adapter);
 - OpenTelemetry, Langfuse, load/failure tests, or benchmarks (R4).
 
 Details: [docs/architecture/r2-certificates-helper-redaction.md](docs/architecture/r2-certificates-helper-redaction.md).

@@ -32,7 +32,8 @@ and an authorized-only outbox. R1d added durable session resume. R1e added
 persisted grants on the mTLS assignment path with verification before job
 journaling. R2 added
 certificate lifecycle, durable certificate metadata with revocation checks at
-gRPC Open, a typed helper protocol with a mock backend, and redaction.
+gRPC Open, a typed helper protocol with a mock backend, redaction, and an MCP remote-operation
+gateway.
 
 ## What the platform is for
 

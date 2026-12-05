@@ -28,6 +28,7 @@ testable pieces:
 16. One shared dispatch coordinator used by both the control API and the
     transport adapter.
 17. Durable certificate metadata and revocation enforcement at gRPC Open.
+18. An allowlisted MCP stdio gateway over the authenticated control API.
 
 It is **not** a deployable remote agent or control plane. The transport is a
 library with a loopback integration test; it is not started by the CLI. There is
@@ -36,8 +37,8 @@ CRL/OCSP enforcement (the gRPC API has hashed bearer tokens and mTLS on
 loopback, and revocation is checked from durable records), distributed queue
 or cross-process job ownership, executor loop consuming
 assignments through the gate, distributed job/session ownership, installed root helper, durable certificate table, CA key
-custody, end-to-end TLS-1.3 pinning, MCP remote-operation gateway, or
-OpenTelemetry/Langfuse integration. The node-agent CLI remains an offline R0
+custody, end-to-end TLS-1.3 pinning, a deployed MCP service or approval authority, or OpenTelemetry/Langfuse
+integration. The node-agent CLI remains an offline R0
 diagnostic tool and does not invoke the gate.
 
 ## Current scope
@@ -398,6 +399,15 @@ replays it, persists before updating memory, and `verify_der` rejects unknown,
 revoked, expired, and fingerprint-mismatched certificates.
 `TransportService::with_certificate_authority` enforces this at gRPC `Open`.
 
+### R3 — MCP remote-operation gateway
+
+`agent-mcp` exposes allowlisted JSON-RPC tools for evaluate, submit,
+prepare-dispatch, dispatch, get-job, reconcile, record-result, and cancel over
+the authenticated control API. Tenant and bearer token are fixed at
+construction, approvals are externally signed JSON only, and every tool result
+is redacted before it reaches MCP content. There is no shell/SQL/path tool and
+no approval minting.
+
 ### R2 — certificate lifecycle, helper boundary, and redaction
 
 `agent-pki` issues, rotates, revokes, and CRLs leaf certificates in an in-memory
@@ -417,6 +427,7 @@ See
 [docs/architecture/r1g-api-auth-mtls-reconciled-dispatch.md](../docs/architecture/r1g-api-auth-mtls-reconciled-dispatch.md),
 [docs/architecture/r1h-shared-dispatch.md](../docs/architecture/r1h-shared-dispatch.md),
 [docs/architecture/r2b-durable-certificates-crl.md](../docs/architecture/r2b-durable-certificates-crl.md),
+[docs/architecture/r3-mcp-remote-operations.md](../docs/architecture/r3-mcp-remote-operations.md),
 [docs/architecture/r2-certificates-helper-redaction.md](../docs/architecture/r2-certificates-helper-redaction.md),
 [docs/architecture/r1-control-plane-state.md](../docs/architecture/r1-control-plane-state.md),
 and
@@ -485,9 +496,9 @@ cargo run -q -p node-agent -- \
   --pretty
 ```
 
-Full workspace suite: **199 passed, 0 failed** (authorization 17, contracts 7,
+Full workspace suite: **202 passed, 0 failed** (authorization 17, contracts 7,
 control 27, control-api 8, control-plane 6, core 10, diagnostics 8, dispatch 2,
-enrollment 10, gate 11, helper 7, journal 15, outbox 4, pki 7, policy 6,
+enrollment 10, gate 11, helper 7, journal 15, mcp 3, outbox 4, pki 7, policy 6,
 protocol 4, redaction 10, session 20, transport 15, CLI 5).
 
 Unknown operation and extra-argument behavior:
@@ -532,11 +543,11 @@ consumes assignments through the gate, reconciliation of an uncertain send, a
 distributed owner for job and session state, signing-key and CA-key custody, durable certificate
 records, CRL/OCSP enforcement in the live verifier, certificate-bound agent
 identity, a real root helper with verified privilege separation, MCP
-remote-operation tools, and observability/load/failure testing.
+a deployed MCP service or approval authority, and observability/load/failure
+testing.
 
-The next safe increment is CA key custody and certificate-to-agent identity
-binding, followed by an operator workflow for uncertain jobs and MCP
-remote-operation tools. Any R1+ privileged operation
+The next safe increment is R4 observability (redacted trace/audit export and
+load/failure tests), followed by an operator workflow and CA key custody. Any R1+ privileged operation
 must not be added before the real helper's privilege boundary and local
 authorization path are implemented and verified; the current helper is a tested
 protocol boundary with a mock backend, not a root service.
