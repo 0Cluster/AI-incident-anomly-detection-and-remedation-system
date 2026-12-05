@@ -83,17 +83,19 @@ A job already present in the journal is treated as an idempotent duplicate and
 is not re-verified, so a retry does not consume the single-use nonce twice.
 
 `agent-gate::verify_assignment` exposes the same check to an agent-side caller
-that holds the session binding. It returns a `VerifiedAssignment` that the
-caller may pass to the existing `AuthorizedExecutor`. The `node-agent` CLI does
-not yet call it; there is no execution loop that consumes transport assignments.
+that holds the session binding. `AuthorizedExecutor::execute_assignment` now
+verifies and executes one transport assignment, returning a typed
+`AssignmentExecution` with wire result status and the core's redacted payload;
+`execute_batch` bounds how many assignments are accepted. The `node-agent` CLI
+still does not run a network loop that consumes transport assignments.
 
 ## 5. Tests
 
 ```text
 agent-authorization   17 tests (GrantEnvelope round trip, size limit, binding)
-agent-gate            11 tests (5 new assignment-verification tests)
-agent-transport       12 tests (2 new authorized wire tests)
-Full workspace       180 passed, 0 failed
+agent-gate            14 tests (assignment verification and execution)
+agent-transport       16 tests
+Full workspace       219 passed, 0 failed
 ```
 
 The loopback tests prove:

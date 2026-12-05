@@ -17,7 +17,7 @@ use agent_authorization::{
 };
 use agent_contracts::JobAssignment;
 use agent_core::AgentRuntime;
-use agent_protocol::OperationRequest;
+use agent_protocol::{OperationRequest, OperationStatus};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 
@@ -179,6 +179,96 @@ impl AuthorizedExecutor {
             arguments,
         };
         Ok(self.runtime.execute(request).await)
+    }
+}
+
+/// The typed outcome of one assignment, ready to be reported to the control
+/// plane. `data` has already passed through the execution core's redaction.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AssignmentExecution {
+    pub job_id: String,
+    pub operation_id: String,
+    pub operation_version: u32,
+    pub status: OperationStatus,
+    pub data: Option<Value>,
+    pub error_code: Option<String>,
+    pub duration_ms: u64,
+}
+
+impl AssignmentExecution {
+    pub fn succeeded(&self) -> bool {
+        self.status == OperationStatus::Ok
+    }
+
+    /// Map to the wire result status. A timeout is never a clean failure or a
+    /// success, and an execution error is never treated as resolution.
+    pub fn result_status(&self) -> &'static str {
+        match self.status {
+            OperationStatus::Ok => "ok",
+            OperationStatus::Denied => "denied",
+            OperationStatus::Timeout => "timeout",
+            OperationStatus::InvalidArguments | OperationStatus::Unsupported => "failed",
+            OperationStatus::Error => "failed",
+        }
+    }
+}
+
+impl AuthorizedExecutor {
+    /// Verify and execute one assignment from the transport.
+    ///
+    /// The grant is verified against the *session* binding and the assignment's
+    /// exact parameter hash before the runtime is called. A replayed, expired,
+    /// tampered, or parameter-mismatched assignment never executes.
+    pub async fn execute_assignment(
+        &mut self,
+        binding: &SessionBinding<'_>,
+        assignment: &JobAssignment,
+        now_ms: u64,
+    ) -> Result<AssignmentExecution, GateError> {
+        let verified = verify_assignment(binding, assignment, &mut self.verifier, now_ms)?;
+        let arguments = if assignment.arguments_json.is_empty() {
+            Value::Object(Map::new())
+        } else {
+            serde_json::from_slice(&assignment.arguments_json)?
+        };
+        // The grant was verified above. Build the request directly: calling
+        // `execute` again would re-verify the same grant and consume its
+        // single-use nonce a second time.
+        let request = OperationRequest {
+            request_id: assignment.job_id.clone(),
+            operation_id: verified.authorization.operation_id.clone(),
+            operation_version: verified.authorization.operation_version,
+            arguments,
+        };
+        let result = self.runtime.execute(request).await;
+        Ok(AssignmentExecution {
+            job_id: assignment.job_id.clone(),
+            operation_id: result.operation_id,
+            operation_version: result.operation_version,
+            status: result.status,
+            data: result.data,
+            error_code: result
+                .error
+                .map(|error| format!("{:?}", error.code).to_lowercase()),
+            duration_ms: result.duration_ms,
+        })
+    }
+
+    /// Execute assignments sequentially with a fixed bound on how many are
+    /// accepted. The first gate failure stops the batch; a runtime failure is
+    /// returned as a typed outcome rather than retried.
+    pub async fn execute_batch(
+        &mut self,
+        binding: &SessionBinding<'_>,
+        assignments: &[JobAssignment],
+        now_ms: u64,
+        limit: usize,
+    ) -> Result<Vec<AssignmentExecution>, GateError> {
+        let mut outcomes = Vec::new();
+        for assignment in assignments.iter().take(limit.max(1)) {
+            outcomes.push(self.execute_assignment(binding, assignment, now_ms).await?);
+        }
+        Ok(outcomes)
     }
 }
 
@@ -498,5 +588,122 @@ mod tests {
         let error =
             verify_assignment(&binding(), &assignment, &mut verifier, NOW).expect_err("expired");
         assert!(matches!(error, GateError::AssignmentExpired));
+    }
+
+    struct SecretDiagnostics;
+
+    impl Diagnostics for SecretDiagnostics {
+        fn collect(&self, _operation: OperationId) -> Result<Value, DiagnosticError> {
+            Ok(json!({"host": "host-1", "password": "hunter2"}))
+        }
+    }
+
+    fn secret_executor(trusted: &TrustedKey) -> AuthorizedExecutor {
+        let runtime = AgentRuntime::new(
+            Arc::new(LocalPolicy::r0_diagnostics()),
+            Arc::new(SecretDiagnostics),
+            65_536,
+        );
+        AuthorizedExecutor::new(GrantVerifier::new(trusted.clone()), runtime)
+    }
+
+    #[tokio::test]
+    async fn a_verified_assignment_executes_and_redacts_its_payload() {
+        let request = authorization();
+        let (grant, trusted) = grant_for(&request, PolicyEffect::Allow, NOW, 60_000);
+        let envelope = GrantEnvelope::new(grant, None).expect("envelope");
+        let assignment = assignment_for(&request, &envelope, NOW);
+        let mut executor = secret_executor(&trusted);
+        let outcome = executor
+            .execute_assignment(&binding(), &assignment, NOW + 1)
+            .await
+            .expect("execute");
+        assert!(outcome.succeeded());
+        assert_eq!(outcome.job_id, "job-1");
+        assert_eq!(outcome.result_status(), "ok");
+        let data = outcome.data.expect("data");
+        assert_eq!(data["password"], json!("[REDACTED]"));
+        assert!(!data.to_string().contains("hunter2"));
+    }
+
+    #[tokio::test]
+    async fn a_replayed_or_tampered_assignment_never_executes() {
+        let request = authorization();
+        let (grant, trusted) = grant_for(&request, PolicyEffect::Allow, NOW, 60_000);
+        let envelope = GrantEnvelope::new(grant, None).expect("envelope");
+        let assignment = assignment_for(&request, &envelope, NOW);
+        let mut first_executor = executor(&trusted);
+        first_executor
+            .execute_assignment(&binding(), &assignment, NOW + 1)
+            .await
+            .expect("first");
+        let error = first_executor
+            .execute_assignment(&binding(), &assignment, NOW + 2)
+            .await
+            .expect_err("replay");
+        assert_eq!(error.code(), "authorization_replayed_grant");
+
+        let (grant, trusted) = grant_for(&request, PolicyEffect::Allow, NOW, 60_000);
+        let envelope = GrantEnvelope::new(grant, None).expect("envelope");
+        let mut assignment = assignment_for(&request, &envelope, NOW);
+        assignment.arguments_json = br#"{"extra":true}"#.to_vec();
+        let mut second_executor = executor(&trusted);
+        let error = second_executor
+            .execute_assignment(&binding(), &assignment, NOW + 1)
+            .await
+            .expect_err("tampered");
+        assert!(matches!(error, GateError::ParameterHashMismatch { .. }));
+    }
+
+    #[tokio::test]
+    async fn a_batch_is_bounded() {
+        let request1 = authorization();
+        let (grant1, trusted) = grant_for(&request1, PolicyEffect::Allow, NOW, 60_000);
+        let envelope1 = GrantEnvelope::new(grant1, None).expect("envelope");
+        let first = assignment_for(&request1, &envelope1, NOW);
+
+        let request2 = AuthorizationRequest::new(
+            "tenant-a",
+            "host-1",
+            "prod",
+            "agent-1",
+            "job-2",
+            "host.cpu.inspect",
+            1,
+            EMPTY_PARAMETER_HASH,
+            1,
+        )
+        .expect("request");
+        let issuer = GrantIssuer::from_seed("key-1", [3u8; 32]).expect("issuer");
+        let authorizer = Authorizer::new(
+            PolicySet::new(
+                1,
+                vec![
+                    PolicyRule::new(
+                        "tenant-a",
+                        "prod",
+                        "host.cpu.inspect",
+                        1,
+                        PolicyEffect::Allow,
+                    )
+                    .expect("rule"),
+                ],
+            )
+            .expect("policy"),
+            issuer,
+        );
+        let grant2 = authorizer
+            .authorize(&request2, None, NOW, 60_000)
+            .expect("grant");
+        let envelope2 = GrantEnvelope::new(grant2, None).expect("envelope");
+        let second = assignment_for(&request2, &envelope2, NOW);
+
+        let mut executor = executor(&trusted);
+        let outcomes = executor
+            .execute_batch(&binding(), &[first, second], NOW + 1, 1)
+            .await
+            .expect("batch");
+        assert_eq!(outcomes.len(), 1);
+        assert!(outcomes[0].succeeded());
     }
 }

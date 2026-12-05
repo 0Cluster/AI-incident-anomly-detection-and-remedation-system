@@ -59,7 +59,7 @@ Observed:
 ```text
 cargo fmt --check: PASS
 cargo clippy -D warnings: PASS
-cargo test --workspace: 216 passed, 0 failed
+cargo test --workspace: 219 passed, 0 failed
 ```
 
 Test groups:
@@ -74,7 +74,7 @@ core 10
 diagnostics 8
 dispatch 2
 enrollment 10
-gate 11
+gate 14
 helper 7
 journal 15
 mcp 4
@@ -221,6 +221,15 @@ Not implemented:
 - a reconciliation UI or operator workflow.
 
 Details: [docs/architecture/r1f-control-api-reconciliation.md](docs/architecture/r1f-control-api-reconciliation.md).
+
+### Assignment execution loop slice
+
+`agent-gate` now executes a verified assignment: it verifies the grant against
+the session binding once, builds the bounded request, runs the local runtime,
+and returns a typed outcome with wire result status and the redacted payload.
+A batch helper applies a fixed acceptance bound. Replayed and tampered
+assignments never execute, and a timeout or error is never reported as success.
+The `node-agent` CLI still has no network loop, so this is a library slice.
 
 ### R1e — authorized assignments over the mTLS transport
 
