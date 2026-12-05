@@ -1,10 +1,11 @@
 # Project Status
 
 **Snapshot date:** 2026-12-05
-**Current increment:** R1c–R1h/R2 — authorization and outbox, session resume,
+**Current increment:** R1c–R1h/R2b — authorization and outbox, session resume,
 authorized grants on the wire, authenticated versioned control API, shared
-dispatch coordinator, certificate lifecycle, helper protocol, and redaction
-**Overall status:** R1c, R1d, R1e, R1f, R1g, R1h, and the library parts of R2
+dispatch coordinator, durable certificate records with revocation enforcement,
+helper protocol, and redaction
+**Overall status:** R1c, R1d, R1e, R1f, R1g, R1h, and the R2/R2b library parts
 are implemented and tested locally. The workspace now has central exact-match policy, bound
 approvals, Ed25519 signed execution grants, a local gate, durable authorization,
 an authorized-only outbox, a control-plane facade, durable session
@@ -28,7 +29,7 @@ unverified. Do not read a planned or partial feature as fully implemented. The
 current workspace tests were run on 2026-12-05. Historical sections below keep
 their original snapshots and counts.
 
-## Current: R1c–R1h/R2 (2026-12-05)
+## Current: R1c–R1h/R2b (2026-12-05)
 
 ### Verification environment
 
@@ -54,7 +55,7 @@ Observed:
 ```text
 cargo fmt --check: PASS
 cargo clippy -D warnings: PASS
-cargo test --workspace: 195 passed, 0 failed
+cargo test --workspace: 199 passed, 0 failed
 ```
 
 Test groups:
@@ -73,12 +74,12 @@ gate 11
 helper 7
 journal 15
 outbox 4
-pki 5
+pki 7
 policy 6
 protocol 4
 redaction 10
 session 20
-transport 13
+transport 15
 CLI 5
 ```
 
@@ -241,6 +242,28 @@ Not implemented:
 - a single outbox shared by `agent-outbox` and the transport adapter.
 
 Details: [docs/architecture/r1e-authorized-assignment-transport.md](docs/architecture/r1e-authorized-assignment-transport.md).
+
+### R2b — durable certificate records and revocation enforcement
+
+Implemented and tested:
+
+- `CertificateStore`: append-only, fsynced JSON Lines metadata with exclusive
+  lock, replay validation, torn-tail truncation, and corrupt-line fail-closed;
+- `CertificateAuthority::with_store` replays records, and issue/rotate/revoke
+  persist before updating memory;
+- `verify_der` rejects unknown, fingerprint-mismatched, revoked, and expired
+  DER certificates with stable codes;
+- `TransportService::with_certificate_authority` enforces the check at gRPC
+  `Open` before a stream is created.
+
+Not implemented:
+
+- CA private-key custody, loading a CA with its store in one step, ACME/EST,
+  renewal scheduling, certificate-to-agent identity binding;
+- CRL/OCSP consumption by external peers or the rustls verifier;
+- end-to-end TLS-1.3-only enforcement in `agent-transport`.
+
+Details: [docs/architecture/r2b-durable-certificates-crl.md](docs/architecture/r2b-durable-certificates-crl.md).
 
 ### R2 — certificate lifecycle, helper boundary, and redaction
 

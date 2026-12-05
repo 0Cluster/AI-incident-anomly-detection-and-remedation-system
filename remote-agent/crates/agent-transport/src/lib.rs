@@ -53,6 +53,7 @@ use agent_enrollment::{
 };
 use agent_gate::{GateError, SessionBinding, verify_assignment};
 use agent_journal::{JobState, Journal};
+use agent_pki::CertificateAuthority;
 use agent_session::{AgentSession, AssignmentOutcome, SessionConfig, SessionError};
 use tokio::sync::mpsc;
 use tokio_stream::Stream;
@@ -291,6 +292,7 @@ struct Inner {
     sessions: Mutex<HashMap<String, SessionHandle>>,
     authorization: Mutex<Option<GrantVerifier>>,
     dispatch_policy: Mutex<DispatchFailurePolicy>,
+    certificate_authority: Mutex<Option<Arc<Mutex<CertificateAuthority>>>>,
 }
 
 /// Cloneable gRPC service and control-side handle.
@@ -319,6 +321,7 @@ impl TransportService {
                 sessions: Mutex::new(HashMap::new()),
                 authorization: Mutex::new(None),
                 dispatch_policy: Mutex::new(DispatchFailurePolicy::default()),
+                certificate_authority: Mutex::new(None),
             }),
         }
     }
@@ -331,6 +334,17 @@ impl TransportService {
     pub fn require_authorization(self, verifier: GrantVerifier) -> Self {
         if let Ok(mut authorization) = self.inner.authorization.lock() {
             *authorization = Some(verifier);
+        }
+        self
+    }
+
+    /// Require presented client certificates to be known, unrevoked, and
+    /// inside their validity window according to this CA's authoritative
+    /// records. This enforces the CRL/revocation decision at the gRPC boundary
+    /// in addition to rustls chain validation.
+    pub fn with_certificate_authority(self, authority: CertificateAuthority) -> Self {
+        if let Ok(mut current) = self.inner.certificate_authority.lock() {
+            *current = Some(Arc::new(Mutex::new(authority)));
         }
         self
     }
@@ -903,6 +917,30 @@ impl AgentTransport for TransportService {
         &self,
         request: Request<Streaming<AgentMessage>>,
     ) -> Result<Response<Self::OpenStream>, Status> {
+        let authority = self
+            .inner
+            .certificate_authority
+            .lock()
+            .map_err(|_| Status::internal("certificate_authority_unavailable"))?
+            .clone();
+        if let Some(authority) = authority {
+            let der = request
+                .peer_certs()
+                .and_then(|certificates| {
+                    certificates
+                        .first()
+                        .map(|certificate| certificate.as_ref().to_vec())
+                })
+                .ok_or_else(|| Status::unauthenticated("client_certificate_required"))?;
+            let authority = authority
+                .lock()
+                .map_err(|_| Status::internal("certificate_authority_unavailable"))?;
+            let now_ms = now_unix_ms();
+            authority
+                .verify_der(&der, now_ms)
+                .map_err(|error| Status::unauthenticated(error.code()))?;
+        }
+
         let (sender, receiver) = mpsc::channel(SESSION_CHANNEL_CAPACITY);
         let service = self.clone();
         let stream = request.into_inner();
@@ -1010,6 +1048,10 @@ mod tests {
     use agent_control::{ControlJobState, ReconciliationResolution};
     use agent_enrollment::MIN_TTL_MS;
     use agent_gate::{SessionBinding, verify_assignment};
+    use agent_pki::{
+        CertificateAuthority, CertificateStore, CertificateUse, MIN_CERT_TTL_MS,
+        RevocationReasonCode,
+    };
     use rcgen::{
         BasicConstraints, CertificateParams, DnType, IsCa, Issuer, KeyPair, KeyUsagePurpose,
     };
@@ -1955,5 +1997,139 @@ mod tests {
                 .state,
             ControlJobState::UnknownOutcome
         );
+    }
+
+    async fn start_ca_server(label: &str, revoke_client: bool) -> (TestServer, String, String) {
+        let directory = std::env::temp_dir().join(format!(
+            "agent-transport-ca-{label}-{}-{}",
+            std::process::id(),
+            now_unix_ms()
+        ));
+        std::fs::create_dir_all(&directory).expect("temp dir");
+        let now = now_unix_ms();
+        let store = CertificateStore::open(directory.join("certs.jsonl")).expect("cert store");
+        let mut ca = CertificateAuthority::generate("agent-test-ca")
+            .expect("ca")
+            .with_store(store)
+            .expect("with store");
+        let ca_pem = ca.ca_certificate_pem().to_owned();
+
+        let server_cert = ca
+            .issue(
+                "tenant-a",
+                "host-1",
+                "agent-1",
+                "localhost",
+                CertificateUse::Server,
+                MIN_CERT_TTL_MS,
+                now,
+            )
+            .expect("server cert");
+        let server_cert_pem = server_cert.certificate_pem().to_owned();
+        let server_key_pem = server_cert.expose_private_key_pem().to_owned();
+        let client_cert = ca
+            .issue(
+                "tenant-a",
+                "host-1",
+                "agent-1",
+                "agent-1",
+                CertificateUse::Client,
+                MIN_CERT_TTL_MS,
+                now,
+            )
+            .expect("client cert");
+        let client_cert_pem = client_cert.certificate_pem().to_owned();
+        let client_key_pem = client_cert.expose_private_key_pem().to_owned();
+        if revoke_client {
+            ca.revoke(
+                &client_cert.record.serial_hex,
+                RevocationReasonCode::KeyCompromise,
+                now + 1,
+            )
+            .expect("revoke");
+        }
+
+        let journal = Journal::open(directory.join("journal.jsonl")).expect("journal");
+        let service = TransportService::new(EnrollmentAuthority::new(), journal)
+            .with_certificate_authority(ca);
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let address = listener.local_addr().expect("addr");
+        let tls = server_tls_config(&server_cert_pem, &server_key_pem, &ca_pem);
+        let router = tonic::transport::Server::builder()
+            .tls_config(tls)
+            .expect("tls")
+            .add_service(server(service.clone()));
+        let handle = tokio::spawn(async move {
+            let _ = router
+                .serve_with_incoming(TcpListenerStream::new(listener))
+                .await;
+        });
+        (
+            TestServer {
+                address,
+                service,
+                pki: TestPki {
+                    ca_pem,
+                    server_cert_pem,
+                    server_key_pem,
+                    client_cert_pem: client_cert_pem.clone(),
+                    client_key_pem: client_key_pem.clone(),
+                },
+                handle,
+            },
+            client_cert_pem,
+            client_key_pem,
+        )
+    }
+
+    #[tokio::test]
+    async fn ca_verifier_accepts_a_known_client_certificate() {
+        let (server, _, _) = start_ca_server("known", false).await;
+        let issued = server
+            .service
+            .issue_enrollment(
+                "tenant-a",
+                "host-1",
+                "prod",
+                "agent-1",
+                capabilities(&["host.uptime.inspect"]),
+                MIN_TTL_MS,
+                now_unix_ms(),
+            )
+            .expect("issue");
+        let (_client, _sender, _stream, hello) = connect(&server, issued.expose_secret()).await;
+        assert!(hello.denial_code.is_empty());
+    }
+
+    #[tokio::test]
+    async fn ca_verifier_rejects_a_revoked_client_certificate() {
+        let (server, client_cert_pem, client_key_pem) = start_ca_server("revoked", true).await;
+        let tls = client_tls_config(
+            &server.pki.ca_pem,
+            &client_cert_pem,
+            &client_key_pem,
+            "localhost",
+        );
+        let channel = Channel::from_shared(format!("https://localhost:{}", server.address.port()))
+            .expect("endpoint")
+            .tls_config(tls)
+            .expect("client tls")
+            .connect()
+            .await
+            .expect("connect");
+        let mut client = client(channel);
+        let (sender, receiver) = mpsc::channel(4);
+        sender
+            .send(hello(
+                "enr_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            ))
+            .await
+            .expect("hello queued");
+        let error = client
+            .open(ReceiverStream::new(receiver))
+            .await
+            .expect_err("revoked certificate");
+        assert_eq!(error.code(), tonic::Code::Unauthenticated);
+        assert!(error.message().contains("pki_certificate_revoked"));
     }
 }

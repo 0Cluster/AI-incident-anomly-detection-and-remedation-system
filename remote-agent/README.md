@@ -27,11 +27,13 @@ testable pieces:
     failed-send reconciliation in the dispatch adapter.
 16. One shared dispatch coordinator used by both the control API and the
     transport adapter.
+17. Durable certificate metadata and revocation enforcement at gRPC Open.
 
 It is **not** a deployable remote agent or control plane. The transport is a
 library with a loopback integration test; it is not started by the CLI. There is
-no production identity provider, token rotation/revocation, or CRL enforcement
-(the gRPC API has hashed bearer tokens and mTLS on loopback), distributed queue
+no production identity provider or token rotation, CA key custody, or external
+CRL/OCSP enforcement (the gRPC API has hashed bearer tokens and mTLS on
+loopback, and revocation is checked from durable records), distributed queue
 or cross-process job ownership, executor loop consuming
 assignments through the gate, distributed job/session ownership, installed root helper, durable certificate table, CA key
 custody, end-to-end TLS-1.3 pinning, MCP remote-operation gateway, or
@@ -388,6 +390,14 @@ state ordering, `DispatchFailurePolicy`, and reconciliation. Both
 RPC call it. Neither retries or requeues. The API requires an attached transport
 for `Dispatch`.
 
+### R2b — durable certificate records and revocation enforcement
+
+`CertificateStore` persists issued/revoked certificate metadata in a locked,
+fsynced append-only log with no private keys or PEM. `CertificateAuthority`
+replays it, persists before updating memory, and `verify_der` rejects unknown,
+revoked, expired, and fingerprint-mismatched certificates.
+`TransportService::with_certificate_authority` enforces this at gRPC `Open`.
+
 ### R2 — certificate lifecycle, helper boundary, and redaction
 
 `agent-pki` issues, rotates, revokes, and CRLs leaf certificates in an in-memory
@@ -406,6 +416,7 @@ See
 [docs/architecture/r1f-control-api-reconciliation.md](../docs/architecture/r1f-control-api-reconciliation.md),
 [docs/architecture/r1g-api-auth-mtls-reconciled-dispatch.md](../docs/architecture/r1g-api-auth-mtls-reconciled-dispatch.md),
 [docs/architecture/r1h-shared-dispatch.md](../docs/architecture/r1h-shared-dispatch.md),
+[docs/architecture/r2b-durable-certificates-crl.md](../docs/architecture/r2b-durable-certificates-crl.md),
 [docs/architecture/r2-certificates-helper-redaction.md](../docs/architecture/r2-certificates-helper-redaction.md),
 [docs/architecture/r1-control-plane-state.md](../docs/architecture/r1-control-plane-state.md),
 and
@@ -474,10 +485,10 @@ cargo run -q -p node-agent -- \
   --pretty
 ```
 
-Full workspace suite: **195 passed, 0 failed** (authorization 17, contracts 7,
+Full workspace suite: **199 passed, 0 failed** (authorization 17, contracts 7,
 control 27, control-api 8, control-plane 6, core 10, diagnostics 8, dispatch 2,
-enrollment 10, gate 11, helper 7, journal 15, outbox 4, pki 5, policy 6,
-protocol 4, redaction 10, session 20, transport 13, CLI 5).
+enrollment 10, gate 11, helper 7, journal 15, outbox 4, pki 7, policy 6,
+protocol 4, redaction 10, session 20, transport 15, CLI 5).
 
 Unknown operation and extra-argument behavior:
 
@@ -514,7 +525,8 @@ and the outbox; R1d adds durable session resume; R2 adds the CA-side certificate
 library, the typed helper protocol, and redaction.
 
 Still missing before this can be called an operations platform: a production
-identity provider, token rotation/revocation, CRL enforcement, a distributed
+identity provider, token rotation, CA key custody, external CRL/OCSP
+enforcement, a distributed
 queue or cross-process job ownership, an executor loop that
 consumes assignments through the gate, reconciliation of an uncertain send, a
 distributed owner for job and session state, signing-key and CA-key custody, durable certificate
@@ -522,9 +534,9 @@ records, CRL/OCSP enforcement in the live verifier, certificate-bound agent
 identity, a real root helper with verified privilege separation, MCP
 remote-operation tools, and observability/load/failure testing.
 
-The next safe increment is durable certificate records and CRL enforcement,
-followed by an operator workflow for uncertain jobs and MCP remote-operation
-tools. Any R1+ privileged operation
+The next safe increment is CA key custody and certificate-to-agent identity
+binding, followed by an operator workflow for uncertain jobs and MCP
+remote-operation tools. Any R1+ privileged operation
 must not be added before the real helper's privilege boundary and local
 authorization path are implemented and verified; the current helper is a tested
 protocol boundary with a mock backend, not a root service.

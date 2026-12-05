@@ -17,6 +17,10 @@
 //! TLS verifier are not implemented.
 
 use std::collections::BTreeMap;
+use std::fs::{File, OpenOptions};
+use std::io::{BufRead, BufReader, Seek, SeekFrom, Write};
+use std::os::fd::AsRawFd;
+use std::path::{Path, PathBuf};
 
 use getrandom::fill;
 use rcgen::{
@@ -24,8 +28,10 @@ use rcgen::{
     ExtendedKeyUsagePurpose, IsCa, Issuer, KeyIdMethod, KeyPair, KeyUsagePurpose, RevocationReason,
     RevokedCertParams, SerialNumber,
 };
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use time::OffsetDateTime;
+use x509_parser::prelude::{FromDer, X509Certificate};
 
 pub const PKI_SCHEMA_VERSION: u32 = 1;
 pub const MIN_CERT_TTL_MS: u64 = 60_000;
@@ -35,7 +41,7 @@ pub const MAX_SAN_CHARS: usize = 253;
 pub const CRL_VALIDITY_MS: u64 = 24 * 60 * 60 * 1_000;
 
 /// Intended use of an issued leaf certificate.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CertificateUse {
     Client,
     Server,
@@ -51,7 +57,7 @@ impl CertificateUse {
 }
 
 /// Stable revocation reason codes, mapped to the X.509 enum.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RevocationReasonCode {
     Unspecified,
     KeyCompromise,
@@ -84,7 +90,7 @@ impl RevocationReasonCode {
 
 /// Durable-friendly metadata for one issued certificate. It contains no private
 /// key and no PEM material.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CertificateRecord {
     pub tenant_id: String,
     pub host_id: String,
@@ -139,6 +145,13 @@ impl IssuedCertificate {
 
     /// The leaf private key. Callers must deliver it directly to the agent and
     /// never log or persist it in the control store.
+    /// DER bytes of the issued certificate, for verifier checks.
+    pub fn certificate_der(&self) -> Result<Vec<u8>, PkiError> {
+        let parsed = pem::parse(&self.certificate_pem)
+            .map_err(|error| PkiError::Issuance(error.to_string()))?;
+        Ok(parsed.contents().to_vec())
+    }
+
     pub fn expose_private_key_pem(&self) -> &str {
         &self.private_key_pem
     }
@@ -170,6 +183,12 @@ pub enum PkiError {
     Randomness,
     #[error("TLS configuration is invalid: {0}")]
     Tls(String),
+    #[error("certificate serial `{0}` is revoked")]
+    CertificateRevoked(String),
+    #[error("certificate serial `{0}` is expired")]
+    CertificateExpired(String),
+    #[error("certificate fingerprint does not match the issued record")]
+    FingerprintMismatch,
 }
 
 impl PkiError {
@@ -185,8 +204,252 @@ impl PkiError {
             Self::RegistryFull => "pki_registry_full",
             Self::Randomness => "pki_randomness_unavailable",
             Self::Tls(_) => "pki_tls_invalid",
+            Self::CertificateRevoked(_) => "pki_certificate_revoked",
+            Self::CertificateExpired(_) => "pki_certificate_expired",
+            Self::FingerprintMismatch => "pki_fingerprint_mismatch",
         }
     }
+}
+
+const STORE_SCHEMA_VERSION: u32 = 1;
+const STORE_MAX_RECORDS: u64 = 100_000;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct RevocationRecord {
+    serial_hex: String,
+    revoked_at_unix_ms: u64,
+    reason: RevocationReasonCode,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+enum StoreEvent {
+    Issued(Box<CertificateRecord>),
+    Revoked(RevocationRecord),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct StoreEntry {
+    schema_version: u32,
+    seq: u64,
+    recorded_at_unix_ms: u64,
+    event: StoreEvent,
+}
+
+/// Append-only, fsynced metadata store for issued certificates. No private key
+/// or PEM is persisted. A torn tail is truncated; a corrupt complete line or
+/// unsupported schema fails closed.
+pub struct CertificateStore {
+    file: File,
+    path: PathBuf,
+    records: BTreeMap<String, CertificateRecord>,
+    next_seq: u64,
+}
+
+impl std::fmt::Debug for CertificateStore {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("CertificateStore")
+            .field("path", &self.path)
+            .field("record_count", &self.records.len())
+            .finish()
+    }
+}
+
+impl CertificateStore {
+    pub fn open(path: impl AsRef<Path>) -> Result<Self, PkiError> {
+        let path = path.as_ref().to_path_buf();
+        let mut file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&path)
+            .map_err(|error| PkiError::Authority(error.to_string()))?;
+        // SAFETY: `flock` only inspects the valid descriptor and retains no pointer.
+        let result = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        if result != 0 {
+            return Err(PkiError::Authority(
+                "certificate store is locked".to_owned(),
+            ));
+        }
+
+        let mut records = BTreeMap::new();
+        let mut next_seq = 0u64;
+        let mut reader = BufReader::new(
+            file.try_clone()
+                .map_err(|error| PkiError::Authority(error.to_string()))?,
+        );
+        loop {
+            let mut line = String::new();
+            let read = reader
+                .read_line(&mut line)
+                .map_err(|error| PkiError::Authority(error.to_string()))?;
+            if read == 0 {
+                break;
+            }
+            if !line.ends_with('\n') {
+                let position = reader
+                    .stream_position()
+                    .map_err(|error| PkiError::Authority(error.to_string()))?;
+                file.set_len(position.saturating_sub(read as u64))
+                    .map_err(|error| PkiError::Authority(error.to_string()))?;
+                break;
+            }
+            let entry: StoreEntry = serde_json::from_str(&line)
+                .map_err(|error| PkiError::Authority(format!("corrupt record: {error}")))?;
+            if entry.schema_version != STORE_SCHEMA_VERSION {
+                return Err(PkiError::Authority("unsupported store schema".to_owned()));
+            }
+            if entry.seq != next_seq {
+                return Err(PkiError::Authority("store sequence mismatch".to_owned()));
+            }
+            match entry.event {
+                StoreEvent::Issued(record) => {
+                    validate_record(&record)?;
+                    if records.insert(record.serial_hex.clone(), *record).is_some() {
+                        return Err(PkiError::Authority("duplicate serial".to_owned()));
+                    }
+                }
+                StoreEvent::Revoked(revocation) => {
+                    let record = records.get_mut(&revocation.serial_hex).ok_or_else(|| {
+                        PkiError::Authority("revoked serial is unknown".to_owned())
+                    })?;
+                    if let Some(existing) = record.revocation_reason {
+                        if existing != revocation.reason {
+                            return Err(PkiError::Authority("conflicting revocation".to_owned()));
+                        }
+                    } else {
+                        record.revoked_at_unix_ms = Some(revocation.revoked_at_unix_ms);
+                        record.revocation_reason = Some(revocation.reason);
+                    }
+                }
+            }
+            next_seq += 1;
+        }
+        file.seek(SeekFrom::End(0))
+            .map_err(|error| PkiError::Authority(error.to_string()))?;
+        Ok(Self {
+            file,
+            path,
+            records,
+            next_seq,
+        })
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn record(&self, serial_hex: &str) -> Option<&CertificateRecord> {
+        self.records.get(serial_hex)
+    }
+
+    pub fn records(&self) -> impl Iterator<Item = &CertificateRecord> {
+        self.records.values()
+    }
+
+    pub fn record_count(&self) -> usize {
+        self.records.len()
+    }
+
+    pub fn issue(&mut self, record: CertificateRecord) -> Result<(), PkiError> {
+        validate_record(&record)?;
+        if self.records.contains_key(&record.serial_hex) {
+            return Err(PkiError::Authority("duplicate serial".to_owned()));
+        }
+        self.append(
+            StoreEvent::Issued(Box::new(record.clone())),
+            record.issued_at_unix_ms,
+        )?;
+        self.records.insert(record.serial_hex.clone(), record);
+        Ok(())
+    }
+
+    pub fn revoke(
+        &mut self,
+        serial_hex: &str,
+        reason: RevocationReasonCode,
+        now_ms: u64,
+    ) -> Result<(), PkiError> {
+        if now_ms == 0 {
+            return Err(PkiError::InvalidField("now_ms"));
+        }
+        let record = self
+            .records
+            .get_mut(serial_hex)
+            .ok_or_else(|| PkiError::UnknownCertificate(serial_hex.to_owned()))?;
+        if let Some(existing) = record.revocation_reason {
+            if existing == reason {
+                return Ok(());
+            }
+            return Err(PkiError::BindingMismatch(serial_hex.to_owned()));
+        }
+        record.revoked_at_unix_ms = Some(now_ms);
+        record.revocation_reason = Some(reason);
+        self.append(
+            StoreEvent::Revoked(RevocationRecord {
+                serial_hex: serial_hex.to_owned(),
+                revoked_at_unix_ms: now_ms,
+                reason,
+            }),
+            now_ms,
+        )?;
+        Ok(())
+    }
+
+    fn append(&mut self, event: StoreEvent, now_ms: u64) -> Result<(), PkiError> {
+        if self.next_seq >= STORE_MAX_RECORDS {
+            return Err(PkiError::Authority("store is full".to_owned()));
+        }
+        let entry = StoreEntry {
+            schema_version: STORE_SCHEMA_VERSION,
+            seq: self.next_seq,
+            recorded_at_unix_ms: now_ms,
+            event,
+        };
+        let mut line =
+            serde_json::to_vec(&entry).map_err(|error| PkiError::Authority(error.to_string()))?;
+        if line.len() > 256 * 1024 {
+            return Err(PkiError::Authority("record too large".to_owned()));
+        }
+        line.push(b'\n');
+        self.file
+            .seek(SeekFrom::End(0))
+            .map_err(|error| PkiError::Authority(error.to_string()))?;
+        self.file
+            .write_all(&line)
+            .map_err(|error| PkiError::Authority(error.to_string()))?;
+        self.file
+            .flush()
+            .map_err(|error| PkiError::Authority(error.to_string()))?;
+        self.file
+            .sync_data()
+            .map_err(|error| PkiError::Authority(error.to_string()))?;
+        self.next_seq += 1;
+        Ok(())
+    }
+}
+
+fn is_lower_hex(value: &str) -> bool {
+    value.len().is_multiple_of(2)
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+fn validate_record(record: &CertificateRecord) -> Result<(), PkiError> {
+    validate_binding(&record.tenant_id, &record.host_id, &record.agent_id)?;
+    validate_san(&record.subject_alt_name)?;
+    if record.serial_hex.len() != 32 || !is_lower_hex(&record.serial_hex) {
+        return Err(PkiError::InvalidField("serial_hex"));
+    }
+    if record.fingerprint_sha256.len() != 64 || !is_lower_hex(&record.fingerprint_sha256) {
+        return Err(PkiError::InvalidField("fingerprint_sha256"));
+    }
+    if record.issued_at_unix_ms == 0 || record.expires_at_unix_ms <= record.issued_at_unix_ms {
+        return Err(PkiError::InvalidField("certificate_times"));
+    }
+    Ok(())
 }
 
 /// CA-side certificate lifecycle.
@@ -196,6 +459,7 @@ pub struct CertificateAuthority {
     ca_fingerprint_sha256: String,
     records: BTreeMap<String, CertificateRecord>,
     crl_number: u64,
+    store: Option<CertificateStore>,
 }
 
 impl std::fmt::Debug for CertificateAuthority {
@@ -238,6 +502,7 @@ impl CertificateAuthority {
             ca_fingerprint_sha256,
             records: BTreeMap::new(),
             crl_number: 1,
+            store: None,
         })
     }
 
@@ -256,6 +521,7 @@ impl CertificateAuthority {
             ca_fingerprint_sha256,
             records: BTreeMap::new(),
             crl_number: 1,
+            store: None,
         })
     }
 
@@ -273,6 +539,43 @@ impl CertificateAuthority {
 
     pub fn record(&self, serial_hex: &str) -> Option<&CertificateRecord> {
         self.records.get(serial_hex)
+    }
+
+    /// Attach a durable metadata store and replay issued/revoked records.
+    pub fn with_store(mut self, store: CertificateStore) -> Result<Self, PkiError> {
+        self.records = store
+            .records()
+            .map(|record| (record.serial_hex.clone(), record.clone()))
+            .collect();
+        self.crl_number = self.records.len() as u64 + 1;
+        self.store = Some(store);
+        Ok(self)
+    }
+
+    /// Verify a presented DER certificate against the authoritative records:
+    /// issued by this CA, unrevoked, and inside its validity window.
+    pub fn verify_der(&self, der: &[u8], now_ms: u64) -> Result<CertificateRecord, PkiError> {
+        let (_, certificate) = X509Certificate::from_der(der)
+            .map_err(|_| PkiError::InvalidField("certificate_der"))?;
+        let serial_bytes = certificate.tbs_certificate.serial.to_bytes_be();
+        let serial_hex = hex_encode(&serial_bytes);
+        let record = self
+            .records
+            .get(&serial_hex)
+            .ok_or_else(|| PkiError::UnknownCertificate(serial_hex.clone()))?;
+        if sha256_hex(der) != record.fingerprint_sha256 {
+            return Err(PkiError::FingerprintMismatch);
+        }
+        if record.ca_fingerprint_sha256 != self.ca_fingerprint_sha256 {
+            return Err(PkiError::BindingMismatch(serial_hex));
+        }
+        if record.revoked_at_unix_ms.is_some() {
+            return Err(PkiError::CertificateRevoked(serial_hex));
+        }
+        if now_ms >= record.expires_at_unix_ms || now_ms < record.issued_at_unix_ms {
+            return Err(PkiError::CertificateExpired(serial_hex));
+        }
+        Ok(record.clone())
     }
 
     /// Issue a leaf certificate bound to one tenant, host, and agent.
@@ -334,7 +637,10 @@ impl CertificateAuthority {
             revoked_at_unix_ms: None,
             revocation_reason: None,
         };
-        self.records.insert(serial_hex, record.clone());
+        self.records.insert(serial_hex.clone(), record.clone());
+        if let Some(store) = self.store.as_mut() {
+            store.issue(record.clone())?;
+        }
         Ok(IssuedCertificate {
             record,
             certificate_pem,
@@ -396,19 +702,27 @@ impl CertificateAuthority {
         if now_ms == 0 {
             return Err(PkiError::InvalidField("now_ms"));
         }
+        let previous = self
+            .records
+            .get(serial_hex)
+            .ok_or_else(|| PkiError::UnknownCertificate(serial_hex.to_owned()))?
+            .clone();
+        if let Some(existing) = previous.revocation_reason {
+            if existing == reason {
+                return Ok(self.records.get(serial_hex).expect("record"));
+            }
+            return Err(PkiError::BindingMismatch(serial_hex.to_owned()));
+        }
+        if now_ms < previous.issued_at_unix_ms {
+            return Err(PkiError::InvalidField("revoked_at_unix_ms"));
+        }
+        if let Some(store) = self.store.as_mut() {
+            store.revoke(serial_hex, reason, now_ms)?;
+        }
         let record = self
             .records
             .get_mut(serial_hex)
             .ok_or_else(|| PkiError::UnknownCertificate(serial_hex.to_owned()))?;
-        if let Some(existing) = record.revocation_reason {
-            if existing == reason {
-                return Ok(record);
-            }
-            return Err(PkiError::BindingMismatch(serial_hex.to_owned()));
-        }
-        if now_ms < record.issued_at_unix_ms {
-            return Err(PkiError::InvalidField("revoked_at_unix_ms"));
-        }
         record.revoked_at_unix_ms = Some(now_ms);
         record.revocation_reason = Some(reason);
         Ok(record)
@@ -568,6 +882,15 @@ fn to_time(unix_ms: u64) -> Result<OffsetDateTime, PkiError> {
     let seconds =
         i64::try_from(unix_ms / 1_000).map_err(|_| PkiError::InvalidField("timestamp"))?;
     OffsetDateTime::from_unix_timestamp(seconds).map_err(|_| PkiError::InvalidField("timestamp"))
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+    let mut output = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(&mut output, "{byte:02x}");
+    }
+    output
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
@@ -805,5 +1128,110 @@ mod tests {
                 .alpn_protocols
                 .is_empty()
         );
+    }
+
+    fn temp_store_path(label: &str) -> std::path::PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        std::env::temp_dir().join(format!(
+            "agent-pki-store-{label}-{}-{nanos}.jsonl",
+            std::process::id()
+        ))
+    }
+
+    #[test]
+    fn issued_and_revoked_records_survive_a_store_reopen() {
+        let path = temp_store_path("reopen");
+        let serial = {
+            let store = CertificateStore::open(&path).expect("store");
+            let mut ca = CertificateAuthority::generate("agent-test-ca")
+                .expect("ca")
+                .with_store(store)
+                .expect("with store");
+            let issued = ca
+                .issue(
+                    "tenant-a",
+                    "host-1",
+                    "agent-1",
+                    "agent-1",
+                    CertificateUse::Client,
+                    MIN_CERT_TTL_MS,
+                    NOW,
+                )
+                .expect("issue");
+            let serial = issued.record.serial_hex.clone();
+            ca.revoke(&serial, RevocationReasonCode::KeyCompromise, NOW + 1)
+                .expect("revoke");
+            serial
+        };
+        let reopened = CertificateStore::open(&path).expect("reopen");
+        let record = reopened.record(&serial).expect("record");
+        assert_eq!(
+            record.revocation_reason,
+            Some(RevocationReasonCode::KeyCompromise)
+        );
+        assert_eq!(reopened.record_count(), 1);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn presented_certificates_are_checked_against_the_authoritative_records() {
+        let path = temp_store_path("verify");
+        let store = CertificateStore::open(&path).expect("store");
+        let mut ca = CertificateAuthority::generate("agent-test-ca")
+            .expect("ca")
+            .with_store(store)
+            .expect("with store");
+        let issued = ca
+            .issue(
+                "tenant-a",
+                "host-1",
+                "agent-1",
+                "agent-1",
+                CertificateUse::Client,
+                MIN_CERT_TTL_MS,
+                NOW,
+            )
+            .expect("issue");
+        let der = issued.certificate_der().expect("der");
+        let serial = issued.record.serial_hex.clone();
+
+        let valid = ca.verify_der(&der, NOW + 1).expect("valid");
+        assert_eq!(valid.serial_hex, serial);
+        assert_eq!(
+            ca.verify_der(&der, NOW + MIN_CERT_TTL_MS)
+                .unwrap_err()
+                .code(),
+            "pki_certificate_expired"
+        );
+
+        let mut other = CertificateAuthority::generate("other-ca").expect("other ca");
+        let unknown = other
+            .issue(
+                "tenant-a",
+                "host-1",
+                "agent-1",
+                "agent-1",
+                CertificateUse::Client,
+                MIN_CERT_TTL_MS,
+                NOW,
+            )
+            .expect("issue");
+        assert_eq!(
+            ca.verify_der(&unknown.certificate_der().expect("der"), NOW + 1)
+                .unwrap_err()
+                .code(),
+            "pki_unknown_certificate"
+        );
+
+        ca.revoke(&serial, RevocationReasonCode::PrivilegeWithdrawn, NOW + 2)
+            .expect("revoke");
+        assert_eq!(
+            ca.verify_der(&der, NOW + 3).unwrap_err().code(),
+            "pki_certificate_revoked"
+        );
+        let _ = std::fs::remove_file(&path);
     }
 }

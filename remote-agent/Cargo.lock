@@ -175,9 +175,12 @@ name = "agent-pki"
 version = "0.1.0"
 dependencies = [
  "getrandom 0.4.3",
+ "libc",
  "pem",
  "rcgen",
  "rustls",
+ "serde",
+ "serde_json",
  "sha2",
  "thiserror",
  "time",
@@ -233,6 +236,7 @@ dependencies = [
  "agent-gate",
  "agent-journal",
  "agent-outbox",
+ "agent-pki",
  "agent-session",
  "rcgen",
  "thiserror",

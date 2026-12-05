@@ -11,6 +11,7 @@ agent-control.workspace = true
 agent-dispatch.workspace = true
 agent-enrollment.workspace = true
 agent-gate.workspace = true
+agent-pki.workspace = true
 agent-journal.workspace = true
 agent-outbox.workspace = true
 agent-session.workspace = true

@@ -1,7 +1,8 @@
 # R2 — Certificate Lifecycle, Helper Boundary, and Redaction
 
-**Status:** Partially implemented. Certificate issuance/rotation/revocation and a
-typed helper protocol exist as tested libraries. The real privileged helper
+**Status:** Partially implemented; this document keeps the R2 snapshot. R2b
+later added durable certificate metadata and gRPC revocation enforcement.
+Certificate issuance/rotation/revocation and a typed helper protocol exist as tested libraries. The real privileged helper
 binary, root privilege separation, installed Unix-socket service, durable
 certificate records, CA key custody, CRL enforcement in the TLS verifier, and
 end-to-end TLS-1.3-only transport are **not implemented or not verified**.
