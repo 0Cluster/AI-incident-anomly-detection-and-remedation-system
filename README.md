@@ -6,7 +6,7 @@ A 15-day capstone monorepo with two resume projects:
 2. **Rust infrastructure operations agent**: typed, policy-controlled remote diagnostics starting from a bounded, unprivileged R0 core. The earlier Rust LSM-tree storage-engine idea is deferred and is not part of the remote-operations claims.
 
 The repository is built in small, verifiable increments. The current
-post-capstone increments are **R1c–R1e/R2**, building on the R1b durable
+post-capstone increments are **R1c–R1f/R2**, building on the R1b durable
 enrollment in the mTLS transport, the R1a durable control-plane store, the
 Day 15 mTLS gRPC transport, the Day 14 durable job journal, the Day 13 offline
 Rust R0 diagnostics core, the Day 12 bounded ReAct investigation and read-only
@@ -20,9 +20,10 @@ authorized-only outbox, and a control-plane facade. R1d adds durable session
 registration/resume with rotating hashed tokens and bounded reconnect backoff.
 R1e adds persisted signed grants to the `agent.v1` assignment envelope and an
 mTLS dispatch adapter that verifies a grant before the job is journaled.
-R2 adds a CA-side certificate lifecycle library, a typed Unix-domain-socket
+R1f adds a versioned control-plane gRPC API and explicit reconciliation for
+uncertain sends. R2 adds a CA-side certificate lifecycle library, a typed Unix-domain-socket
 helper protocol with a mock backend, and deterministic text/JSON redaction wired
-into the execution core. It does not add a control-plane HTTP/gRPC API, a
+into the execution core. It does not add an authenticated control-plane API, a
 single shared outbox across adapters, an executor loop that consumes
 assignments through the gate, distributed job/session ownership, durable
 certificate records, CA key custody, CRL enforcement in the live verifier,
@@ -47,13 +48,13 @@ OpenTelemetry/Langfuse. The earlier Rust LSM engine work is deferred.
 >
 > **The Day 11/12 AI analyst is a local read-only slice.** Tenant identity comes from a single configured bearer token, not a production identity provider. The default path uses deterministic hash embeddings, fixture diagnostics, and a mock LLM/planner; hosted and live adapters were not exercised without credentials or services. The original SSE analysis endpoint does not execute tools. The Day 12 investigation path exposes only three fixed read-only diagnostics and no arbitrary SQL, shell, write, restart, or deployment path. It does not remediate systems or claim production retrieval/model quality. The MCP process is single-tenant local configuration; its SQL diagnostics do not add a tenant predicate because the existing `events` table has no tenant column.
 >
-> **The Rust agent remains an unprivileged R0 diagnostics core plus local libraries, not a deployed remote agent or control plane.** R1c adds central policy, approvals, Ed25519 grants, a local gate, durable authorization, and an authorized-only outbox. R1d adds durable session resume with rotating hashed tokens. R1e adds a transport adapter that sends persisted grants over mTLS and verifies them at the assignment boundary. R2 adds an in-memory CA-side certificate library, a typed helper protocol with a mock backend, and redaction.
+> **The Rust agent remains an unprivileged R0 diagnostics core plus local libraries, not a deployed remote agent or control plane.** R1c adds central policy, approvals, Ed25519 grants, a local gate, durable authorization, and an authorized-only outbox. R1d adds durable session resume with rotating hashed tokens. R1e adds a transport adapter that sends persisted grants over mTLS and verifies them at the assignment boundary. R1f adds a versioned, unauthenticated control API and explicit reconciliation for uncertain sends. R2 adds an in-memory CA-side certificate library, a typed helper protocol with a mock backend, and redaction.
 >
-> There is still no control-plane HTTP/gRPC API, single shared outbox across adapters, executor loop that consumes assignments through the gate, distributed owner for job or session state, durable certificate table, CA key custody, CRL enforcement in the live verifier, certificate-bound agent identity, installed root helper, or MCP remote-operation tool. The `node-agent` CLI opens no network listener, the transport is not started in production, and the CLI does not invoke the grant gate. The agent exposes only six fixed read-only host diagnostics, accepts no arguments, and runs unprivileged. The control store and job journal are single local files with an exclusive lock; they are not distributed stores, replication layers, or cross-system transactions. rustls in the live transport negotiates TLS 1.2/1.3; the R2 TLS-1.3-only config builder is not wired to it. No performance target is claimed or measured.
+> There is still no authenticated or TLS-protected control-plane API, single shared outbox across adapters, executor loop that consumes assignments through the gate, distributed owner for job or session state, durable certificate table, CA key custody, CRL enforcement in the live verifier, certificate-bound agent identity, installed root helper, or MCP remote-operation tool. The `node-agent` CLI opens no network listener, the transport is not started in production, and the CLI does not invoke the grant gate. The agent exposes only six fixed read-only host diagnostics, accepts no arguments, and runs unprivileged. The control store and job journal are single local files with an exclusive lock; they are not distributed stores, replication layers, or cross-system transactions. rustls in the live transport negotiates TLS 1.2/1.3; the R2 TLS-1.3-only config builder is not wired to it. No performance target is claimed or measured.
 
 ## Current status
 
-### R1c–R1e/R2 authorization, session resume, authorized wire grants (current)
+### R1c–R1f/R2 authorization, session resume, authorized wire grants, control API (current)
 
 The current workspace was verified on 2026-12-05 with Rust 1.99.0 and Cargo
 1.99.0. It uses local temporary files, loopback TLS, and a local Unix socket; no
@@ -61,7 +62,7 @@ external service, root privilege, hosted credential, or benchmark was used.
 
 - `cargo fmt --all -- --check`: **PASS**.
 - `cargo clippy --workspace --all-targets -- -D warnings`: **PASS**.
-- `cargo test --workspace`: **180 passed, 0 failed**.
+- `cargo test --workspace`: **187 passed, 0 failed**.
 - R1c: exact-match policy, bound approvals, Ed25519 grants, local gate, durable
   job authorization, authorized-only outbox, and control-plane facade.
 - R1d: durable session registration/resume with rotating hashed tokens,
@@ -69,13 +70,16 @@ external service, root privilege, hosted credential, or benchmark was used.
   rotation and replay rejection.
 - R1e: persisted `GrantEnvelope` in `JobAssignment`, an mTLS dispatch adapter,
   and authorization verification before a new assignment is journaled.
+- R1f: versioned `control.v1` gRPC API, dispatch plans from persisted grants,
+  and durable reconciliation with no requeue path.
 - R2: CA-side issue/rotate/revoke/CRL library and TLS-1.3-only config builder,
   typed Unix-socket helper protocol with peer-UID and grant checks plus a mock
   backend, and deterministic text/JSON redaction wired into the execution core.
 
 Explicitly **NOT IMPLEMENTED OR NOT VERIFIED** in the current increment:
 
-- A control-plane HTTP/gRPC API, operator UI, or tenant authentication.
+- Caller authentication, TLS, operator UI, or a `Dispatch` RPC for the control
+  API; it is unauthenticated and loopback-tested only.
 - A single shared outbox across adapters, an executor loop consuming assignments
   through the gate, and reconciliation of an uncertain send.
 - A single distributed owner for job state or sessions.
@@ -1055,9 +1059,9 @@ mvn -Dday3.it=true verify
 # Historical thread microbenchmark.
 ./tools/virtual-thread-benchmark/run.sh
 
-# Day 13/14/15 and R1a–R1e/R2 Rust remote-agent, journal, control, authorization,
-# gate, outbox, authorized transport dispatch, certificate, helper, redaction,
-# and transport checks
+# Day 13/14/15 and R1a–R1f/R2 Rust remote-agent, journal, control, authorization,
+# gate, outbox, authorized transport dispatch, control API, reconciliation,
+# certificate, helper, redaction, and transport checks
 # (offline; loopback and Unix socket only; no service, root, or hosted credential).
 cd remote-agent
 cargo fmt --all -- --check
@@ -1090,12 +1094,13 @@ uv run pytest -q
 uv run python -m ai_analyst.evaluation
 ```
 
-The Rust workspace suite is **180 passed, 0 failed**; `cargo fmt` and
+The Rust workspace suite is **187 passed, 0 failed**; `cargo fmt` and
 `cargo clippy --workspace --all-targets -- -D warnings` passed. The tests cover
 the Protobuf contracts, single-use hashed enrollment, session resume and token
 rotation, a real loopback mTLS tonic stream, the durable control-plane store,
 policy/approval/grant verification, the local gate, the outbox, the control-plane
-facade, authorized grants over the mTLS stream, certificate
+facade, authorized grants over the mTLS stream, the versioned control API,
+reconciliation, certificate
 issuance/rotation/revocation/CRL, the helper protocol with a
 mock backend, and redaction. No external network, root privilege, hosted
 credential, or performance measurement was used.
@@ -1143,6 +1148,7 @@ duplicate rows from two runs because the sink is append-only.
 ## Documentation
 
 - [Architecture: R2 certificates, helper boundary, and redaction](docs/architecture/r2-certificates-helper-redaction.md)
+- [Architecture: R1f control API and reconciliation](docs/architecture/r1f-control-api-reconciliation.md)
 - [Architecture: R1e authorized assignments over the transport](docs/architecture/r1e-authorized-assignment-transport.md)
 - [Architecture: R1d durable session resume](docs/architecture/r1d-session-resume.md)
 - [Architecture: R1c authorization, grants, and outbox](docs/architecture/r1c-authorization-grants-outbox.md)

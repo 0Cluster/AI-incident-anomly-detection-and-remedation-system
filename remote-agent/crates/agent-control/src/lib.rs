@@ -400,6 +400,7 @@ struct State {
     authorizations: BTreeMap<(String, String), JobAuthorization>,
     sessions: BTreeMap<String, SessionRecord>,
     session_tokens: BTreeMap<String, String>,
+    reconciliations: BTreeMap<(String, String), Vec<ReconciliationRecord>>,
 }
 
 /// File-backed control-plane store. Dropping it releases the exclusive lock.
@@ -1055,6 +1056,73 @@ impl ControlStore {
         self.transition(tenant_id, job_id, ControlJobState::Cancelled, code, now_ms)
     }
 
+    /// Resolve a dispatched job whose delivery outcome is uncertain.
+    ///
+    /// `ConfirmedDelivered` records an operator confirmation and leaves the
+    /// job in `dispatched`. `UnknownOutcome` and `Cancelled` are terminal.
+    /// Repeating the same resolution and reason is idempotent. There is
+    /// deliberately no requeue action: an uncertain operation must be retried
+    /// only with a fresh intent and a fresh grant.
+    pub fn reconcile_job(
+        &mut self,
+        tenant_id: &str,
+        job_id: &str,
+        resolution: ReconciliationResolution,
+        reason_code: Option<&str>,
+        now_ms: u64,
+    ) -> Result<ControlJob, ControlError> {
+        validate_timestamp(now_ms)?;
+        let reason = match reason_code {
+            Some(code) => {
+                validate_error_code(code, "reason_code")
+                    .map_err(|_| ControlError::InvalidField("reason_code"))?;
+                Some(code.to_owned())
+            }
+            None => None,
+        };
+        let key = (tenant_id.to_owned(), job_id.to_owned());
+        let job = self
+            .state
+            .jobs
+            .get(&key)
+            .ok_or_else(|| ControlError::NotFound {
+                kind: "job",
+                id: job_id.to_owned(),
+            })?
+            .clone();
+        if self.state.reconciliations.get(&key).is_some_and(|records| {
+            records
+                .iter()
+                .any(|record| record.resolution == resolution && record.reason_code == reason)
+        }) {
+            return Ok(job);
+        }
+
+        let resulting_state = resolution.resulting_state().unwrap_or(job.state);
+        self.append(
+            Event::JobReconciled(ReconciliationRecord {
+                tenant_id: tenant_id.to_owned(),
+                job_id: job_id.to_owned(),
+                resolution,
+                reason_code: reason,
+                reconciled_at_unix_ms: now_ms,
+                resulting_state,
+            }),
+            now_ms,
+        )?;
+        self.job(tenant_id, job_id)
+            .cloned()
+            .ok_or_else(|| ControlError::Corrupt("reconciled job missing".to_owned()))
+    }
+
+    /// Operator resolutions recorded for one job, in append order.
+    pub fn reconciliations(&self, tenant_id: &str, job_id: &str) -> &[ReconciliationRecord] {
+        self.state
+            .reconciliations
+            .get(&(tenant_id.to_owned(), job_id.to_owned()))
+            .map_or(&[], Vec::as_slice)
+    }
+
     fn transition(
         &mut self,
         tenant_id: &str,
@@ -1159,6 +1227,7 @@ enum Event {
     JobAuthorized(Box<JobAuthorization>),
     JobDispatched(JobDispatch),
     JobStateChanged(JobTransition),
+    JobReconciled(ReconciliationRecord),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1200,6 +1269,57 @@ struct JobTransition {
     state: ControlJobState,
     finished_at_unix_ms: u64,
     error_code: Option<String>,
+}
+
+/// How an operator resolved a job whose delivery outcome was uncertain.
+///
+/// Requeueing is deliberately absent: an uncertain non-idempotent operation
+/// must never be retried blindly. A retry requires a new intent and a new
+/// grant through the normal submission path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReconciliationResolution {
+    ConfirmedDelivered,
+    UnknownOutcome,
+    Cancelled,
+}
+
+impl ReconciliationResolution {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ConfirmedDelivered => "confirmed_delivered",
+            Self::UnknownOutcome => "unknown_outcome",
+            Self::Cancelled => "cancelled",
+        }
+    }
+
+    /// `ConfirmedDelivered` keeps the job in `dispatched` state; the other
+    /// resolutions are terminal.
+    pub const fn resulting_state(self) -> Option<ControlJobState> {
+        match self {
+            Self::ConfirmedDelivered => None,
+            Self::UnknownOutcome => Some(ControlJobState::UnknownOutcome),
+            Self::Cancelled => Some(ControlJobState::Cancelled),
+        }
+    }
+}
+
+impl fmt::Display for ReconciliationResolution {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
+/// A durable, operator-supplied resolution for a dispatched job. It contains
+/// no payload, credential, or grant material.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReconciliationRecord {
+    pub tenant_id: String,
+    pub job_id: String,
+    pub resolution: ReconciliationResolution,
+    pub reason_code: Option<String>,
+    pub reconciled_at_unix_ms: u64,
+    pub resulting_state: ControlJobState,
 }
 
 impl State {
@@ -1537,6 +1657,43 @@ impl State {
                 validate_terminal_code(transition.state, transition.error_code.as_deref())?;
                 Ok(())
             }
+            Event::JobReconciled(record) => {
+                validate_timestamp(record.reconciled_at_unix_ms)?;
+                if let Some(code) = &record.reason_code {
+                    validate_error_code(code, "reason_code")
+                        .map_err(|_| ControlError::InvalidField("reason_code"))?;
+                }
+                let job = self
+                    .jobs
+                    .get(&(record.tenant_id.clone(), record.job_id.clone()))
+                    .ok_or_else(|| ControlError::NotFound {
+                        kind: "job",
+                        id: record.job_id.clone(),
+                    })?;
+                if record.resulting_state
+                    != record.resolution.resulting_state().unwrap_or(job.state)
+                {
+                    return Err(ControlError::InvalidField("resulting_state"));
+                }
+                // Every resolution is a one-shot operator decision on a
+                // dispatched job. Terminal state is final; a different answer
+                // requires a new job and a new grant, not another resolution.
+                if job.state != ControlJobState::Dispatched {
+                    return Err(ControlError::InvalidTransition {
+                        job_id: record.job_id.clone(),
+                        from: job.state,
+                        to: record.resulting_state,
+                    });
+                }
+                let earliest = job.dispatched_at_unix_ms.unwrap_or(job.created_at_unix_ms);
+                if record.reconciled_at_unix_ms < earliest {
+                    return Err(ControlError::InvalidField("reconciled_at_unix_ms"));
+                }
+                if record.resolution != ReconciliationResolution::ConfirmedDelivered {
+                    validate_terminal_code(record.resulting_state, record.reason_code.as_deref())?;
+                }
+                Ok(())
+            }
         }
     }
 
@@ -1624,6 +1781,24 @@ impl State {
                 job.state = transition.state;
                 job.finished_at_unix_ms = Some(transition.finished_at_unix_ms);
                 job.error_code = transition.error_code.clone();
+            }
+            Event::JobReconciled(record) => {
+                self.reconciliations
+                    .entry((record.tenant_id.clone(), record.job_id.clone()))
+                    .or_default()
+                    .push(record.clone());
+                let job = self
+                    .jobs
+                    .get_mut(&(record.tenant_id.clone(), record.job_id.clone()))
+                    .ok_or_else(|| ControlError::NotFound {
+                        kind: "job",
+                        id: record.job_id.clone(),
+                    })?;
+                if job.state != record.resulting_state {
+                    job.state = record.resulting_state;
+                    job.finished_at_unix_ms = Some(record.reconciled_at_unix_ms);
+                    job.error_code = record.reason_code.clone();
+                }
             }
         }
         Ok(())
@@ -3349,5 +3524,145 @@ mod tests {
         )
         .expect_err("wrong session");
         assert!(matches!(error, SessionResumeError::UnknownToken));
+    }
+
+    fn dispatched_job(store: &mut ControlStore, job_id: &str) {
+        create_job(store, "tenant-a", job_id);
+        authorize(store, "tenant-a", job_id, NOW + 20);
+        store
+            .mark_dispatched("tenant-a", job_id, "ses_1", NOW + 20)
+            .expect("dispatch");
+    }
+
+    #[test]
+    fn a_confirmation_keeps_the_job_dispatched_and_survives_reopen() {
+        let dir = TempDir::new();
+        let path = dir.store_path();
+        {
+            let mut store = ControlStore::open(&path).expect("open");
+            seed(&mut store);
+            dispatched_job(&mut store, "job-1");
+            let job = store
+                .reconcile_job(
+                    "tenant-a",
+                    "job-1",
+                    ReconciliationResolution::ConfirmedDelivered,
+                    Some("operator_confirmed"),
+                    NOW + 30,
+                )
+                .expect("reconcile");
+            assert_eq!(job.state, ControlJobState::Dispatched);
+            let again = store
+                .reconcile_job(
+                    "tenant-a",
+                    "job-1",
+                    ReconciliationResolution::ConfirmedDelivered,
+                    Some("operator_confirmed"),
+                    NOW + 31,
+                )
+                .expect("idempotent");
+            assert_eq!(again, job);
+            assert_eq!(store.reconciliations("tenant-a", "job-1").len(), 1);
+        }
+        let store = ControlStore::open(&path).expect("reopen");
+        assert_eq!(store.reconciliations("tenant-a", "job-1").len(), 1);
+        assert_eq!(
+            store.job("tenant-a", "job-1").expect("job").state,
+            ControlJobState::Dispatched
+        );
+    }
+
+    #[test]
+    fn an_uncertain_send_can_only_be_resolved_to_a_terminal_state() {
+        let dir = TempDir::new();
+        let mut store = ControlStore::open(dir.store_path()).expect("open");
+        seed(&mut store);
+        dispatched_job(&mut store, "job-1");
+
+        let job = store
+            .reconcile_job(
+                "tenant-a",
+                "job-1",
+                ReconciliationResolution::UnknownOutcome,
+                Some("delivery_unconfirmed"),
+                NOW + 30,
+            )
+            .expect("unknown outcome");
+        assert_eq!(job.state, ControlJobState::UnknownOutcome);
+        assert_eq!(job.error_code.as_deref(), Some("delivery_unconfirmed"));
+
+        // No requeue path: a terminal job cannot be dispatched again.
+        let error = store
+            .mark_dispatched("tenant-a", "job-1", "ses_2", NOW + 31)
+            .expect_err("no retry");
+        assert!(matches!(error, ControlError::InvalidTransition { .. }));
+        let error = store
+            .reconcile_job(
+                "tenant-a",
+                "job-1",
+                ReconciliationResolution::Cancelled,
+                None,
+                NOW + 32,
+            )
+            .expect_err("conflicting resolution");
+        assert!(matches!(error, ControlError::InvalidTransition { .. }));
+    }
+
+    #[test]
+    fn cancellation_and_input_validation_are_explicit() {
+        let dir = TempDir::new();
+        let mut store = ControlStore::open(dir.store_path()).expect("open");
+        seed(&mut store);
+        dispatched_job(&mut store, "job-1");
+
+        let error = store
+            .reconcile_job(
+                "tenant-a",
+                "job-1",
+                ReconciliationResolution::UnknownOutcome,
+                Some("BAD CODE"),
+                NOW + 30,
+            )
+            .expect_err("bad reason");
+        assert!(matches!(error, ControlError::InvalidField("reason_code")));
+        let error = store
+            .reconcile_job(
+                "tenant-a",
+                "job-missing",
+                ReconciliationResolution::Cancelled,
+                None,
+                NOW + 30,
+            )
+            .expect_err("unknown job");
+        assert!(matches!(error, ControlError::NotFound { .. }));
+
+        let job = store
+            .reconcile_job(
+                "tenant-a",
+                "job-1",
+                ReconciliationResolution::Cancelled,
+                None,
+                NOW + 30,
+            )
+            .expect("cancel");
+        assert_eq!(job.state, ControlJobState::Cancelled);
+    }
+
+    #[test]
+    fn a_created_job_cannot_be_confirmed_as_delivered() {
+        let dir = TempDir::new();
+        let mut store = ControlStore::open(dir.store_path()).expect("open");
+        seed(&mut store);
+        create_job(&mut store, "tenant-a", "job-1");
+        let error = store
+            .reconcile_job(
+                "tenant-a",
+                "job-1",
+                ReconciliationResolution::ConfirmedDelivered,
+                None,
+                NOW + 30,
+            )
+            .expect_err("never dispatched");
+        assert!(matches!(error, ControlError::InvalidTransition { .. }));
     }
 }

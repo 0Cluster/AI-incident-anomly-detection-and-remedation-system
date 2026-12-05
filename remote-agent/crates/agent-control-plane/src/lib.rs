@@ -16,7 +16,10 @@
 //! is not wired here yet.
 
 use agent_authorization::{Approval, AuthorizationError, AuthorizationRequest, Authorizer};
-use agent_control::{ControlError, ControlJob, ControlJobState, ControlStore, JobAuthorization};
+use agent_control::{
+    ControlError, ControlJob, ControlJobState, ControlStore, JobAuthorization,
+    ReconciliationResolution,
+};
 use agent_outbox::{DispatchOutcome, JobTransport, Outbox};
 
 /// A caller-supplied job intent. The environment is deliberately absent: it is
@@ -218,6 +221,21 @@ impl ControlPlane {
         Ok(self
             .store
             .record_result(tenant_id, job_id, status, error_code, now_ms)?)
+    }
+
+    /// Resolve a dispatched job whose send outcome was uncertain. There is no
+    /// requeue action; a new intent and a new grant are required for a retry.
+    pub fn reconcile(
+        &mut self,
+        tenant_id: &str,
+        job_id: &str,
+        resolution: ReconciliationResolution,
+        reason_code: Option<&str>,
+        now_ms: u64,
+    ) -> Result<ControlJob, ControlPlaneError> {
+        Ok(self
+            .store
+            .reconcile_job(tenant_id, job_id, resolution, reason_code, now_ms)?)
     }
 
     /// Cancel a job. Cancellation before dispatch is allowed; terminal jobs are

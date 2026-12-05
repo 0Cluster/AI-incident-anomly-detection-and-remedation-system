@@ -4,7 +4,8 @@
 control plane. No HTTP/gRPC control-plane API, tenant database, or key custody
 service is implemented. R1e later added a transport dispatch adapter that
 carries these signed grants over mTLS; this document keeps the R1c snapshot.
-A single shared outbox and reconciliation UI remain unimplemented.
+R1f later exposed a versioned control API and explicit reconciliation. A
+single shared outbox and reconciliation UI remain unimplemented.
 
 ## 1. Why this increment
 

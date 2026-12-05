@@ -1,21 +1,23 @@
 # Project Status
 
 **Snapshot date:** 2026-12-05
-**Current increment:** R1c–R1e/R2 — authorization and outbox, session resume,
-authorized grants on the wire, certificate lifecycle, helper protocol, and
-redaction
-**Overall status:** R1c, R1d, R1e, and the library parts of R2 are implemented
-and tested locally. The workspace now has central exact-match policy, bound
+**Current increment:** R1c–R1f/R2 — authorization and outbox, session resume,
+authorized grants on the wire, versioned control API, reconciliation,
+certificate lifecycle, helper protocol, and redaction
+**Overall status:** R1c, R1d, R1e, R1f, and the library parts of R2 are
+implemented and tested locally. The workspace now has central exact-match policy, bound
 approvals, Ed25519 signed execution grants, a local gate, durable authorization,
 an authorized-only outbox, a control-plane facade, durable session
 registration/resume with rotating hashed tokens, a CA-side certificate
 lifecycle library, a typed Unix-socket helper protocol with a mock backend, and
 a redaction library wired into the execution core, plus a transport adapter
 that sends persisted grants over mTLS and verifies them at the assignment
-boundary. It is **not a deployed control plane or a root helper**. MCP
+boundary, a versioned control API, and explicit reconciliation for uncertain
+sends. It is **not a deployed control plane or a root helper**. MCP
 remote-operation tools (R3) are not implemented. The privileged helper binary, real privilege separation, durable
 certificate storage, CA key custody, CRL enforcement in the live TLS verifier,
-end-to-end TLS-1.3-only enforcement, control-plane HTTP/gRPC API, trace/log
+end-to-end TLS-1.3-only enforcement, authenticated control-plane API (the
+R1f gRPC API has no TLS or caller authentication), trace/log
 export, OpenTelemetry, Langfuse, and load/failure testing (R4) are **not
 implemented or not verified**. R1b, R1a, Day 15, Day 14, Day 13, Day 12, Day 11,
 and Day 8 sections remain historical.
@@ -25,7 +27,7 @@ unverified. Do not read a planned or partial feature as fully implemented. The
 current workspace tests were run on 2026-12-05. Historical sections below keep
 their original snapshots and counts.
 
-## Current: R1c–R1e/R2 (2026-12-05)
+## Current: R1c–R1f/R2 (2026-12-05)
 
 ### Verification environment
 
@@ -51,7 +53,7 @@ Observed:
 ```text
 cargo fmt --check: PASS
 cargo clippy -D warnings: PASS
-cargo test --workspace: 180 passed, 0 failed
+cargo test --workspace: 187 passed, 0 failed
 ```
 
 Test groups:
@@ -59,7 +61,8 @@ Test groups:
 ```text
 authorization 17
 contracts 7
-control 23
+control 27
+control-api 3
 control-plane 6
 core 10
 diagnostics 8
@@ -99,12 +102,14 @@ Implemented and tested:
 
 Not implemented:
 
-- HTTP/gRPC control-plane API, tenant authentication, or an operator UI;
+- authenticated/TLS control-plane API, tenant authentication, or an operator
+  UI (the R1f gRPC API is unauthenticated on loopback);
 - signing-key custody/rotation and an audit log with tamper evidence;
 - live outbox integration with `agent-transport` as a single shared outbox; the
   R1e transport adapter is separate;
 - reconciliation of an uncertain send;
 - invoking `agent-gate` from the `node-agent` CLI;
+- a `Dispatch` RPC in the control API; dispatch remains the R1e adapter;
 - multi-tenant isolation stronger than logical keys in one file.
 
 Details: [docs/architecture/r1c-authorization-grants-outbox.md](docs/architecture/r1c-authorization-grants-outbox.md).
@@ -133,6 +138,32 @@ Not implemented:
 - non-blocking durable writes on the async connection task.
 
 Details: [docs/architecture/r1d-session-resume.md](docs/architecture/r1d-session-resume.md).
+
+### R1f — versioned control API and reconciliation
+
+Implemented and tested:
+
+- `control.v1.ControlApi` with `api_version = 1` on every request; any other
+  version is rejected before state changes;
+- `Evaluate`, `Submit`, `GetJob`, `PendingJobs`, `PrepareDispatch`, `Reconcile`,
+  `RecordResult`, and `Cancel` RPCs over the existing `ControlPlane` facade;
+- `JobIdentity` omits environment; it is resolved from the registered host;
+- `PrepareDispatch` returns bounded `DispatchPlan`s carrying persisted
+  `GrantEnvelope` JSON; `assignment_from_plan` validates plan-to-grant
+  agreement and builds an `agent.v1` `JobAssignment`;
+- durable `ReconciliationRecord` events with `confirmed_delivered`,
+  `unknown_outcome`, and `cancelled`; terminal state is final, the same
+  resolution is idempotent, and there is no requeue action.
+
+Not implemented:
+
+- caller authentication, tenant isolation at the transport listener, TLS,
+  rate limiting, pagination, or audit export for the API;
+- a `Dispatch` RPC or a single transport handle inside the API;
+- automatic host-outcome probes that could confirm a delivery;
+- a reconciliation UI or operator workflow.
+
+Details: [docs/architecture/r1f-control-api-reconciliation.md](docs/architecture/r1f-control-api-reconciliation.md).
 
 ### R1e — authorized assignments over the mTLS transport
 

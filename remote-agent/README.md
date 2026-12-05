@@ -21,11 +21,14 @@ testable pieces:
 12. Deterministic text/JSON secret redaction wired into the execution core.
 13. Persisted signed grants on the mTLS assignment path, verified before a job
     is journaled.
+14. A versioned control-plane gRPC API and durable reconciliation of uncertain
+    sends.
 
 It is **not** a deployable remote agent or control plane. The transport is a
 library with a loopback integration test; it is not started by the CLI. There is
-no control-plane HTTP/gRPC API, single shared outbox across adapters, executor
-loop consuming assignments through the gate, distributed job/session ownership, installed root helper, durable certificate table, CA key
+no authenticated or TLS-protected control-plane API (the versioned gRPC API is
+loopback-only), single shared outbox across adapters, executor loop consuming
+assignments through the gate, distributed job/session ownership, installed root helper, durable certificate table, CA key
 custody, end-to-end TLS-1.3 pinning, MCP remote-operation gateway, or
 OpenTelemetry/Langfuse integration. The node-agent CLI remains an offline R0
 diagnostic tool and does not invoke the gate.
@@ -349,6 +352,19 @@ parameter hash, signature, binding, expiry, approval, and nonce before
 the same check to an agent-side caller. The CLI does not yet consume assignments
 through this path.
 
+### R1f — control API and reconciliation
+
+`control/v1/control.proto` defines a versioned gRPC API (`api_version = 1`)
+with evaluate, submit, get, pending, prepare-dispatch, reconcile, result, and
+cancel. It resolves environment from the registered host, exposes persisted
+`GrantEnvelope` JSON in dispatch plans, and provides `assignment_from_plan` to
+build `agent.v1` assignments. It does not dispatch and has no TLS or caller
+authentication.
+
+`agent-control` records `ReconciliationRecord` events: confirm delivered,
+unknown outcome, and cancel. Only a dispatched job can be reconciled, terminal
+state is final, repeated resolution is idempotent, and requeue is absent.
+
 ### R2 — certificate lifecycle, helper boundary, and redaction
 
 `agent-pki` issues, rotates, revokes, and CRLs leaf certificates in an in-memory
@@ -364,6 +380,7 @@ See
 [docs/architecture/r1c-authorization-grants-outbox.md](../docs/architecture/r1c-authorization-grants-outbox.md),
 [docs/architecture/r1d-session-resume.md](../docs/architecture/r1d-session-resume.md),
 [docs/architecture/r1e-authorized-assignment-transport.md](../docs/architecture/r1e-authorized-assignment-transport.md),
+[docs/architecture/r1f-control-api-reconciliation.md](../docs/architecture/r1f-control-api-reconciliation.md),
 [docs/architecture/r2-certificates-helper-redaction.md](../docs/architecture/r2-certificates-helper-redaction.md),
 [docs/architecture/r1-control-plane-state.md](../docs/architecture/r1-control-plane-state.md),
 and
@@ -432,10 +449,10 @@ cargo run -q -p node-agent -- \
   --pretty
 ```
 
-Full workspace suite: **180 passed, 0 failed** (authorization 17, contracts 7,
-control 23, control-plane 6, core 10, diagnostics 8, enrollment 10, gate 11,
-helper 7, journal 15, outbox 4, pki 5, policy 6, protocol 4, redaction 10,
-session 20, transport 12, CLI 5).
+Full workspace suite: **187 passed, 0 failed** (authorization 17, contracts 7,
+control 27, control-api 3, control-plane 6, core 10, diagnostics 8, enrollment
+10, gate 11, helper 7, journal 15, outbox 4, pki 5, policy 6, protocol 4,
+redaction 10, session 20, transport 12, CLI 5).
 
 Unknown operation and extra-argument behavior:
 
@@ -471,17 +488,17 @@ loopback. R1c adds policy, approvals, grants, durable authorization, the gate,
 and the outbox; R1d adds durable session resume; R2 adds the CA-side certificate
 library, the typed helper protocol, and redaction.
 
-Still missing before this can be called an operations platform: a deployed
-control-plane API, a single shared outbox across adapters, an executor loop that
+Still missing before this can be called an operations platform: an
+authenticated/TLS control-plane API, a single shared outbox across adapters, an executor loop that
 consumes assignments through the gate, reconciliation of an uncertain send, a
 distributed owner for job and session state, signing-key and CA-key custody, durable certificate
 records, CRL/OCSP enforcement in the live verifier, certificate-bound agent
 identity, a real root helper with verified privilege separation, MCP
 remote-operation tools, and observability/load/failure testing.
 
-The next safe increment is a versioned control-plane API over the existing
-adapter, followed by a single reconciler for dispatched jobs, durable
-certificate records, and CRL enforcement. Any R1+ privileged operation
+The next safe increment is caller authentication and TLS for the versioned
+API, followed by a single reconciler plugged into the transport adapter,
+durable certificate records, and CRL enforcement. Any R1+ privileged operation
 must not be added before the real helper's privilege boundary and local
 authorization path are implemented and verified; the current helper is a tested
 protocol boundary with a mock backend, not a root service.

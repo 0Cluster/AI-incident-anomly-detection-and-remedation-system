@@ -1,0 +1,149 @@
+syntax = "proto3";
+package control.v1;
+
+// Versioned control-plane API. Every request carries api_version = 1; the
+// server rejects any other value before touching durable state.
+service ControlApi {
+  rpc Evaluate(EvaluateRequest) returns (EvaluateResponse);
+  rpc Submit(SubmitRequest) returns (SubmitResponse);
+  rpc GetJob(GetJobRequest) returns (JobResponse);
+  rpc PendingJobs(PendingJobsRequest) returns (PendingJobsResponse);
+  rpc PrepareDispatch(PrepareDispatchRequest) returns (PrepareDispatchResponse);
+  rpc Reconcile(ReconcileRequest) returns (ReconcileResponse);
+  rpc RecordResult(RecordResultRequest) returns (JobResponse);
+  rpc Cancel(CancelRequest) returns (JobResponse);
+}
+
+// The environment is deliberately absent: the server resolves it from the
+// registered host so a caller cannot claim a different environment.
+message JobIdentity {
+  uint32 api_version = 1;
+  string tenant_id = 2;
+  string host_id = 3;
+  string agent_id = 4;
+  string job_id = 5;
+  string operation_id = 6;
+  uint32 operation_version = 7;
+  string parameter_hash = 8;
+  uint32 playbook_version = 9;
+}
+
+message EvaluateRequest {
+  uint32 api_version = 1;
+  JobIdentity job = 2;
+}
+
+message EvaluateResponse {
+  uint32 api_version = 1;
+  string effect = 2;
+  uint32 policy_version = 3;
+  string reason_code = 4;
+}
+
+message SubmitRequest {
+  uint32 api_version = 1;
+  JobIdentity job = 2;
+  uint64 ttl_ms = 3;
+  uint64 now_ms = 4;
+  // Optional JSON encoding of agent_authorization::Approval. Empty means none.
+  bytes approval_json = 5;
+}
+
+message JobView {
+  string tenant_id = 1;
+  string host_id = 2;
+  string agent_id = 3;
+  string job_id = 4;
+  string operation_id = 5;
+  uint32 operation_version = 6;
+  string parameter_hash = 7;
+  string state = 8;
+  uint64 created_at_unix_ms = 9;
+  uint64 dispatched_at_unix_ms = 10;
+  string session_id = 11;
+  string error_code = 12;
+}
+
+message SubmitResponse {
+  uint32 api_version = 1;
+  JobView job = 2;
+  // JSON GrantEnvelope (signed grant plus optional bound approval).
+  bytes authorization_json = 3;
+  string grant_nonce = 4;
+}
+
+message GetJobRequest {
+  uint32 api_version = 1;
+  string tenant_id = 2;
+  string job_id = 3;
+}
+
+message JobResponse {
+  uint32 api_version = 1;
+  JobView job = 2;
+}
+
+message PendingJobsRequest {
+  uint32 api_version = 1;
+  string tenant_id = 2;
+}
+
+message PendingJobsResponse {
+  uint32 api_version = 1;
+  repeated JobView jobs = 2;
+}
+
+message PrepareDispatchRequest {
+  uint32 api_version = 1;
+  string tenant_id = 2;
+}
+
+message DispatchPlan {
+  string job_id = 1;
+  string operation_id = 2;
+  uint32 operation_version = 3;
+  string parameter_hash = 4;
+  uint32 playbook_version = 5;
+  bytes authorization_json = 6;
+  uint64 expires_at_unix_ms = 7;
+  string nonce = 8;
+}
+
+message PrepareDispatchResponse {
+  uint32 api_version = 1;
+  repeated DispatchPlan plans = 2;
+}
+
+message ReconcileRequest {
+  uint32 api_version = 1;
+  string tenant_id = 2;
+  string job_id = 3;
+  // confirmed_delivered | unknown_outcome | cancelled
+  string resolution = 4;
+  string reason_code = 5;
+  uint64 now_ms = 6;
+}
+
+message ReconcileResponse {
+  uint32 api_version = 1;
+  JobView job = 2;
+  string resolution = 3;
+}
+
+message RecordResultRequest {
+  uint32 api_version = 1;
+  string tenant_id = 2;
+  string job_id = 3;
+  // ok | failed | denied | timeout | unknown_outcome
+  string status = 4;
+  string error_code = 5;
+  uint64 now_ms = 6;
+}
+
+message CancelRequest {
+  uint32 api_version = 1;
+  string tenant_id = 2;
+  string job_id = 3;
+  string reason_code = 4;
+  uint64 now_ms = 5;
+}

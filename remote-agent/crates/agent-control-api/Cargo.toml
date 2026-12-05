@@ -1,0 +1,24 @@
+[package]
+name = "agent-control-api"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+agent-authorization.workspace = true
+agent-contracts.workspace = true
+agent-control.workspace = true
+agent-control-plane.workspace = true
+prost.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tonic.workspace = true
+tonic-prost.workspace = true
+
+[build-dependencies]
+tonic-prost-build.workspace = true
+
+[dev-dependencies]
+agent-gate.workspace = true
+tokio-stream.workspace = true

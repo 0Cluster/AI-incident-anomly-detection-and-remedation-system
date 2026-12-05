@@ -7,6 +7,7 @@ members = [
   "crates/agent-session",
   "crates/agent-control",
   "crates/agent-control-plane",
+  "crates/agent-control-api",
   "crates/agent-authorization",
   "crates/agent-gate",
   "crates/agent-outbox",
@@ -30,6 +31,7 @@ license = "Apache-2.0"
 agent-contracts = { path = "crates/agent-contracts" }
 agent-control = { path = "crates/agent-control" }
 agent-control-plane = { path = "crates/agent-control-plane" }
+agent-control-api = { path = "crates/agent-control-api" }
 agent-authorization = { path = "crates/agent-authorization" }
 agent-gate = { path = "crates/agent-gate" }
 agent-outbox = { path = "crates/agent-outbox" }

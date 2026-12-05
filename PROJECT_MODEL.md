@@ -82,11 +82,12 @@ job authorization, an authorized-only outbox, and a control-plane facade. R1d
 added durable session registration and resume with rotating hashed tokens and a
 bounded reconnect backoff. R1e added `GrantEnvelope` in `JobAssignment`, an
 mTLS dispatch adapter over the durable control store, and assignment-boundary
-verification. R2 added a CA-side certificate lifecycle library, a
+verification. R1f added a versioned control API, dispatch plans from persisted
+grants, and explicit terminal reconciliation without requeue. R2 added a CA-side certificate lifecycle library, a
 typed Unix-domain-socket helper protocol with server-side grant verification and
 a mock backend, and deterministic text/JSON redaction wired into the execution
-core. Still planned or partial: a deployed control-plane API, a single shared
-outbox across adapters, an executor loop consuming assignments through the
+core. Still planned or partial: an authenticated/TLS control-plane API (the R1f gRPC
+API is unauthenticated), a single shared outbox across adapters, an executor loop consuming assignments through the
 gate, distributed job/session ownership, signing-key and
 CA key custody, durable certificate records, CRL enforcement in the transport,
 a real root helper and privilege separation, MCP remote-operation tools, and
