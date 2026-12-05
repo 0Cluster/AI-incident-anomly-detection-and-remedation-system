@@ -57,7 +57,9 @@ OpenTelemetry/Langfuse/external telemetry exporters. The earlier Rust LSM engine
 >
 > **The Rust agent remains an unprivileged R0 diagnostics core plus local libraries, not a deployed remote agent or control plane.** R1c adds central policy, approvals, Ed25519 grants, a local gate, durable authorization, and an authorized-only outbox. R1d adds durable session resume with rotating hashed tokens. R1e adds a transport adapter that sends persisted grants over mTLS and verifies them at the assignment boundary. R1f adds a versioned control API and explicit reconciliation. R1g adds tenant-bound bearer authentication with hashed tokens, mTLS, and failed-send reconciliation. R1h unifies planning and reconciliation in one shared coordinator. R2/R2b add a CA-side certificate library with durable metadata and revocation checks at gRPC Open, a typed helper protocol with a mock backend, and redaction. R3 adds an allowlisted MCP gateway. R4 adds bounded redacted telemetry. The client certificate is now bound to the enrolled tenant/host/agent identity.
 >
-> There is still no production identity provider, token rotation/revocation, CA key custody, external CRL/OCSP enforcement, distributed queue or cross-process job ownership, executor loop that consumes assignments through the gate, installed root helper, or deployed MCP service. The `node-agent` CLI opens no network listener, the transport is not started in production, and the CLI does not invoke the grant gate. The agent exposes only six fixed read-only host diagnostics, accepts no arguments, and runs unprivileged. The control store and job journal are single local files with an exclusive lock; they are not distributed stores, replication layers, or cross-system transactions. rustls in the live transport negotiates TLS 1.2/1.3; the R2 TLS-1.3-only config builder is not wired to it. No performance target is claimed or measured.
+> There is still no production identity provider, token rotation/revocation, CA key custody, external CRL/OCSP enforcement, distributed queue or cross-process job ownership, installed root helper, or deployed MCP service. The `node-agent` one-shot CLI opens no network connection; `serve` makes an outbound mTLS connection, consumes assignments through the grant gate, and has no inbound listener. The agent exposes six fixed read-only host diagnostics, accepts no arguments in the one-shot mode, and runs unprivileged. The control store and job journal are single local files with an exclusive lock; they are not distributed stores, replication layers, or cross-system transactions. rustls in the live transport negotiates TLS 1.2/1.3; the R2 TLS-1.3-only config builder is not wired to it.
+>
+> Measured in debug on the local Intel i3-10110U / 7.7 GiB host: the one-shot CLI peaked at 12.4–12.6 MiB RSS, and an idle `serve` in reconnect backoff used 10.2 MiB RSS and 0.0 % CPU over 8 s with a graceful SIGTERM exit. These are not benchmarks of a loaded agent or a remote VPS; per-process network and sustained load were not measured.
 
 ## Current status
 
@@ -90,6 +92,25 @@ external service, root privilege, hosted credential, or benchmark was used.
 - R2: CA-side issue/rotate/revoke/CRL library and TLS-1.3-only config builder,
   typed Unix-socket helper protocol with peer-UID and grant checks plus a mock
   backend, and deterministic text/JSON redaction wired into the execution core.
+- R2c: the presented client certificate is bound to the enrolled tenant, host,
+  and agent identity.
+- Agent runner: `serve` connects over mTLS, sends heartbeats at the advertised
+  cadence, executes assignments through the gate, and reports bounded results.
+  An end-to-end CLI test runs the real binary against a loopback transport.
+- Playbook registry: immutable, Ed25519-signed, content-hashed versions with
+  trusted publishers and capability-checked selection; enforced by
+  `ControlPlane::submit` when configured.
+- Operator console: bounded `pending`, `plan`, `job`, and `reconcile` commands
+  over the authenticated API with redacted output.
+- Java operations facade: versioned `/api/v1` REST contract, deterministic
+  policy, distinct-human approval with exact digests, MySQL repository with a
+  transactional outbox, an at-least-once Kafka relay, and a bounded consumer
+  with retry and dead-lettering.
+- AI investigation workflow: explicit state graph with typed evidence,
+  policy/approval/grant/execution ports, untrusted-output filtering, redacted
+  trace export, and a fixture-backed FastAPI endpoint.
+- Documentation: all 34 architecture notes are merged into
+  [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) with per-note anchors.
 
 Explicitly **NOT IMPLEMENTED OR NOT VERIFIED** in the current increment:
 
@@ -129,10 +150,10 @@ Explicitly **NOT IMPLEMENTED OR NOT VERIFIED** in the current increment:
   Java-to-Rust wiring remain unimplemented.
 
 Full details are in
-[docs/architecture/r1c-authorization-grants-outbox.md](docs/architecture/r1c-authorization-grants-outbox.md),
-[docs/architecture/r1d-session-resume.md](docs/architecture/r1d-session-resume.md),
-[docs/architecture/r1e-authorized-assignment-transport.md](docs/architecture/r1e-authorized-assignment-transport.md),
-[docs/architecture/r2-certificates-helper-redaction.md](docs/architecture/r2-certificates-helper-redaction.md),
+[docs/ARCHITECTURE.md#r1c-authorization-grants-outbox](docs/ARCHITECTURE.md#r1c-authorization-grants-outbox),
+[docs/ARCHITECTURE.md#r1d-session-resume](docs/ARCHITECTURE.md#r1d-session-resume),
+[docs/ARCHITECTURE.md#r1e-authorized-assignment-transport](docs/ARCHITECTURE.md#r1e-authorized-assignment-transport),
+[docs/ARCHITECTURE.md#r2-certificates-helper-redaction](docs/ARCHITECTURE.md#r2-certificates-helper-redaction),
 and [remote-agent/README.md](remote-agent/README.md).
 
 ### R1b durable enrollment in the transport (historical, Done)
@@ -143,7 +164,7 @@ R1a was verified on 2026-12-04 with Rust 1.99.0 and Cargo 1.99.0. It added
 `agent-control`, a tenant-scoped, append-only, fsynced store for hosts, agents,
 enrollment hashes, and jobs. At that point the transport was still using its
 in-memory enrollment authority. The full record is in
-[docs/architecture/r1-control-plane-state.md](docs/architecture/r1-control-plane-state.md).
+[docs/ARCHITECTURE.md#r1-control-plane-state](docs/ARCHITECTURE.md#r1-control-plane-state).
 
 ### Day 15 (historical)
 
@@ -173,7 +194,7 @@ certificates; no external service or hosted credential was used.
   CPU, or systemd-sandbox measurement was run.
 
 Full details are in
-[docs/architecture/day-15-transport-enrollment.md](docs/architecture/day-15-transport-enrollment.md)
+[docs/ARCHITECTURE.md#day-15-transport-enrollment](docs/ARCHITECTURE.md#day-15-transport-enrollment)
 and [remote-agent/README.md](remote-agent/README.md).
 
 ### Day 14 (historical)
@@ -196,7 +217,7 @@ journal is local and unprivileged; no external service or credential was used.
   or systemd-sandbox measurement was run.
 
 Full details are in
-[docs/architecture/day-14-durable-job-journal.md](docs/architecture/day-14-durable-job-journal.md)
+[docs/ARCHITECTURE.md#day-14-durable-job-journal](docs/ARCHITECTURE.md#day-14-durable-job-journal)
 and [remote-agent/README.md](remote-agent/README.md).
 
 ### Day 13 (historical)
@@ -217,7 +238,7 @@ is offline and unprivileged; no external service or credential was used.
 - No idle-memory, CPU, network, or systemd-sandbox measurement was run.
 
 Full details are in
-[docs/architecture/day-13-remote-agent-foundation.md](docs/architecture/day-13-remote-agent-foundation.md)
+[docs/ARCHITECTURE.md#day-13-remote-agent-foundation](docs/ARCHITECTURE.md#day-13-remote-agent-foundation)
 and [remote-agent/README.md](remote-agent/README.md).
 
 ### Day 12 (historical)
@@ -245,7 +266,7 @@ planner:
   HTTP were **NOT RUN** because services or credentials were unavailable.
 
 Full details are in
-[docs/architecture/day-12-mcp-react.md](docs/architecture/day-12-mcp-react.md)
+[docs/ARCHITECTURE.md#day-12-mcp-react](docs/ARCHITECTURE.md#day-12-mcp-react)
 and [services/ai-analyst/README.md](services/ai-analyst/README.md).
 
 ### Day 11 (historical)
@@ -273,7 +294,7 @@ Pydantic 2.14.4, `qdrant-client` 1.20.0, Qdrant `v1.20.3`, and Redis
   credentials were available. The adapters and their error mapping are tested
   with `httpx.MockTransport` only.
 - Full details, limits, and the acceptance matrix are in
-  [docs/architecture/day-11-ai-analyst.md](docs/architecture/day-11-ai-analyst.md)
+  [docs/ARCHITECTURE.md#day-11-ai-analyst](docs/ARCHITECTURE.md#day-11-ai-analyst)
   and [services/ai-analyst/README.md](services/ai-analyst/README.md).
 
 Day 8 remains verified historically with Java 21.0.12.1, Maven 3.10.0, Flink
@@ -282,7 +303,7 @@ Day 8 remains verified historically with Java 21.0.12.1, Maven 3.10.0, Flink
 result was ingestion-service 168 tests (17 skipped) and detection-engine 31
 tests, with 0 failures/errors. The bounded MiniCluster smoke and Trino
 verification remain in
-[docs/architecture/day-08-iceberg-lakehouse.md](docs/architecture/day-08-iceberg-lakehouse.md)
+[docs/ARCHITECTURE.md#day-08-iceberg-lakehouse](docs/ARCHITECTURE.md#day-08-iceberg-lakehouse)
 and [docs/project-status.md](docs/project-status.md); they were not rerun for
 Day 11.
 
@@ -417,7 +438,7 @@ It uses 20 synthetic cases and reviewed fixture judge outputs. The gate requires
 at least 17/20 passes, faithfulness >= 4/5, no unsupported high-impact claim,
 and zero inconclusive results. The fixture judge is not a hosted-model quality
 claim. See
-[docs/architecture/day-12-mcp-react.md](docs/architecture/day-12-mcp-react.md)
+[docs/ARCHITECTURE.md#day-12-mcp-react](docs/ARCHITECTURE.md#day-12-mcp-react)
 for tool contracts, limits, security boundaries, and unverified items.
 
 ### Day 8 Iceberg + Trino smoke
@@ -588,7 +609,7 @@ Expected: a DLQ envelope with `x-handoff-kind=dlq`, a stable handoff id, a
 bounded error reason, and Base64 original key/value bytes. A transient database
 failure routes the original bytes to `events.retry.v1`; it is a durable handoff,
 not an automatic re-drive in this increment. See
-[docs/architecture/day-06-kafka-consumer.md](docs/architecture/day-06-kafka-consumer.md)
+[docs/ARCHITECTURE.md#day-06-kafka-consumer](docs/ARCHITECTURE.md#day-06-kafka-consumer)
 for the full contract.
 
 Stop the profiles without deleting the named volumes:
@@ -867,7 +888,7 @@ envelope with Base64 original key/value plus bounded metadata. Both carry
 `x-handoff-id` = `originTopic:partition:offset:attempt`; this is the stable
 application-level identity if a commit failure duplicates the handoff. Headers
 are bounded and contain no stack traces, SQL statements, secrets, or payload
-contents. See [the Day 6 architecture note](docs/architecture/day-06-kafka-consumer.md)
+contents. See [the Day 6 architecture note](docs/ARCHITECTURE.md#day-06-kafka-consumer)
 for the full schema.
 
 Replay safety is at-least-once, not exactly-once:
@@ -1039,7 +1060,7 @@ The version increment and the epoch are deliberately separate. A new version doe
 ├── tools/virtual-thread-benchmark/ # Standalone thread microbenchmark
 ├── tools/http-ingestion-benchmark/ # Bounded host-only Day 2 HTTP check
 ├── docs/
-│   ├── architecture/               # Day 2 through Day 15 and R1a design notes
+│   ├── ARCHITECTURE.md             # All Day/R-phase architecture notes in one file
 │   ├── learning/                   # Walkthroughs and measurements
 │   ├── day-01-readiness.md
 │   └── project-status.md
@@ -1188,42 +1209,42 @@ duplicate rows from two runs because the sink is append-only.
 
 ## Documentation
 
-- [Architecture: R2 certificates, helper boundary, and redaction](docs/architecture/r2-certificates-helper-redaction.md)
-- [Architecture: AI investigation workflow](docs/architecture/ai-investigation-workflow.md)
-- [Architecture: Java operations REST facade](docs/architecture/java-operations-rest-facade.md)
-- [Architecture: Playbook registry](docs/architecture/playbook-registry.md)
-- [Architecture: Agent foundation (Phase 1)](docs/architecture/agent-foundation.md)
-- [Architecture: Kafka topics and event schemas](docs/architecture/kafka-event-schemas.md)
-- [Architecture: Database ERD](docs/architecture/database-erd.md)
-- [Architecture: Threat model](docs/architecture/threat-model.md)
-- [Architecture: Remote agent deployment artifacts](docs/architecture/deployment-artifacts.md)
-- [Architecture: R4 bounded redacted telemetry](docs/architecture/r4-observability.md)
-- [Architecture: R3 MCP remote operations](docs/architecture/r3-mcp-remote-operations.md)
-- [Architecture: R2b durable certificate records and CRL enforcement](docs/architecture/r2b-durable-certificates-crl.md)
-- [Architecture: R1h shared dispatch coordinator](docs/architecture/r1h-shared-dispatch.md)
-- [Architecture: R1g API authentication and reconciled dispatch](docs/architecture/r1g-api-auth-mtls-reconciled-dispatch.md)
-- [Architecture: R1f control API and reconciliation](docs/architecture/r1f-control-api-reconciliation.md)
-- [Architecture: R1e authorized assignments over the transport](docs/architecture/r1e-authorized-assignment-transport.md)
-- [Architecture: R1d durable session resume](docs/architecture/r1d-session-resume.md)
-- [Architecture: R1c authorization, grants, and outbox](docs/architecture/r1c-authorization-grants-outbox.md)
-- [Architecture: R1b durable enrollment in the transport](docs/architecture/r1b-durable-enrollment-transport.md)
-- [Architecture: R1a durable control-plane state](docs/architecture/r1-control-plane-state.md)
-- [Architecture: Day 15 agent transport and enrollment](docs/architecture/day-15-transport-enrollment.md)
-- [Architecture: Day 14 durable job journal](docs/architecture/day-14-durable-job-journal.md)
-- [Architecture: Day 13 Rust remote-agent foundation](docs/architecture/day-13-remote-agent-foundation.md)
+- [Architecture: R2 certificates, helper boundary, and redaction](docs/ARCHITECTURE.md#r2-certificates-helper-redaction)
+- [Architecture: AI investigation workflow](docs/ARCHITECTURE.md#ai-investigation-workflow)
+- [Architecture: Java operations REST facade](docs/ARCHITECTURE.md#java-operations-rest-facade)
+- [Architecture: Playbook registry](docs/ARCHITECTURE.md#playbook-registry)
+- [Architecture: Agent foundation (Phase 1)](docs/ARCHITECTURE.md#agent-foundation)
+- [Architecture: Kafka topics and event schemas](docs/ARCHITECTURE.md#kafka-event-schemas)
+- [Architecture: Database ERD](docs/ARCHITECTURE.md#database-erd)
+- [Architecture: Threat model](docs/ARCHITECTURE.md#threat-model)
+- [Architecture: Remote agent deployment artifacts](docs/ARCHITECTURE.md#deployment-artifacts)
+- [Architecture: R4 bounded redacted telemetry](docs/ARCHITECTURE.md#r4-observability)
+- [Architecture: R3 MCP remote operations](docs/ARCHITECTURE.md#r3-mcp-remote-operations)
+- [Architecture: R2b durable certificate records and CRL enforcement](docs/ARCHITECTURE.md#r2b-durable-certificates-crl)
+- [Architecture: R1h shared dispatch coordinator](docs/ARCHITECTURE.md#r1h-shared-dispatch)
+- [Architecture: R1g API authentication and reconciled dispatch](docs/ARCHITECTURE.md#r1g-api-auth-mtls-reconciled-dispatch)
+- [Architecture: R1f control API and reconciliation](docs/ARCHITECTURE.md#r1f-control-api-reconciliation)
+- [Architecture: R1e authorized assignments over the transport](docs/ARCHITECTURE.md#r1e-authorized-assignment-transport)
+- [Architecture: R1d durable session resume](docs/ARCHITECTURE.md#r1d-session-resume)
+- [Architecture: R1c authorization, grants, and outbox](docs/ARCHITECTURE.md#r1c-authorization-grants-outbox)
+- [Architecture: R1b durable enrollment in the transport](docs/ARCHITECTURE.md#r1b-durable-enrollment-transport)
+- [Architecture: R1a durable control-plane state](docs/ARCHITECTURE.md#r1-control-plane-state)
+- [Architecture: Day 15 agent transport and enrollment](docs/ARCHITECTURE.md#day-15-transport-enrollment)
+- [Architecture: Day 14 durable job journal](docs/ARCHITECTURE.md#day-14-durable-job-journal)
+- [Architecture: Day 13 Rust remote-agent foundation](docs/ARCHITECTURE.md#day-13-remote-agent-foundation)
 - [Remote agent README](remote-agent/README.md)
-- [Architecture: Day 12 bounded ReAct and Platform MCP](docs/architecture/day-12-mcp-react.md)
-- [Architecture: Day 11 AI analyst vertical slice](docs/architecture/day-11-ai-analyst.md)
+- [Architecture: Day 12 bounded ReAct and Platform MCP](docs/ARCHITECTURE.md#day-12-mcp-react)
+- [Architecture: Day 11 AI analyst vertical slice](docs/ARCHITECTURE.md#day-11-ai-analyst)
 - [AI analyst service README](services/ai-analyst/README.md)
-- [Architecture: Day 8 Iceberg lakehouse and Trino verification](docs/architecture/day-08-iceberg-lakehouse.md)
-- [Architecture: Day 7 Flink anomaly detection](docs/architecture/day-07-flink-anomaly-detection.md)
-- [Architecture: Day 6 bounded Kafka consumer](docs/architecture/day-06-kafka-consumer.md)
-- [Architecture: Day 5 Kafka producer boundary](docs/architecture/day-05-kafka-producer.md)
-- [Architecture: Day 4 epoch fencing and circuit breaker](docs/architecture/day-04-resilience-epoch-fencing.md)
+- [Architecture: Day 8 Iceberg lakehouse and Trino verification](docs/ARCHITECTURE.md#day-08-iceberg-lakehouse)
+- [Architecture: Day 7 Flink anomaly detection](docs/ARCHITECTURE.md#day-07-flink-anomaly-detection)
+- [Architecture: Day 6 bounded Kafka consumer](docs/ARCHITECTURE.md#day-06-kafka-consumer)
+- [Architecture: Day 5 Kafka producer boundary](docs/ARCHITECTURE.md#day-05-kafka-producer)
+- [Architecture: Day 4 epoch fencing and circuit breaker](docs/ARCHITECTURE.md#day-04-resilience-epoch-fencing)
 - [Learning: Day 4](docs/learning/day-04.md)
-- [Architecture: Day 3 persistence and limiting](docs/architecture/day-03-persistence-rate-limit.md)
+- [Architecture: Day 3 persistence and limiting](docs/ARCHITECTURE.md#day-03-persistence-rate-limit)
 - [Learning: Day 3](docs/learning/day-03.md)
-- [Architecture: Day 2 ingestion](docs/architecture/day-02-ingestion.md)
+- [Architecture: Day 2 ingestion](docs/ARCHITECTURE.md#day-02-ingestion)
 - [Learning: Day 2](docs/learning/day-02.md)
 - [Project status](docs/project-status.md)
 - [Day 1 readiness audit](docs/day-01-readiness.md)

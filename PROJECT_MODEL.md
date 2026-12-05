@@ -184,7 +184,7 @@ and moves only forward; version is the row revision and increments on successful
 protected updates. A version increment is not proof of leadership. There is no
 distributed epoch issuer in this repository.
 
-The Day 2 in-memory request path remains documented in [docs/architecture/day-02-ingestion.md](docs/architecture/day-02-ingestion.md).
+The Day 2 in-memory request path remains documented in [docs/ARCHITECTURE.md#day-02-ingestion](docs/ARCHITECTURE.md#day-02-ingestion).
 
 ## Day 13/14/15, R1a, and R1b remote-agent model
 

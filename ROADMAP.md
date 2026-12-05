@@ -225,17 +225,17 @@ records, CA key custody, CRL/OCSP enforcement in the transport, end-to-end
 TLS-1.3-only pinning, a real root helper and privilege separation, a deployed
 MCP service or approval authority, OpenTelemetry/Langfuse, external exporters, benchmarks, and production
 load/failure tests. Details are in
-[docs/architecture/r1c-authorization-grants-outbox.md](docs/architecture/r1c-authorization-grants-outbox.md),
-[docs/architecture/r1d-session-resume.md](docs/architecture/r1d-session-resume.md),
-[docs/architecture/r1e-authorized-assignment-transport.md](docs/architecture/r1e-authorized-assignment-transport.md),
-[docs/architecture/r1f-control-api-reconciliation.md](docs/architecture/r1f-control-api-reconciliation.md),
-[docs/architecture/r1g-api-auth-mtls-reconciled-dispatch.md](docs/architecture/r1g-api-auth-mtls-reconciled-dispatch.md),
-[docs/architecture/r1h-shared-dispatch.md](docs/architecture/r1h-shared-dispatch.md),
-[docs/architecture/r2b-durable-certificates-crl.md](docs/architecture/r2b-durable-certificates-crl.md),
-[docs/architecture/r3-mcp-remote-operations.md](docs/architecture/r3-mcp-remote-operations.md),
-[docs/architecture/r4-observability.md](docs/architecture/r4-observability.md),
+[docs/ARCHITECTURE.md#r1c-authorization-grants-outbox](docs/ARCHITECTURE.md#r1c-authorization-grants-outbox),
+[docs/ARCHITECTURE.md#r1d-session-resume](docs/ARCHITECTURE.md#r1d-session-resume),
+[docs/ARCHITECTURE.md#r1e-authorized-assignment-transport](docs/ARCHITECTURE.md#r1e-authorized-assignment-transport),
+[docs/ARCHITECTURE.md#r1f-control-api-reconciliation](docs/ARCHITECTURE.md#r1f-control-api-reconciliation),
+[docs/ARCHITECTURE.md#r1g-api-auth-mtls-reconciled-dispatch](docs/ARCHITECTURE.md#r1g-api-auth-mtls-reconciled-dispatch),
+[docs/ARCHITECTURE.md#r1h-shared-dispatch](docs/ARCHITECTURE.md#r1h-shared-dispatch),
+[docs/ARCHITECTURE.md#r2b-durable-certificates-crl](docs/ARCHITECTURE.md#r2b-durable-certificates-crl),
+[docs/ARCHITECTURE.md#r3-mcp-remote-operations](docs/ARCHITECTURE.md#r3-mcp-remote-operations),
+[docs/ARCHITECTURE.md#r4-observability](docs/ARCHITECTURE.md#r4-observability),
 and
-[docs/architecture/r2-certificates-helper-redaction.md](docs/architecture/r2-certificates-helper-redaction.md).
+[docs/ARCHITECTURE.md#r2-certificates-helper-redaction](docs/ARCHITECTURE.md#r2-certificates-helper-redaction).
 
 ## R1b durable enrollment in the transport (historical, Done)
 
@@ -275,7 +275,7 @@ transport, certificate issuance/rotation/revocation, central policy, approval
 binding, signed execution grants, an outbox dispatcher, a control-plane
 HTTP/gRPC API, audit export, the privileged helper, remediation, MCP
 remote-operation tools, OpenTelemetry, and Langfuse. Details are in
-[docs/architecture/r1b-durable-enrollment-transport.md](docs/architecture/r1b-durable-enrollment-transport.md).
+[docs/ARCHITECTURE.md#r1b-durable-enrollment-transport](docs/ARCHITECTURE.md#r1b-durable-enrollment-transport).
 
 ## R1a durable control-plane state (historical, Done)
 
@@ -326,7 +326,7 @@ session resume/reconnection, certificate issuance/rotation/revocation, central
 policy, approval binding, signed execution grants, an outbox dispatcher, a
 control-plane HTTP/gRPC API, audit export, the privileged helper, remediation,
 MCP remote-operation tools, OpenTelemetry, and Langfuse. Details are in
-[docs/architecture/r1-control-plane-state.md](docs/architecture/r1-control-plane-state.md)
+[docs/ARCHITECTURE.md#r1-control-plane-state](docs/ARCHITECTURE.md#r1-control-plane-state)
 and [remote-agent/README.md](remote-agent/README.md).
 
 ## Day 15 (historical, Done)
@@ -375,7 +375,7 @@ plane, central policy, approvals, signed grants, an outbox, the privileged
 helper, remediation, MCP remote-operation tools, OpenTelemetry, and Langfuse.
 The gRPC service is not wired into the `node-agent` CLI and is not installed as
 a service. Details are in
-[docs/architecture/day-15-transport-enrollment.md](docs/architecture/day-15-transport-enrollment.md)
+[docs/ARCHITECTURE.md#day-15-transport-enrollment](docs/ARCHITECTURE.md#day-15-transport-enrollment)
 and [remote-agent/README.md](remote-agent/README.md).
 
 ## Day 14 (historical, Done)
@@ -416,7 +416,7 @@ Not implemented: gRPC/Tonic, Protobuf, TLS/mTLS, enrollment, machine identity,
 heartbeats, reconnection, outbox, privileged helper, signed grants, central
 policy, approvals, control-plane APIs, MCP gateway, OpenTelemetry, and Langfuse.
 Details are in
-[docs/architecture/day-14-durable-job-journal.md](docs/architecture/day-14-durable-job-journal.md)
+[docs/ARCHITECTURE.md#day-14-durable-job-journal](docs/ARCHITECTURE.md#day-14-durable-job-journal)
 and [remote-agent/README.md](remote-agent/README.md).
 
 ## Day 13 (historical, Done)
@@ -454,7 +454,7 @@ policy, approvals, remote job transport, MCP gateway, OpenTelemetry, and
 Langfuse. Day 14 later added the local journal; remote transport is still
 absent. No network, root privilege, credential, or performance measurement was
 used or claimed. Details are in
-[docs/architecture/day-13-remote-agent-foundation.md](docs/architecture/day-13-remote-agent-foundation.md)
+[docs/ARCHITECTURE.md#day-13-remote-agent-foundation](docs/ARCHITECTURE.md#day-13-remote-agent-foundation)
 and [remote-agent/README.md](remote-agent/README.md).
 
 ## Day 12 (historical, Done)
@@ -465,7 +465,7 @@ recorded offline suite was **121 passed, 4 deselected**, the optional integratio
 subset was **4 passed**, the full suite was **125 passed**, and the evaluation
 gate passed **17/20** with zero inconclusive cases. Hosted planner/judge calls,
 live Kafka/MySQL diagnostics, and Streamable HTTP were **NOT RUN**. Details are
-in [docs/architecture/day-12-mcp-react.md](docs/architecture/day-12-mcp-react.md).
+in [docs/ARCHITECTURE.md#day-12-mcp-react](docs/ARCHITECTURE.md#day-12-mcp-react).
 
 ## Day 11 (historical, Done)
 
@@ -496,7 +496,7 @@ Evidence:
 
 The hash embedding is lexical, not a semantic model. No retrieval-quality,
 load, or production claim is made. Details and limitations are in
-[docs/architecture/day-11-ai-analyst.md](docs/architecture/day-11-ai-analyst.md)
+[docs/ARCHITECTURE.md#day-11-ai-analyst](docs/ARCHITECTURE.md#day-11-ai-analyst)
 and [services/ai-analyst/README.md](services/ai-analyst/README.md).
 
 ## Day 8 (historical, Done)
@@ -538,9 +538,9 @@ checkpointing, Kafka alerts, late-event handling, and the tested restore path.
 Day 6 remains verified historically: bounded consumer, manual offsets,
 idempotent MySQL replay, retry/DLQ handoff, cooperative rebalance, and bounded
 shutdown. See
-[docs/architecture/day-08-iceberg-lakehouse.md](docs/architecture/day-08-iceberg-lakehouse.md),
-[docs/architecture/day-07-flink-anomaly-detection.md](docs/architecture/day-07-flink-anomaly-detection.md),
-[docs/architecture/day-06-kafka-consumer.md](docs/architecture/day-06-kafka-consumer.md),
+[docs/ARCHITECTURE.md#day-08-iceberg-lakehouse](docs/ARCHITECTURE.md#day-08-iceberg-lakehouse),
+[docs/ARCHITECTURE.md#day-07-flink-anomaly-detection](docs/ARCHITECTURE.md#day-07-flink-anomaly-detection),
+[docs/ARCHITECTURE.md#day-06-kafka-consumer](docs/ARCHITECTURE.md#day-06-kafka-consumer),
 and [docs/project-status.md](docs/project-status.md).
 
 ## Planned platform decisions

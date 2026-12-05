@@ -448,19 +448,19 @@ redacts common secrets in text and JSON, and `agent-core` applies it to collecte
 diagnostics before the output bound.
 
 See
-[docs/architecture/r1c-authorization-grants-outbox.md](../docs/architecture/r1c-authorization-grants-outbox.md),
-[docs/architecture/r1d-session-resume.md](../docs/architecture/r1d-session-resume.md),
-[docs/architecture/r1e-authorized-assignment-transport.md](../docs/architecture/r1e-authorized-assignment-transport.md),
-[docs/architecture/r1f-control-api-reconciliation.md](../docs/architecture/r1f-control-api-reconciliation.md),
-[docs/architecture/r1g-api-auth-mtls-reconciled-dispatch.md](../docs/architecture/r1g-api-auth-mtls-reconciled-dispatch.md),
-[docs/architecture/r1h-shared-dispatch.md](../docs/architecture/r1h-shared-dispatch.md),
-[docs/architecture/r2b-durable-certificates-crl.md](../docs/architecture/r2b-durable-certificates-crl.md),
-[docs/architecture/r3-mcp-remote-operations.md](../docs/architecture/r3-mcp-remote-operations.md),
-[docs/architecture/r4-observability.md](../docs/architecture/r4-observability.md),
-[docs/architecture/r2-certificates-helper-redaction.md](../docs/architecture/r2-certificates-helper-redaction.md),
-[docs/architecture/r1-control-plane-state.md](../docs/architecture/r1-control-plane-state.md),
+[docs/ARCHITECTURE.md#r1c-authorization-grants-outbox](../docs/ARCHITECTURE.md#r1c-authorization-grants-outbox),
+[docs/ARCHITECTURE.md#r1d-session-resume](../docs/ARCHITECTURE.md#r1d-session-resume),
+[docs/ARCHITECTURE.md#r1e-authorized-assignment-transport](../docs/ARCHITECTURE.md#r1e-authorized-assignment-transport),
+[docs/ARCHITECTURE.md#r1f-control-api-reconciliation](../docs/ARCHITECTURE.md#r1f-control-api-reconciliation),
+[docs/ARCHITECTURE.md#r1g-api-auth-mtls-reconciled-dispatch](../docs/ARCHITECTURE.md#r1g-api-auth-mtls-reconciled-dispatch),
+[docs/ARCHITECTURE.md#r1h-shared-dispatch](../docs/ARCHITECTURE.md#r1h-shared-dispatch),
+[docs/ARCHITECTURE.md#r2b-durable-certificates-crl](../docs/ARCHITECTURE.md#r2b-durable-certificates-crl),
+[docs/ARCHITECTURE.md#r3-mcp-remote-operations](../docs/ARCHITECTURE.md#r3-mcp-remote-operations),
+[docs/ARCHITECTURE.md#r4-observability](../docs/ARCHITECTURE.md#r4-observability),
+[docs/ARCHITECTURE.md#r2-certificates-helper-redaction](../docs/ARCHITECTURE.md#r2-certificates-helper-redaction),
+[docs/ARCHITECTURE.md#r1-control-plane-state](../docs/ARCHITECTURE.md#r1-control-plane-state),
 and
-[docs/architecture/r1b-durable-enrollment-transport.md](../docs/architecture/r1b-durable-enrollment-transport.md).
+[docs/ARCHITECTURE.md#r1b-durable-enrollment-transport](../docs/ARCHITECTURE.md#r1b-durable-enrollment-transport).
 
 ## Safety properties
 
@@ -512,7 +512,7 @@ and
 ## Configuration, status, and serve
 
 The node agent reads a versioned JSON configuration (see
-`docs/architecture/agent-foundation.md`):
+`docs/ARCHITECTURE.md#agent-foundation`):
 
 ```bash
 node-agent status --config /etc/ops-agent/agent.json

@@ -1,12 +1,13 @@
 # Project Status
 
-**Snapshot date:** 2026-12-05
-**Current increment:** R1c–R1h/R2b/R3/R4 — authorization and outbox, session
-resume, authorized grants, authenticated control API, shared dispatch,
-durable certificates, helper protocol, redaction, MCP gateway, and bounded
-redacted telemetry
-**Overall status:** R1c, R1d, R1e, R1f, R1g, R1h, the R2/R2b library parts,
-the R3 MCP gateway, and the R4 telemetry slice are implemented and tested
+**Snapshot date:** 2026-12-06
+**Current increment:** post-capstone remote operations (R1c–R1h, R2/R2b/R2c,
+R3, R4), the operator console, the Java operations facade, the AI investigation
+workflow, and the Phase 1 agent foundation (config, logging, status, serve)
+**Overall status:** R1c, R1d, R1e, R1f, R1g, R1h, the R2/R2b/R2c library
+parts, the R3 MCP gateway, the R4 telemetry slice, the agent runner/serve loop,
+the playbook registry, the operator console, the Java operations facade with a
+MySQL outbox, and the AI investigation workflow are implemented and tested
 locally. The workspace now has central exact-match policy, bound
 approvals, Ed25519 signed execution grants, a local gate, durable authorization,
 an authorized-only outbox, a control-plane facade, durable session
@@ -24,16 +25,27 @@ enforcement, production identity provider or token revocation for the API,
 trace/log export, OpenTelemetry, Langfuse, external exporters, and production
 load/failure testing (R4) are **not implemented or not verified**; durable
 certificate metadata, gRPC Open-time revocation checks, certificate-to-agent
-identity binding, a bounded redacted recorder, and deterministic synthetic load
-tests exist. R1b, R1a, Day 15, Day 14, Day 13, Day 12, Day 11,
+identity binding, a bounded redacted recorder, deterministic synthetic load
+tests, and measured one-shot/idle resource use exist (12.4–12.6 MiB one-shot
+peak RSS; 10.2 MiB and 0.0 % CPU for an idle serve in reconnect backoff). R1b, R1a, Day 15, Day 14, Day 13, Day 12, Day 11,
 and Day 8 sections remain historical.
 
 This file separates what was actually verified from what is planned or
 unverified. Do not read a planned or partial feature as fully implemented. The
-current workspace tests were run on 2026-12-05. Historical sections below keep
+current workspace tests were run on 2026-12-06. Historical sections below keep
 their original snapshots and counts.
 
-## Current: R1c–R1h/R2b/R3/R4 (2026-12-05)
+## Current: R1c–R1h/R2b–R2c/R3/R4 (2026-12-06)
+
+### Documentation
+
+All 34 architecture notes that were separate files under `docs/architecture/`
+are merged into [docs/ARCHITECTURE.md](ARCHITECTURE.md) with an explicit anchor
+per note. Content was verified section by section before the originals were
+removed, and every reference in README, ROADMAP, PROJECT_MODEL, this file, and
+`remote-agent/README.md` now points at the merged document. Nothing was
+dropped; status statements inside a note describe the increment when it was
+written.
 
 ### Verification environment
 
@@ -118,15 +130,16 @@ Not implemented:
 - production identity provider, token revocation/rotation, or an operator UI;
   the R1g API uses local hashed bearer tokens and optional mTLS;
 - signing-key custody/rotation and an audit log with tamper evidence;
-- live outbox integration with `agent-transport` as a single shared outbox; the
-  R1e transport adapter is separate;
-- reconciliation of an uncertain send;
-- invoking `agent-gate` from the `node-agent` CLI;
+- a single shared outbox across adapters; the R1e/R1h transport coordinator
+  and `agent-outbox` remain separate entry points;
+- host-outcome probing that could suggest a reconciliation decision;
+- invoking `agent-gate` from the one-shot `node-agent` CLI (the `serve` loop
+  does invoke it);
 - a distributed queue, leader election, or cross-process ownership; the R1h
   coordinator is one process with one store handle;
 - multi-tenant isolation stronger than logical keys in one file.
 
-Details: [docs/architecture/r1c-authorization-grants-outbox.md](docs/architecture/r1c-authorization-grants-outbox.md).
+Details: [docs/ARCHITECTURE.md#r1c-authorization-grants-outbox](ARCHITECTURE.md#r1c-authorization-grants-outbox).
 
 ### R1d — durable session resume
 
@@ -151,7 +164,7 @@ Not implemented:
 - jitter, rate limiting, or reconnect-storm testing;
 - non-blocking durable writes on the async connection task.
 
-Details: [docs/architecture/r1d-session-resume.md](docs/architecture/r1d-session-resume.md).
+Details: [docs/ARCHITECTURE.md#r1d-session-resume](ARCHITECTURE.md#r1d-session-resume).
 
 ### R1h — shared dispatch coordinator
 
@@ -172,7 +185,7 @@ Not implemented:
 - conflict resolution when two processes prepare the same job;
 - load, crash-injection, or multi-process testing.
 
-Details: [docs/architecture/r1h-shared-dispatch.md](docs/architecture/r1h-shared-dispatch.md).
+Details: [docs/ARCHITECTURE.md#r1h-shared-dispatch](ARCHITECTURE.md#r1h-shared-dispatch).
 
 ### R1g — API authentication, mTLS, and reconciled dispatch
 
@@ -196,7 +209,7 @@ Not implemented:
 - automatic host-outcome probes or an operator reconciliation UI;
 - exported API audit events.
 
-Details: [docs/architecture/r1g-api-auth-mtls-reconciled-dispatch.md](docs/architecture/r1g-api-auth-mtls-reconciled-dispatch.md).
+Details: [docs/ARCHITECTURE.md#r1g-api-auth-mtls-reconciled-dispatch](ARCHITECTURE.md#r1g-api-auth-mtls-reconciled-dispatch).
 
 ### R1f — versioned control API and reconciliation
 
@@ -222,7 +235,7 @@ Not implemented:
 - automatic host-outcome probes that could confirm a delivery;
 - a reconciliation UI or operator workflow.
 
-Details: [docs/architecture/r1f-control-api-reconciliation.md](docs/architecture/r1f-control-api-reconciliation.md).
+Details: [docs/ARCHITECTURE.md#r1f-control-api-reconciliation](ARCHITECTURE.md#r1f-control-api-reconciliation).
 
 ### Agent foundation: config, logging, status, serve
 
@@ -238,7 +251,26 @@ Details: [docs/architecture/r1f-control-api-reconciliation.md](docs/architecture
   over 8 s with a graceful SIGTERM exit. Per-process network and loaded-agent
   behavior were not measured.
 
-Details: [docs/architecture/agent-foundation.md](docs/architecture/agent-foundation.md).
+Details: [docs/ARCHITECTURE.md#agent-foundation](ARCHITECTURE.md#agent-foundation).
+
+### Agent foundation: config, logging, status, serve
+
+- `agent-config` loads a bounded, versioned JSON document with allowlisted
+  `OPS_AGENT_*` overrides and strict validation; the enrollment token is a
+  separately loaded, redacted secret.
+- `agent-observability::JsonLogger` writes bounded JSON lines with redaction.
+- `node-agent status --config` validates and prints a redacted summary offline;
+  `serve --config` connects over mTLS, sends heartbeats, runs assignments
+  through the gate, reconnects with bounded exponential backoff and jitter, and
+  exits 0 on Ctrl-C/SIGTERM.
+- An end-to-end test runs the real binary with real config/TLS/token files
+  against a loopback transport and verifies `succeeded` in both the control
+  store and the journal.
+- Measured in debug on the local i3-10110U / 7.7 GiB host: one-shot peak RSS
+  12.4–12.6 MiB; idle serve in reconnect backoff 10.2 MiB and 0.0 % CPU over
+  8 s. Network per process and loaded-agent behaviour were not measured.
+
+Details: [docs/ARCHITECTURE.md#agent-foundation](ARCHITECTURE.md#agent-foundation).
 
 ### Agent execution loop
 
@@ -248,7 +280,7 @@ reports a typed result. The transport mirrors accepted results into the durable
 control store. One loopback test covers store → dispatch → wire → gate →
 execution → result → journal + control state. It is not a daemon: no reconnect
 loop, heartbeat sender, or cancellation handling exists yet.
-Details: [docs/architecture/agent-execution-loop.md](docs/architecture/agent-execution-loop.md).
+Details: [docs/ARCHITECTURE.md#agent-execution-loop](ARCHITECTURE.md#agent-execution-loop).
 
 ### Assignment execution loop slice
 
@@ -286,7 +318,7 @@ Not implemented:
 - signing-key custody, rotation, or signing-key revocation;
 - a single outbox shared by `agent-outbox` and the transport adapter.
 
-Details: [docs/architecture/r1e-authorized-assignment-transport.md](docs/architecture/r1e-authorized-assignment-transport.md).
+Details: [docs/ARCHITECTURE.md#r1e-authorized-assignment-transport](ARCHITECTURE.md#r1e-authorized-assignment-transport).
 
 ### Deployment artifacts and threat model
 
@@ -295,8 +327,8 @@ its socket are under `remote-agent/deploy/systemd/`. They pass
 `systemd-analyze verify` syntax checking but are **not installed or runtime
 tested**; the CLI has no long-running serve mode yet. A threat model with
 implemented controls and residual risks is in
-[docs/architecture/threat-model.md](docs/architecture/threat-model.md).
-Deployment details: [docs/architecture/deployment-artifacts.md](docs/architecture/deployment-artifacts.md).
+[docs/ARCHITECTURE.md#threat-model](ARCHITECTURE.md#threat-model).
+Deployment details: [docs/ARCHITECTURE.md#deployment-artifacts](ARCHITECTURE.md#deployment-artifacts).
 
 ### Playbook registry
 
@@ -306,7 +338,7 @@ risk/approval consistency, bounded timeout and output, and capability-checked
 selection with an exact parameter hash. It is tested (5 tests) and is consulted by
 `ControlPlane::submit` when a registry is configured; the control API does not
 construct one yet. Details:
-[docs/architecture/playbook-registry.md](docs/architecture/playbook-registry.md).
+[docs/ARCHITECTURE.md#playbook-registry](ARCHITECTURE.md#playbook-registry).
 
 ### Java operations REST facade
 
@@ -319,13 +351,17 @@ idempotent by intent, audit is tenant-scoped, and `V3__create_operations.sql`
 defines normalized MySQL tables; `JdbcOperationsRepository` writes a job, its
 audit events, and its outbox event in one transaction when `OPS_DB_URL` is
 configured. `OutboxRelay` publishes committed rows to Kafka at least once,
-marking a row only after the broker acknowledgement.
+marking a row only after the broker acknowledgement. `OutboxConsumer` processes
+a bounded batch, retries up to a bound, dead-letters permanent failures, and
+commits offsets only after each record is handled; the guarantee is
+at-least-once with process-local deduplication.
 `mvn -q test` ran **216 Java tests with 0 failures and 0 errors**: six loopback
 HTTP tests and five processor tests, plus four JDBC and two Kafka tests that
 are opt-in. With local MySQL
-8.0.40 and Kafka 3.9.0 containers all five passed, including at-least-once
-replay and a real broker round trip.
-Details: [docs/architecture/java-operations-rest-facade.md](docs/architecture/java-operations-rest-facade.md).
+8.0.40 and Kafka 3.9.0 containers all six passed, including at-least-once
+replay, a real broker round trip, and consumer dead-lettering with committed
+offsets.
+Details: [docs/ARCHITECTURE.md#java-operations-rest-facade](ARCHITECTURE.md#java-operations-rest-facade).
 
 ### AI investigation workflow
 
@@ -337,14 +373,14 @@ A command result alone never resolves an incident. Current offline suite:
 149 passed (including local trace export and the operations investigation
 endpoint).
 
-Details: [docs/architecture/ai-investigation-workflow.md](docs/architecture/ai-investigation-workflow.md).
+Details: [docs/ARCHITECTURE.md#ai-investigation-workflow](ARCHITECTURE.md#ai-investigation-workflow).
 
 ### Operator workflow
 
 `apps/ops-console` provides bounded commands for pending jobs, dispatch plans,
 job inspection, and explicit reconciliation. The token comes from
 `CONTROL_API_TOKEN`, results are redacted, and there is no requeue command.
-Details: [docs/architecture/operator-workflow.md](docs/architecture/operator-workflow.md).
+Details: [docs/ARCHITECTURE.md#operator-workflow](ARCHITECTURE.md#operator-workflow).
 
 ### R4 — bounded, redacted telemetry
 
@@ -361,7 +397,7 @@ Not implemented: OpenTelemetry/OTLP, Langfuse, durable logs, external
 exporters, distributed trace context, sampling, per-tenant telemetry isolation,
 benchmarks, crash injection, or long-running load tests.
 
-Details: [docs/architecture/r4-observability.md](docs/architecture/r4-observability.md).
+Details: [docs/ARCHITECTURE.md#r4-observability](ARCHITECTURE.md#r4-observability).
 
 ### R2c — certificate identity binding
 
@@ -389,7 +425,7 @@ Not implemented:
 - a deployed MCP service, operator UI, hosted model, or audit sink;
 - per-caller rate limits or budgets.
 
-Details: [docs/architecture/r3-mcp-remote-operations.md](docs/architecture/r3-mcp-remote-operations.md).
+Details: [docs/ARCHITECTURE.md#r3-mcp-remote-operations](ARCHITECTURE.md#r3-mcp-remote-operations).
 
 ### R2b — durable certificate records and revocation enforcement
 
@@ -411,7 +447,7 @@ Not implemented:
 - CRL/OCSP consumption by external peers or the rustls verifier;
 - end-to-end TLS-1.3-only enforcement in `agent-transport`.
 
-Details: [docs/architecture/r2b-durable-certificates-crl.md](docs/architecture/r2b-durable-certificates-crl.md).
+Details: [docs/ARCHITECTURE.md#r2b-durable-certificates-crl](ARCHITECTURE.md#r2b-durable-certificates-crl).
 
 ### R2 — certificate lifecycle, helper boundary, and redaction
 
@@ -442,7 +478,7 @@ Not implemented or not verified:
 - OpenTelemetry, Langfuse, external exporters, benchmarks, or production
   load/failure tests; R4 provides a bounded local recorder only.
 
-Details: [docs/architecture/r2-certificates-helper-redaction.md](docs/architecture/r2-certificates-helper-redaction.md).
+Details: [docs/ARCHITECTURE.md#r2-certificates-helper-redaction](ARCHITECTURE.md#r2-certificates-helper-redaction).
 
 ### Explicitly not measured
 
@@ -1169,7 +1205,7 @@ report evidence: 3 runbook sources + 3 tool observations with timestamps
   hosted-model benchmark. No 50-case suite or composite threshold exists in the
   repository.
 - Full details are in
-  [docs/architecture/day-12-mcp-react.md](architecture/day-12-mcp-react.md) and
+  [docs/ARCHITECTURE.md#day-12-mcp-react](ARCHITECTURE.md#day-12-mcp-react) and
   [services/ai-analyst/README.md](../services/ai-analyst/README.md).
 
 ## Day 11 (historical)
@@ -1283,7 +1319,7 @@ the `ai` Compose profile.
 - Qdrant and Redis are local single containers. Qdrant data uses a named
   Compose volume; Redis persistence and production operations are out of scope.
 - Full details and the acceptance matrix are in
-  [docs/architecture/day-11-ai-analyst.md](architecture/day-11-ai-analyst.md)
+  [docs/ARCHITECTURE.md#day-11-ai-analyst](ARCHITECTURE.md#day-11-ai-analyst)
   and [services/ai-analyst/README.md](../services/ai-analyst/README.md).
 
 ## Day 8 (historical)
