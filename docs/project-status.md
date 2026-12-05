@@ -1,50 +1,16 @@
-# Project Status
-
-**Snapshot date:** 2026-12-06
-**Current increment:** post-capstone remote operations (R1c–R1h, R2/R2b/R2c,
-R3, R4), the operator console, the Java operations facade, the AI investigation
-workflow, and the Phase 1 agent foundation (config, logging, status, serve)
-**Overall status:** R1c, R1d, R1e, R1f, R1g, R1h, the R2/R2b/R2c library
-parts, the R3 MCP gateway, the R4 telemetry slice, the agent runner/serve loop,
-the playbook registry, the operator console, the Java operations facade with a
-MySQL outbox, and the AI investigation workflow are implemented and tested
-locally. The workspace now has central exact-match policy, bound
-approvals, Ed25519 signed execution grants, a local gate, durable authorization,
-an authorized-only outbox, a control-plane facade, durable session
-registration/resume with rotating hashed tokens, a CA-side certificate
-lifecycle library, a typed Unix-socket helper protocol with a mock backend, and
-a redaction library wired into the execution core, plus a transport adapter
-that sends persisted grants over mTLS and verifies them at the assignment
-boundary, a versioned control API with tenant-bound bearer authentication and
-mTLS, and explicit or policy-driven reconciliation for uncertain sends. It is
-**not a deployed control plane or a root helper**. The R3 gateway is an allowlisted stdio
-adapter, not a deployed MCP service or an approval authority. The privileged
-helper binary, real privilege separation, CA key custody, CRL/OCSP enforcement
-in the rustls verifier or by external peers, end-to-end TLS-1.3-only
-enforcement, production identity provider or token revocation for the API,
-trace/log export, OpenTelemetry, Langfuse, external exporters, and production
-load/failure testing (R4) are **not implemented or not verified**; durable
-certificate metadata, gRPC Open-time revocation checks, certificate-to-agent
-identity binding, a bounded redacted recorder, deterministic synthetic load
-tests, and measured one-shot/idle resource use exist (12.4–12.6 MiB one-shot
-peak RSS; 10.2 MiB and 0.0 % CPU for an idle serve in reconnect backoff). R1b, R1a, Day 15, Day 14, Day 13, Day 12, Day 11,
-and Day 8 sections remain historical.
-
-This file separates what was actually verified from what is planned or
-unverified. Do not read a planned or partial feature as fully implemented. The
-current workspace tests were run on 2026-12-06. Historical sections below keep
-their original snapshots and counts.
-
 ## Current: R1c–R1h/R2b–R2c/R3/R4 (2026-12-06)
 
 ### Documentation
 
-All 34 architecture notes that were separate files under `docs/architecture/`
-are merged into [docs/ARCHITECTURE.md](ARCHITECTURE.md) with an explicit anchor
-per note. Content was verified section by section before the originals were
-removed, and every reference in README, ROADMAP, PROJECT_MODEL, this file, and
-`remote-agent/README.md` now points at the merged document. Nothing was
-dropped; status statements inside a note describe the increment when it was
+All 34 architecture notes are merged into
+[docs/ARCHITECTURE.md](ARCHITECTURE.md), organized into four planes: **Control
+Plane** (decides, authorizes, records, coordinates), **Data Plane** (moves and
+stores events), **Intelligence Plane** (investigates and proposes), and
+**Execution Plane** (runs on or next to the managed host). Each note keeps an
+explicit anchor, content was verified section by section before the separate
+files were removed, and every reference in README, ROADMAP, PROJECT_MODEL,
+this file, and `remote-agent/README.md` points at the merged document. Nothing
+was dropped; status statements inside a note describe the increment when it was
 written.
 
 ### Verification environment
@@ -105,7 +71,11 @@ playbook 5
 runner 1
 ```
 
-### R1c — authorization, grants, and outbox
+### Control Plane
+
+What decides, authorizes, records, and coordinates work.
+
+#### R1c — authorization, grants, and outbox
 
 Implemented and tested:
 
@@ -141,7 +111,7 @@ Not implemented:
 
 Details: [docs/ARCHITECTURE.md#r1c-authorization-grants-outbox](ARCHITECTURE.md#r1c-authorization-grants-outbox).
 
-### R1d — durable session resume
+#### R1d — durable session resume
 
 Implemented and tested:
 
@@ -166,52 +136,7 @@ Not implemented:
 
 Details: [docs/ARCHITECTURE.md#r1d-session-resume](ARCHITECTURE.md#r1d-session-resume).
 
-### R1h — shared dispatch coordinator
-
-Implemented and tested:
-
-- `agent-dispatch` owns plan preparation, `DispatchPlan::assignment`,
-  dispatch-state ordering, `DispatchFailurePolicy`, and reconciliation;
-- `agent-transport` and `agent-control-api` both call it, so their plans and
-  failure handling cannot drift;
-- the control API gained a `Dispatch` RPC that requires an attached transport
-  and applies the same no-retry failure policy;
-- `agent-control` exposes `store_mut` for coordinators that own ordering.
-
-Not implemented:
-
-- a distributed queue, leader election, lease, or cross-process job ownership;
-- a delivery receipt from the agent;
-- conflict resolution when two processes prepare the same job;
-- load, crash-injection, or multi-process testing.
-
-Details: [docs/ARCHITECTURE.md#r1h-shared-dispatch](ARCHITECTURE.md#r1h-shared-dispatch).
-
-### R1g — API authentication, mTLS, and reconciled dispatch
-
-Implemented and tested:
-
-- `ApiAuth` tonic interceptor with tenant-bound bearer tokens; only SHA-256
-  hashes are retained and `Debug` redacts them;
-- every RPC compares the authenticated tenant with the request body tenant;
-- `server_tls_config` requires a CA-signed client certificate, verified on
-  loopback;
-- dispatch records `dispatched` before destination checks and the send;
-- `DispatchFailurePolicy::MarkUnknownOutcome` terminates a failed send as
-  `unknown_outcome` with reason `transport_send_failed`;
-- explicit `reconcile_job` is terminal and idempotent.
-
-Not implemented:
-
-- token expiry, rotation, revocation, rate limiting, or an identity provider;
-- binding the client certificate identity to the bearer token's tenant;
-- CRL/OCSP enforcement in the API or transport verifier;
-- automatic host-outcome probes or an operator reconciliation UI;
-- exported API audit events.
-
-Details: [docs/ARCHITECTURE.md#r1g-api-auth-mtls-reconciled-dispatch](ARCHITECTURE.md#r1g-api-auth-mtls-reconciled-dispatch).
-
-### R1f — versioned control API and reconciliation
+#### R1f — versioned control API and reconciliation
 
 Implemented and tested:
 
@@ -237,7 +162,167 @@ Not implemented:
 
 Details: [docs/ARCHITECTURE.md#r1f-control-api-reconciliation](ARCHITECTURE.md#r1f-control-api-reconciliation).
 
-### Agent foundation: config, logging, status, serve
+#### R1g — API authentication, mTLS, and reconciled dispatch
+
+Implemented and tested:
+
+- `ApiAuth` tonic interceptor with tenant-bound bearer tokens; only SHA-256
+  hashes are retained and `Debug` redacts them;
+- every RPC compares the authenticated tenant with the request body tenant;
+- `server_tls_config` requires a CA-signed client certificate, verified on
+  loopback;
+- dispatch records `dispatched` before destination checks and the send;
+- `DispatchFailurePolicy::MarkUnknownOutcome` terminates a failed send as
+  `unknown_outcome` with reason `transport_send_failed`;
+- explicit `reconcile_job` is terminal and idempotent.
+
+Not implemented:
+
+- token expiry, rotation, revocation, rate limiting, or an identity provider;
+- binding the client certificate identity to the bearer token's tenant;
+- CRL/OCSP enforcement in the API or transport verifier;
+- automatic host-outcome probes or an operator reconciliation UI;
+- exported API audit events.
+
+Details: [docs/ARCHITECTURE.md#r1g-api-auth-mtls-reconciled-dispatch](ARCHITECTURE.md#r1g-api-auth-mtls-reconciled-dispatch).
+
+#### R1h — shared dispatch coordinator
+
+Implemented and tested:
+
+- `agent-dispatch` owns plan preparation, `DispatchPlan::assignment`,
+  dispatch-state ordering, `DispatchFailurePolicy`, and reconciliation;
+- `agent-transport` and `agent-control-api` both call it, so their plans and
+  failure handling cannot drift;
+- the control API gained a `Dispatch` RPC that requires an attached transport
+  and applies the same no-retry failure policy;
+- `agent-control` exposes `store_mut` for coordinators that own ordering.
+
+Not implemented:
+
+- a distributed queue, leader election, lease, or cross-process job ownership;
+- a delivery receipt from the agent;
+- conflict resolution when two processes prepare the same job;
+- load, crash-injection, or multi-process testing.
+
+Details: [docs/ARCHITECTURE.md#r1h-shared-dispatch](ARCHITECTURE.md#r1h-shared-dispatch).
+
+#### Playbook registry
+
+`agent-playbook` implements an immutable, versioned, Ed25519-signed playbook
+registry: content hashing, trusted publishers, registered typed operations only,
+risk/approval consistency, bounded timeout and output, and capability-checked
+selection with an exact parameter hash. It is tested (5 tests) and is consulted by
+`ControlPlane::submit` when a registry is configured; the control API does not
+construct one yet. Details:
+[docs/ARCHITECTURE.md#playbook-registry](ARCHITECTURE.md#playbook-registry).
+
+#### Java operations REST facade
+
+`services/operations-service` is a Java 21 JDK `HttpServer` facade with a
+versioned `/api/v1` contract for operations, jobs, approvals, policies,
+playbooks, and audit. Policy is deterministic and versioned (R0 allow, R4 deny,
+R1–R3 approval). Approval requires a distinct human approver and the exact
+request digest; self-approval and stale digests are rejected. Jobs are
+idempotent by intent, audit is tenant-scoped, and `V3__create_operations.sql`
+defines normalized MySQL tables; `JdbcOperationsRepository` writes a job, its
+audit events, and its outbox event in one transaction when `OPS_DB_URL` is
+configured. `OutboxRelay` publishes committed rows to Kafka at least once,
+marking a row only after the broker acknowledgement. `OutboxConsumer` processes
+a bounded batch, retries up to a bound, dead-letters permanent failures, and
+commits offsets only after each record is handled; the guarantee is
+at-least-once with process-local deduplication.
+`mvn -q test` ran **216 Java tests with 0 failures and 0 errors**: six loopback
+HTTP tests and five processor tests, plus four JDBC and two Kafka tests that
+are opt-in. With local MySQL
+8.0.40 and Kafka 3.9.0 containers all six passed, including at-least-once
+replay, a real broker round trip, and consumer dead-lettering with committed
+offsets.
+Details: [docs/ARCHITECTURE.md#java-operations-rest-facade](ARCHITECTURE.md#java-operations-rest-facade).
+
+#### Operator workflow
+
+`apps/ops-console` provides bounded commands for pending jobs, dispatch plans,
+job inspection, and explicit reconciliation. The token comes from
+`CONTROL_API_TOKEN`, results are redacted, and there is no requeue command.
+Details: [docs/ARCHITECTURE.md#operator-workflow](ARCHITECTURE.md#operator-workflow).
+
+#### R2b — durable certificate records and revocation enforcement
+
+Implemented and tested:
+
+- `CertificateStore`: append-only, fsynced JSON Lines metadata with exclusive
+  lock, replay validation, torn-tail truncation, and corrupt-line fail-closed;
+- `CertificateAuthority::with_store` replays records, and issue/rotate/revoke
+  persist before updating memory;
+- `verify_der` rejects unknown, fingerprint-mismatched, revoked, and expired
+  DER certificates with stable codes;
+- `TransportService::with_certificate_authority` enforces the check at gRPC
+  `Open` before a stream is created.
+
+Not implemented:
+
+- CA private-key custody, loading a CA with its store in one step, ACME/EST,
+  renewal scheduling, certificate-to-agent identity binding;
+- CRL/OCSP consumption by external peers or the rustls verifier;
+- end-to-end TLS-1.3-only enforcement in `agent-transport`.
+
+Details: [docs/ARCHITECTURE.md#r2b-durable-certificates-crl](ARCHITECTURE.md#r2b-durable-certificates-crl).
+
+#### Threat model
+
+A threat model with implemented controls and residual risks is in
+[docs/ARCHITECTURE.md#threat-model](ARCHITECTURE.md#threat-model). It covers
+enrollment, impersonation, cross-tenant access, replay, forged grants, approval
+bypass, prompt injection, privilege escalation, secret leakage, and audit
+modification, separating what is implemented from what is missing.
+
+### Data Plane
+
+What moves and stores events. The data-plane implementation is the historical Day 2–Day 8 work (bounded ingestion, MySQL/Redis, Kafka, Flink 2.0 detection, Iceberg/Trino), documented in the merged architecture file and the historical sections below. It was not re-run in this increment; live Kafka/MySQL/Trino verification remains unverified here.
+
+### Intelligence Plane
+
+What investigates and proposes. The AI never approves or executes.
+
+#### AI investigation workflow
+
+`ai_analyst.workflow` implements the explicit state graph from incident
+creation through post-execution verification. It has typed evidence, bounded
+diagnostic hops, policy/approval/grant/execution ports, separation of duties,
+prompt-injection filtering of untrusted tool output, and redacted trace events.
+A command result alone never resolves an incident. Current offline suite:
+149 passed (including local trace export and the operations investigation
+endpoint).
+
+Details: [docs/ARCHITECTURE.md#ai-investigation-workflow](ARCHITECTURE.md#ai-investigation-workflow).
+
+#### R3 — MCP remote-operation gateway
+
+Implemented and tested:
+
+- allowlisted JSON-RPC tools for evaluate, submit, prepare-dispatch, dispatch,
+  get-job, reconcile, record-result, and cancel;
+- bearer token and tenant fixed at construction, with tenant override rejected;
+- approvals accepted only as externally signed JSON, never minted by the
+  gateway;
+- results pass through text/JSON redaction before reaching MCP content;
+- an end-to-end submit → dispatch → get → reconcile flow over the authenticated
+  API on loopback.
+
+Not implemented:
+
+- full MCP stdio framing, resources, prompts, or sampling;
+- a deployed MCP service, operator UI, hosted model, or audit sink;
+- per-caller rate limits or budgets.
+
+Details: [docs/ARCHITECTURE.md#r3-mcp-remote-operations](ARCHITECTURE.md#r3-mcp-remote-operations).
+
+### Execution Plane
+
+What runs on or next to the managed host.
+
+#### Agent foundation: config, logging, status, serve
 
 - `agent-config` loads a bounded versioned JSON document with allowlisted
   `OPS_AGENT_*` overrides and strict validation; the enrollment token is a
@@ -253,45 +338,28 @@ Details: [docs/ARCHITECTURE.md#r1f-control-api-reconciliation](ARCHITECTURE.md#r
 
 Details: [docs/ARCHITECTURE.md#agent-foundation](ARCHITECTURE.md#agent-foundation).
 
-### Agent foundation: config, logging, status, serve
-
-- `agent-config` loads a bounded, versioned JSON document with allowlisted
-  `OPS_AGENT_*` overrides and strict validation; the enrollment token is a
-  separately loaded, redacted secret.
-- `agent-observability::JsonLogger` writes bounded JSON lines with redaction.
-- `node-agent status --config` validates and prints a redacted summary offline;
-  `serve --config` connects over mTLS, sends heartbeats, runs assignments
-  through the gate, reconnects with bounded exponential backoff and jitter, and
-  exits 0 on Ctrl-C/SIGTERM.
-- An end-to-end test runs the real binary with real config/TLS/token files
-  against a loopback transport and verifies `succeeded` in both the control
-  store and the journal.
-- Measured in debug on the local i3-10110U / 7.7 GiB host: one-shot peak RSS
-  12.4–12.6 MiB; idle serve in reconnect backoff 10.2 MiB and 0.0 % CPU over
-  8 s. Network per process and loaded-agent behaviour were not measured.
-
-Details: [docs/ARCHITECTURE.md#agent-foundation](ARCHITECTURE.md#agent-foundation).
-
-### Agent execution loop
+#### Agent execution loop
 
 `agent-runner` connects over mTLS, receives assignments, verifies each grant
 against the session binding, executes through the bounded local runtime, and
-reports a typed result. The transport mirrors accepted results into the durable
-control store. One loopback test covers store → dispatch → wire → gate →
-execution → result → journal + control state. It is not a daemon: no reconnect
-loop, heartbeat sender, or cancellation handling exists yet.
-Details: [docs/ARCHITECTURE.md#agent-execution-loop](ARCHITECTURE.md#agent-execution-loop).
+reports a typed result. It sends heartbeats at the cadence advertised by the
+server. The transport mirrors accepted results into the durable control store.
+One loopback test covers store → dispatch → wire → gate → execution → result →
+journal + control state, and the real `serve` binary is covered end to end.
 
-### Assignment execution loop slice
+The runner is sequential and has no cancellation handling; `serve` supervises
+it with bounded exponential backoff and jitter. Details:
+[docs/ARCHITECTURE.md#agent-execution-loop](ARCHITECTURE.md#agent-execution-loop).
 
-`agent-gate` now executes a verified assignment: it verifies the grant against
-the session binding once, builds the bounded request, runs the local runtime,
-and returns a typed outcome with wire result status and the redacted payload.
-A batch helper applies a fixed acceptance bound. Replayed and tampered
+#### Assignment execution loop slice
+
+`agent-gate` executes a verified assignment: it verifies the grant against the
+session binding once, builds the bounded request, runs the local runtime, and
+returns a typed outcome with wire result status and the redacted payload. A
+batch helper applies a fixed acceptance bound. Replayed and tampered
 assignments never execute, and a timeout or error is never reported as success.
-The `node-agent` CLI still has no network loop, so this is a library slice.
 
-### R1e — authorized assignments over the mTLS transport
+#### R1e — authorized assignments over the mTLS transport
 
 Implemented and tested:
 
@@ -320,136 +388,14 @@ Not implemented:
 
 Details: [docs/ARCHITECTURE.md#r1e-authorized-assignment-transport](ARCHITECTURE.md#r1e-authorized-assignment-transport).
 
-### Deployment artifacts and threat model
-
-Systemd unit templates for the unprivileged agent, the privileged helper, and
-its socket are under `remote-agent/deploy/systemd/`. They pass
-`systemd-analyze verify` syntax checking but are **not installed or runtime
-tested**; the CLI has no long-running serve mode yet. A threat model with
-implemented controls and residual risks is in
-[docs/ARCHITECTURE.md#threat-model](ARCHITECTURE.md#threat-model).
-Deployment details: [docs/ARCHITECTURE.md#deployment-artifacts](ARCHITECTURE.md#deployment-artifacts).
-
-### Playbook registry
-
-`agent-playbook` implements an immutable, versioned, Ed25519-signed playbook
-registry: content hashing, trusted publishers, registered typed operations only,
-risk/approval consistency, bounded timeout and output, and capability-checked
-selection with an exact parameter hash. It is tested (5 tests) and is consulted by
-`ControlPlane::submit` when a registry is configured; the control API does not
-construct one yet. Details:
-[docs/ARCHITECTURE.md#playbook-registry](ARCHITECTURE.md#playbook-registry).
-
-### Java operations REST facade
-
-`services/operations-service` is a Java 21 JDK `HttpServer` facade with a
-versioned `/api/v1` contract for operations, jobs, approvals, policies,
-playbooks, and audit. Policy is deterministic and versioned (R0 allow, R4 deny,
-R1–R3 approval). Approval requires a distinct human approver and the exact
-request digest; self-approval and stale digests are rejected. Jobs are
-idempotent by intent, audit is tenant-scoped, and `V3__create_operations.sql`
-defines normalized MySQL tables; `JdbcOperationsRepository` writes a job, its
-audit events, and its outbox event in one transaction when `OPS_DB_URL` is
-configured. `OutboxRelay` publishes committed rows to Kafka at least once,
-marking a row only after the broker acknowledgement. `OutboxConsumer` processes
-a bounded batch, retries up to a bound, dead-letters permanent failures, and
-commits offsets only after each record is handled; the guarantee is
-at-least-once with process-local deduplication.
-`mvn -q test` ran **216 Java tests with 0 failures and 0 errors**: six loopback
-HTTP tests and five processor tests, plus four JDBC and two Kafka tests that
-are opt-in. With local MySQL
-8.0.40 and Kafka 3.9.0 containers all six passed, including at-least-once
-replay, a real broker round trip, and consumer dead-lettering with committed
-offsets.
-Details: [docs/ARCHITECTURE.md#java-operations-rest-facade](ARCHITECTURE.md#java-operations-rest-facade).
-
-### AI investigation workflow
-
-`ai_analyst.workflow` implements the explicit state graph from incident
-creation through post-execution verification. It has typed evidence, bounded
-diagnostic hops, policy/approval/grant/execution ports, separation of duties,
-prompt-injection filtering of untrusted tool output, and redacted trace events.
-A command result alone never resolves an incident. Current offline suite:
-149 passed (including local trace export and the operations investigation
-endpoint).
-
-Details: [docs/ARCHITECTURE.md#ai-investigation-workflow](ARCHITECTURE.md#ai-investigation-workflow).
-
-### Operator workflow
-
-`apps/ops-console` provides bounded commands for pending jobs, dispatch plans,
-job inspection, and explicit reconciliation. The token comes from
-`CONTROL_API_TOKEN`, results are redacted, and there is no requeue command.
-Details: [docs/ARCHITECTURE.md#operator-workflow](ARCHITECTURE.md#operator-workflow).
-
-### R4 — bounded, redacted telemetry
-
-Implemented and tested:
-
-- `agent-observability::Recorder` with a bounded ring, redacted fields,
-  per-category/outcome counters, and JSON Lines export;
-- MCP gateway telemetry records only tool name, duration, and result code —
-  never tool arguments or results;
-- deterministic 200-event synthetic load, ring bounds, exact counters, and
-  oversized-input handling.
-
-Not implemented: OpenTelemetry/OTLP, Langfuse, durable logs, external
-exporters, distributed trace context, sampling, per-tenant telemetry isolation,
-benchmarks, crash injection, or long-running load tests.
-
-Details: [docs/ARCHITECTURE.md#r4-observability](ARCHITECTURE.md#r4-observability).
-
-### R2c — certificate identity binding
+#### R2c — certificate identity binding
 
 The transport now checks the verified client certificate's tenant, host, and
 agent against the enrolled session identity before registering the stream. A
 certificate for a different agent is denied with `certificate_binding_mismatch`,
 and a non-client certificate use is denied at gRPC Open.
 
-### R3 — MCP remote-operation gateway
-
-Implemented and tested:
-
-- allowlisted JSON-RPC tools for evaluate, submit, prepare-dispatch, dispatch,
-  get-job, reconcile, record-result, and cancel;
-- bearer token and tenant fixed at construction, with tenant override rejected;
-- approvals accepted only as externally signed JSON, never minted by the
-  gateway;
-- results pass through text/JSON redaction before reaching MCP content;
-- an end-to-end submit → dispatch → get → reconcile flow over the authenticated
-  API on loopback.
-
-Not implemented:
-
-- full MCP stdio framing, resources, prompts, or sampling;
-- a deployed MCP service, operator UI, hosted model, or audit sink;
-- per-caller rate limits or budgets.
-
-Details: [docs/ARCHITECTURE.md#r3-mcp-remote-operations](ARCHITECTURE.md#r3-mcp-remote-operations).
-
-### R2b — durable certificate records and revocation enforcement
-
-Implemented and tested:
-
-- `CertificateStore`: append-only, fsynced JSON Lines metadata with exclusive
-  lock, replay validation, torn-tail truncation, and corrupt-line fail-closed;
-- `CertificateAuthority::with_store` replays records, and issue/rotate/revoke
-  persist before updating memory;
-- `verify_der` rejects unknown, fingerprint-mismatched, revoked, and expired
-  DER certificates with stable codes;
-- `TransportService::with_certificate_authority` enforces the check at gRPC
-  `Open` before a stream is created.
-
-Not implemented:
-
-- CA private-key custody, loading a CA with its store in one step, ACME/EST,
-  renewal scheduling, certificate-to-agent identity binding;
-- CRL/OCSP consumption by external peers or the rustls verifier;
-- end-to-end TLS-1.3-only enforcement in `agent-transport`.
-
-Details: [docs/ARCHITECTURE.md#r2b-durable-certificates-crl](ARCHITECTURE.md#r2b-durable-certificates-crl).
-
-### R2 — certificate lifecycle, helper boundary, and redaction
+#### R2 — certificate lifecycle, helper boundary, and redaction
 
 Implemented and tested:
 
@@ -467,10 +413,12 @@ Implemented and tested:
 
 Not implemented or not verified:
 
-- durable certificate records, CA key custody, EST/ACME, CRL/OCSP enforcement
-  in the live transport, or certificate-to-agent identity binding;
-- a real root/setuid helper, privilege separation, sandbox profile, socket
-  activation, or durable helper audit sink;
+- CA key custody, EST/ACME, CRL/OCSP enforcement in the rustls verifier or
+  by external peers, or end-to-end TLS-1.3-only pinning (R2b added durable
+  certificate metadata and Open-time revocation checks; R2c bound the client
+  certificate to the enrolled identity);
+- a real root/setuid helper, verified privilege separation, sandbox profile, or
+  socket activation (the helper audit can now be persisted to a durable sink);
 - TLS-1.3-only enforcement in the actual `agent-transport` configuration;
 - redaction in exported telemetry, entropy detection, or fuzzing;
 - a deployed MCP service or approval authority (R3 gateway exists as a local
@@ -479,6 +427,31 @@ Not implemented or not verified:
   load/failure tests; R4 provides a bounded local recorder only.
 
 Details: [docs/ARCHITECTURE.md#r2-certificates-helper-redaction](ARCHITECTURE.md#r2-certificates-helper-redaction).
+
+#### R4 — bounded, redacted telemetry
+
+Implemented and tested:
+
+- `agent-observability::Recorder` with a bounded ring, redacted fields,
+  per-category/outcome counters, and JSON Lines export;
+- MCP gateway telemetry records only tool name, duration, and result code —
+  never tool arguments or results;
+- deterministic 200-event synthetic load, ring bounds, exact counters, and
+  oversized-input handling.
+
+Not implemented: OpenTelemetry/OTLP, Langfuse, durable logs, external
+exporters, distributed trace context, sampling, per-tenant telemetry isolation,
+benchmarks, crash injection, or long-running load tests.
+
+Details: [docs/ARCHITECTURE.md#r4-observability](ARCHITECTURE.md#r4-observability).
+
+#### Deployment artifacts
+
+Systemd unit templates for the unprivileged agent, the privileged helper, and
+its socket are under `remote-agent/deploy/systemd/`. They pass
+`systemd-analyze verify` syntax checking but are **not installed or runtime
+tested**. Details:
+[docs/ARCHITECTURE.md#deployment-artifacts](ARCHITECTURE.md#deployment-artifacts).
 
 ### Explicitly not measured
 

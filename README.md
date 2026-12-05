@@ -63,7 +63,10 @@ telemetry exporters. The earlier Rust LSM engine work is deferred.
 
 ## Current status
 
-### R1c–R1h/R2b/R3/R4 authorization, session resume, authorized wire grants, control API (current)
+### R1c–R1h/R2b–R2c/R3/R4 authorization, session resume, authorized wire grants, control API (current)
+
+Architecture notes are organized by plane (control, data, intelligence,
+execution) in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 The current workspace was verified on 2026-12-05 with Rust 1.99.0 and Cargo
 1.99.0. It uses local temporary files, loopback TLS, and a local Unix socket; no
