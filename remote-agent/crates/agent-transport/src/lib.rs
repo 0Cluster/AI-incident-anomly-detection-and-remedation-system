@@ -422,6 +422,18 @@ impl TransportService {
         Ok(sessions.len())
     }
 
+    /// Connected session IDs, sorted for determinism.
+    pub fn connected_session_ids(&self) -> Result<Vec<String>, TransportError> {
+        let sessions = self
+            .inner
+            .sessions
+            .lock()
+            .map_err(|_| TransportError::Poisoned)?;
+        let mut ids: Vec<String> = sessions.keys().cloned().collect();
+        ids.sort();
+        Ok(ids)
+    }
+
     /// Mark an accepted assignment as running on the agent side. A future
     /// executor calls this immediately before invoking the operation.
     pub fn mark_running(
@@ -885,17 +897,43 @@ impl TransportService {
                     ResultStatus::try_from(result.status).unwrap_or(ResultStatus::Unspecified);
                 let error_code =
                     (!result.error_code.is_empty()).then_some(result.error_code.as_str());
-                let outcome = {
+                let now_ms = now_unix_ms();
+                let (outcome, tenant) = {
                     let mut session = session.lock().ok()?;
+                    let tenant = session.tenant_id().to_owned();
                     let mut journal = self.inner.journal.lock().ok()?;
-                    session.record_result(
-                        &result.job_id,
-                        status,
-                        error_code,
-                        &mut journal,
-                        now_unix_ms(),
+                    // A result is the first proof the agent ran the job. If the
+                    // server never observed a start, record it before the
+                    // terminal transition rather than rejecting a real result.
+                    if journal
+                        .get(&result.job_id)
+                        .is_some_and(|record| record.state == JobState::Assigned)
+                    {
+                        let _ = session.mark_running(&result.job_id, &mut journal, now_ms);
+                    }
+                    (
+                        session.record_result(
+                            &result.job_id,
+                            status,
+                            error_code,
+                            &mut journal,
+                            now_ms,
+                        ),
+                        tenant,
                     )
                 };
+                // Mirror an accepted agent result into the durable control
+                // store so the control-plane lifecycle is not journal-only.
+                // A store failure is reported but cannot rewrite the agent's
+                // local result.
+                if outcome.is_ok()
+                    && let Ok(mut authority) = self.inner.authority.lock()
+                    && let EnrollmentSource::Durable(store) = &mut *authority
+                    && let Err(error) =
+                        store.record_result(&tenant, &result.job_id, status, error_code, now_ms)
+                {
+                    return Some(server_error(error.code(), &result.job_id));
+                }
                 Some(match outcome {
                     Ok(ack) => server_message(server_message::Body::ResultAck(ack)),
                     Err(error) => server_error(error.code(), &result.job_id),

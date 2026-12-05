@@ -31,6 +31,8 @@ testable pieces:
 18. An allowlisted MCP stdio gateway over the authenticated control API.
 19. Bounded, redacted telemetry with counters and JSON Lines export.
 20. An immutable, signed, versioned playbook registry.
+21. An agent-side execution loop that consumes assignments through the gate and
+    reports bounded results.
 
 It is **not** a deployable remote agent or control plane. The transport is a
 library with a loopback integration test; it is not started by the CLI. There is
@@ -393,6 +395,14 @@ state ordering, `DispatchFailurePolicy`, and reconciliation. Both
 RPC call it. Neither retries or requeues. The API requires an attached transport
 for `Dispatch`.
 
+### Agent execution loop
+
+`agent-runner` connects over mTLS, verifies each assignment's grant against the
+session binding, executes it through the bounded runtime, and reports a typed
+JSON result. The transport mirrors accepted results into the durable control
+store. It is a library loop, not a daemon: no reconnect, heartbeat, or
+cancellation handling yet.
+
 ### Playbook registry
 
 `agent-playbook` verifies Ed25519-signed, content-hashed playbooks from trusted
@@ -515,10 +525,11 @@ cargo run -q -p node-agent -- \
   --pretty
 ```
 
-Full workspace suite: **219 passed, 0 failed** (authorization 17, contracts 7,
+Full workspace suite: **220 passed, 0 failed** (authorization 17, contracts 7,
 control 27, control-api 8, control-plane 7, core 10, diagnostics 8, dispatch 2,
 enrollment 10, gate 14, helper 7, journal 15, mcp 4, observability 3, outbox 4,
-pki 7, policy 6, protocol 4, redaction 10, session 20, transport 16, CLI 5, ops-console 3, playbook 5).
+pki 7, policy 6, protocol 4, redaction 10, session 20, transport 16, CLI 5,
+ops-console 3, playbook 5, runner 1).
 
 Unknown operation and extra-argument behavior:
 

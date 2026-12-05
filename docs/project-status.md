@@ -59,7 +59,7 @@ Observed:
 ```text
 cargo fmt --check: PASS
 cargo clippy -D warnings: PASS
-cargo test --workspace: 219 passed, 0 failed
+cargo test --workspace: 220 passed, 0 failed
 ```
 
 Test groups:
@@ -89,6 +89,7 @@ transport 16
 CLI 5
 ops-console 3
 playbook 5
+runner 1
 ```
 
 ### R1c — authorization, grants, and outbox
@@ -221,6 +222,16 @@ Not implemented:
 - a reconciliation UI or operator workflow.
 
 Details: [docs/architecture/r1f-control-api-reconciliation.md](docs/architecture/r1f-control-api-reconciliation.md).
+
+### Agent execution loop
+
+`agent-runner` connects over mTLS, receives assignments, verifies each grant
+against the session binding, executes through the bounded local runtime, and
+reports a typed result. The transport mirrors accepted results into the durable
+control store. One loopback test covers store → dispatch → wire → gate →
+execution → result → journal + control state. It is not a daemon: no reconnect
+loop, heartbeat sender, or cancellation handling exists yet.
+Details: [docs/architecture/agent-execution-loop.md](docs/architecture/agent-execution-loop.md).
 
 ### Assignment execution loop slice
 
