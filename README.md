@@ -121,7 +121,7 @@ Explicitly **NOT IMPLEMENTED OR NOT VERIFIED** in the current increment:
   policy/approval/grant/execution boundaries, untrusted tool-output filtering,
   and redacted traces. A successful command is not resolution; separate
   verification evidence is required.
-- `mvn -q test`: **210 Java tests, 0 failures, 0 errors** (4 MySQL and 1 Kafka integration tests skipped unless opt-in flags are set).
+- `mvn -q test`: **216 Java tests, 0 failures, 0 errors** (4 MySQL and 2 Kafka integration tests skipped unless opt-in flags are set).
 - `uv run pytest -q -m 'not integration'`: **149 passed, 4 deselected**
   (including 15 new workflow tests).
 - These adapters are fixtures: no hosted LLM, Qdrant, Kafka, MySQL, or root

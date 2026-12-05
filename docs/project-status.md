@@ -320,8 +320,9 @@ defines normalized MySQL tables; `JdbcOperationsRepository` writes a job, its
 audit events, and its outbox event in one transaction when `OPS_DB_URL` is
 configured. `OutboxRelay` publishes committed rows to Kafka at least once,
 marking a row only after the broker acknowledgement.
-`mvn -q test` ran **210 Java tests with 0 failures and 0 errors**: six loopback
-HTTP tests, plus four JDBC and one Kafka test that are opt-in. With local MySQL
+`mvn -q test` ran **216 Java tests with 0 failures and 0 errors**: six loopback
+HTTP tests and five processor tests, plus four JDBC and two Kafka tests that
+are opt-in. With local MySQL
 8.0.40 and Kafka 3.9.0 containers all five passed, including at-least-once
 replay and a real broker round trip.
 Details: [docs/architecture/java-operations-rest-facade.md](docs/architecture/java-operations-rest-facade.md).

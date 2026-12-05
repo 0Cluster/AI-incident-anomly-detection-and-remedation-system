@@ -99,28 +99,43 @@ retries within one session but does not make the database mark and broker ack
 atomic. There is no consumer, retry/DLQ policy, or scheduling loop in this
 increment.
 
-## 6. Tests
+## 6. Outbox consumer
+
+`OutboxProcessor` handles one message with a bounded retry policy (1–5
+attempts, 0–5 s backoff) and a process-local dedupe cache keyed by the stable
+outbox id. A permanent failure is dead-lettered; if the dead-letter publish
+fails the record is not acknowledged. `OutboxConsumer` polls one bounded batch,
+processes it, and commits offsets only after each record is handled or
+dead-lettered. It seeks back and stops on a delivery failure.
+
+The guarantee is at-least-once: the dedupe cache does not survive a restart, so
+a duplicate is possible after a crash. There is no transactional
+consume-process-produce and no exactly-once claim.
+
+## 7. Tests
 
 ```bash
 mvn -q test
 ```
 
-Full Java reactor: **210 tests, 0 failures, 0 errors** (22 skipped by default:
-17 historical ingestion integration tests, 4 MySQL/JDBC tests, and 1 Kafka
-test). The operations service contributes six loopback HTTP tests. With local
+Full Java reactor: **216 tests, 0 failures, 0 errors** (23 opt-in/skipped by
+default: 17 historical ingestion integration tests, 4 MySQL/JDBC tests, and 2
+Kafka tests). The operations service contributes six loopback HTTP tests. With local
 MySQL 8.0.40 and Kafka 3.9.0 containers and the opt-in flags set:
 
 - 4 JDBC tests passed: job/outbox/audit rows commit together, intent
   resubmission is idempotent across reconnect, approval is durable and
   digest-bound with separation of duties enforced after reload, the relay
   publishes in order and marks rows, and a failed mark replays at least once;
-- 1 Kafka test passed: a message published by the real producer was consumed
-  back from the broker with the same key and payload.
+- 2 Kafka tests passed: a message published by the real producer was consumed
+  back from the broker with the same key and payload; and the bounded consumer
+  handled one record, dead-lettered a permanently failing one, and committed
+  offsets so nothing was redelivered.
 
 The relay-plus-Kafka composition is covered by two separate tests (relay with a
 recording publisher, Kafka publisher round trip), not one end-to-end test.
 
-## 7. Remaining work
+## 8. Remaining work
 
 - Derive tenant and operator identity from authenticated credentials.
 - Replace opaque grant references with signed grants from a protected authority.
