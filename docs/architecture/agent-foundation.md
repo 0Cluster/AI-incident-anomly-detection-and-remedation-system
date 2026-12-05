@@ -125,9 +125,10 @@ targets remain targets, not guarantees.
 
 ## 9. Known limitations
 
-- `serve` reconnects but has no heartbeat sender on the agent side; the server
-  session drives heartbeats. The serve path is tested for one session; a
-  long-running reconnect storm is not.
+- `serve` now sends heartbeats at the cadence returned by `ServerHello` and
+  counts acknowledgements; the loopback runner test asserts at least one ack.
+  The serve path is tested for one session; a long-running reconnect storm is
+  not.
 - The grant verifier is recreated per connection, so replay memory does not
   survive a reconnect (grants are short-lived and single-use).
 - Certificate rotation, agent updates, and fleet coordination are later phases.

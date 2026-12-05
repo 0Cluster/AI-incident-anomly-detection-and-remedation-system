@@ -10,6 +10,7 @@ automatic reconnect, or background service in this increment.
 ```text
 connect over mTLS
   -> send AgentHello (single-use enrollment token)
+  -> start bounded heartbeat task at the server-advertised cadence
   -> receive ServerHello (session binding)
   -> for each JobAssignment:
        verify grant against the session binding (agent-gate)
@@ -68,8 +69,8 @@ Full workspace: **220 passed, 0 failed** (`cargo fmt` and
 
 ## 5. Remaining risks
 
-- No automatic reconnect loop, heartbeat sender, or graceful drain in the
-  runner; a supervisor must restart it.
+- No automatic reconnect loop or graceful drain in the runner; a supervisor
+  must restart it. Heartbeats are sent while a session is active.
 - The runner is sequential: one assignment at a time, no concurrent job
   execution or backpressure tuning beyond the bounded channel.
 - There is no cancellation handling: a server cancellation is ignored while a

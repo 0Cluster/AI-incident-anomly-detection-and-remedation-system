@@ -96,6 +96,7 @@ pub struct RunnerSummary {
     pub session_id: String,
     pub assignments_executed: usize,
     pub results_accepted: usize,
+    pub heartbeats_acknowledged: u64,
 }
 
 /// One bounded agent session.
@@ -172,6 +173,36 @@ impl AgentRunner {
             hello.environment.clone(),
         ));
 
+        // The server sends the heartbeat cadence in ServerHello. Send
+        // heartbeats from a bounded background task until the stream ends.
+        let heartbeat_task = if hello.heartbeat_interval_ms > 0 {
+            let sender = sender.clone();
+            let session_id = hello.session_id.clone();
+            let interval = std::time::Duration::from_millis(hello.heartbeat_interval_ms);
+            Some(tokio::spawn(async move {
+                let mut sequence = 0u64;
+                loop {
+                    tokio::time::sleep(interval).await;
+                    sequence += 1;
+                    let message = AgentMessage {
+                        protocol_version: PROTOCOL_VERSION,
+                        body: Some(agent_message::Body::Heartbeat(
+                            agent_contracts::v1::Heartbeat {
+                                session_id: session_id.clone(),
+                                sequence,
+                                sent_at_unix_ms: now_unix_ms(),
+                            },
+                        )),
+                    };
+                    if sender.send(message).await.is_err() {
+                        break;
+                    }
+                }
+            }))
+        } else {
+            None
+        };
+        let mut heartbeats_acknowledged = 0u64;
         let mut assignments_executed = 0usize;
         let mut results_accepted = 0usize;
         while results_accepted < max_results {
@@ -224,11 +255,14 @@ impl AgentRunner {
                         error.code, error.message
                     )));
                 }
-                Some(
-                    server_message::Body::HeartbeatAck(_) | server_message::Body::Cancellation(_),
-                )
-                | None => {}
+                Some(server_message::Body::HeartbeatAck(_)) => {
+                    heartbeats_acknowledged += 1;
+                }
+                Some(server_message::Body::Cancellation(_)) | None => {}
             }
+        }
+        if let Some(task) = heartbeat_task {
+            task.abort();
         }
         if results_accepted < max_results {
             return Err(RunnerError::Incomplete(results_accepted));
@@ -237,6 +271,7 @@ impl AgentRunner {
             session_id: self.session_id.unwrap_or_default(),
             assignments_executed,
             results_accepted,
+            heartbeats_acknowledged,
         })
     }
 }
@@ -434,7 +469,12 @@ mod tests {
 
         let journal = Journal::open(directory.join("journal.jsonl")).expect("journal");
         let service = TransportService::with_control_store(store, journal)
-            .require_authorization(GrantVerifier::new(trusted.clone()));
+            .require_authorization(GrantVerifier::new(trusted.clone()))
+            .with_session_config(agent_session::SessionConfig {
+                heartbeat_interval_ms: 20,
+                ..Default::default()
+            })
+            .expect("session config");
 
         let pki = TestPki::generate();
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
@@ -506,6 +546,8 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         let session_id = session_id.expect("session connected");
+        // Let the agent send at least one heartbeat before the assignment.
+        tokio::time::sleep(Duration::from_millis(100)).await;
 
         let outcomes = service
             .dispatch_pending_authorized("tenant-a", &session_id, now_unix_ms())
@@ -525,6 +567,10 @@ mod tests {
             .expect("run");
         assert_eq!(summary.results_accepted, 1);
         assert_eq!(summary.assignments_executed, 1);
+        assert!(
+            summary.heartbeats_acknowledged >= 1,
+            "expected a heartbeat ack, got {summary:?}"
+        );
         assert_eq!(summary.session_id, session_id);
 
         // Both the agent journal and the durable control store recorded the

@@ -293,6 +293,7 @@ struct Inner {
     authorization: Mutex<Option<GrantVerifier>>,
     dispatch_policy: Mutex<DispatchFailurePolicy>,
     certificate_authority: Mutex<Option<Arc<Mutex<CertificateAuthority>>>>,
+    session_config: Mutex<SessionConfig>,
 }
 
 /// Cloneable gRPC service and control-side handle.
@@ -322,6 +323,7 @@ impl TransportService {
                 authorization: Mutex::new(None),
                 dispatch_policy: Mutex::new(DispatchFailurePolicy::default()),
                 certificate_authority: Mutex::new(None),
+                session_config: Mutex::new(SessionConfig::default()),
             }),
         }
     }
@@ -347,6 +349,16 @@ impl TransportService {
             *current = Some(Arc::new(Mutex::new(authority)));
         }
         self
+    }
+
+    /// Override the server-side session parameters. Primarily a deterministic
+    /// test seam; the defaults are used in production.
+    pub fn with_session_config(self, config: SessionConfig) -> Result<Self, SessionError> {
+        config.validate()?;
+        if let Ok(mut current) = self.inner.session_config.lock() {
+            *current = config;
+        }
+        Ok(self)
     }
 
     /// Choose how a failed send is reflected in durable job state.
@@ -676,6 +688,14 @@ impl TransportService {
         self.with_control_store_mut(|store| store.reconciliations(tenant_id, job_id).to_vec())
     }
 
+    fn session_config(&self) -> SessionConfig {
+        self.inner
+            .session_config
+            .lock()
+            .map(|config| *config)
+            .unwrap_or_default()
+    }
+
     /// The binding of a connected session, read without performing any I/O.
     fn session_identity(
         &self,
@@ -741,7 +761,7 @@ impl TransportService {
                         first.protocol_version,
                         &hello,
                         &mut *authority,
-                        SessionConfig::default(),
+                        self.session_config(),
                         now_ms,
                     );
                     match session {
@@ -772,7 +792,7 @@ impl TransportService {
                         first.protocol_version,
                         &resume,
                         &mut *authority,
-                        SessionConfig::default(),
+                        self.session_config(),
                         now_ms,
                     );
                     Some(session.map_err(TransportError::from))
