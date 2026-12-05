@@ -36,7 +36,10 @@ use agent_contracts::{
     AgentMessage, JobAssignment, MAX_MESSAGE_BYTES, PROTOCOL_VERSION, ResultStatus, ServerError,
     ServerHello, ServerMessage,
 };
-use agent_enrollment::{EnrollmentAuthority, IssuedToken};
+use agent_control::ControlStore;
+use agent_enrollment::{
+    EnrollmentAuthority, EnrollmentBinding, EnrollmentConsumer, EnrollmentError, EnrollmentIdentity,
+};
 use agent_journal::{JobState, Journal};
 use agent_session::{AgentSession, AssignmentOutcome, SessionConfig, SessionError};
 use tokio::sync::mpsc;
@@ -50,6 +53,122 @@ pub use agent_contracts::v1::agent_transport_server::AgentTransportServer as Ser
 pub type BoxStream<T> = Pin<Box<dyn Stream<Item = Result<T, Status>> + Send + 'static>>;
 
 const SESSION_CHANNEL_CAPACITY: usize = 32;
+
+/// A once-returned enrollment secret plus the persisted hash. The transport does
+/// not care which authority produced it.
+pub struct PublishedEnrollment {
+    secret: String,
+    token_hash: String,
+}
+
+impl std::fmt::Debug for PublishedEnrollment {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("PublishedEnrollment")
+            .field("token_hash", &self.token_hash)
+            .field("secret", &"<redacted>")
+            .finish()
+    }
+}
+
+impl PublishedEnrollment {
+    pub fn expose_secret(&self) -> &str {
+        &self.secret
+    }
+
+    pub fn token_hash(&self) -> &str {
+        &self.token_hash
+    }
+}
+
+/// Where enrollment grants live. `Memory` is the Day 15 authority and loses
+/// state on restart. `Durable` is the R1a/R1b control store and survives a
+/// restart. Both use the same single-use semantics.
+pub enum EnrollmentSource {
+    Memory(EnrollmentAuthority),
+    Durable(ControlStore),
+}
+
+impl EnrollmentSource {
+    pub fn is_durable(&self) -> bool {
+        matches!(self, Self::Durable(_))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn issue(
+        &mut self,
+        tenant_id: &str,
+        host_id: &str,
+        environment: &str,
+        agent_id: &str,
+        capabilities: std::collections::BTreeSet<String>,
+        ttl_ms: u64,
+        now_ms: u64,
+    ) -> Result<PublishedEnrollment, EnrollmentError> {
+        match self {
+            Self::Memory(authority) => {
+                let issued = authority.issue(
+                    tenant_id,
+                    host_id,
+                    environment,
+                    capabilities,
+                    ttl_ms,
+                    now_ms,
+                )?;
+                Ok(PublishedEnrollment {
+                    secret: issued.expose_secret().to_owned(),
+                    token_hash: issued.token_hash().to_owned(),
+                })
+            }
+            Self::Durable(store) => {
+                let issued = store
+                    .issue_enrollment(tenant_id, host_id, agent_id, capabilities, ttl_ms, now_ms)
+                    .map_err(|error| match error {
+                        agent_control::ControlError::NotFound { kind, .. } => {
+                            EnrollmentError::InvalidField(match kind {
+                                "agent" => "agent_id",
+                                "host" => "host_id",
+                                _ => "binding",
+                            })
+                        }
+                        agent_control::ControlError::InvalidField(field) => {
+                            EnrollmentError::InvalidField(field)
+                        }
+                        agent_control::ControlError::InvalidOperation(_) => {
+                            EnrollmentError::InvalidField("capabilities")
+                        }
+                        agent_control::ControlError::InvalidPublicKey => {
+                            EnrollmentError::InvalidField("public_key")
+                        }
+                        _ => EnrollmentError::Unavailable,
+                    })?;
+                Ok(PublishedEnrollment {
+                    secret: issued.expose_secret().to_owned(),
+                    token_hash: issued.token_hash().to_owned(),
+                })
+            }
+        }
+    }
+}
+
+impl EnrollmentConsumer for EnrollmentSource {
+    fn consume(
+        &mut self,
+        token: &str,
+        binding: &EnrollmentBinding,
+        session_id: &str,
+        now_ms: u64,
+    ) -> Result<EnrollmentIdentity, EnrollmentError> {
+        match self {
+            Self::Memory(authority) => {
+                EnrollmentConsumer::consume(authority, token, binding, session_id, now_ms)
+            }
+            Self::Durable(store) => {
+                EnrollmentConsumer::consume(store, token, binding, session_id, now_ms)
+            }
+        }
+    }
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum TransportError {
@@ -86,7 +205,7 @@ struct SessionHandle {
 }
 
 struct Inner {
-    authority: Mutex<EnrollmentAuthority>,
+    authority: Mutex<EnrollmentSource>,
     journal: Mutex<Journal>,
     sessions: Mutex<HashMap<String, SessionHandle>>,
 }
@@ -98,35 +217,60 @@ pub struct TransportService {
 }
 
 impl TransportService {
+    /// Build a service over the in-memory Day 15 enrollment authority.
     pub fn new(authority: EnrollmentAuthority, journal: Journal) -> Self {
+        Self::with_enrollment_source(EnrollmentSource::Memory(authority), journal)
+    }
+
+    /// Build a service over the durable R1a control store. The host and agent
+    /// must be registered there before enrollment can be issued.
+    pub fn with_control_store(store: ControlStore, journal: Journal) -> Self {
+        Self::with_enrollment_source(EnrollmentSource::Durable(store), journal)
+    }
+
+    fn with_enrollment_source(source: EnrollmentSource, journal: Journal) -> Self {
         Self {
             inner: Arc::new(Inner {
-                authority: Mutex::new(authority),
+                authority: Mutex::new(source),
                 journal: Mutex::new(journal),
                 sessions: Mutex::new(HashMap::new()),
             }),
         }
     }
 
+    pub fn enrollment_is_durable(&self) -> bool {
+        self.inner
+            .authority
+            .lock()
+            .map(|authority| authority.is_durable())
+            .unwrap_or(false)
+    }
+
     /// Issue an enrollment token. The plaintext secret is returned once.
+    ///
+    /// With the durable source this requires the agent to already be
+    /// registered on the host, and it persists only the token hash.
+    #[allow(clippy::too_many_arguments)]
     pub fn issue_enrollment(
         &self,
         tenant_id: impl Into<String>,
         host_id: impl Into<String>,
         environment: impl Into<String>,
+        agent_id: impl Into<String>,
         capabilities: std::collections::BTreeSet<String>,
         ttl_ms: u64,
         now_ms: u64,
-    ) -> Result<IssuedToken, TransportError> {
+    ) -> Result<PublishedEnrollment, TransportError> {
         let mut authority = self
             .inner
             .authority
             .lock()
             .map_err(|_| TransportError::Poisoned)?;
         Ok(authority.issue(
-            tenant_id,
-            host_id,
-            environment,
+            &tenant_id.into(),
+            &host_id.into(),
+            &environment.into(),
+            &agent_id.into(),
             capabilities,
             ttl_ms,
             now_ms,
@@ -253,7 +397,7 @@ impl TransportService {
             Ok(mut authority) => Some(AgentSession::establish(
                 first.protocol_version,
                 &hello,
-                &mut authority,
+                &mut *authority,
                 SessionConfig::default(),
                 now_unix_ms(),
             )),
@@ -592,6 +736,53 @@ mod tests {
         }
     }
 
+    async fn start_durable_server(label: &str) -> (TestServer, std::path::PathBuf) {
+        let directory = std::env::temp_dir().join(format!(
+            "agent-transport-durable-{label}-{}-{}",
+            std::process::id(),
+            now_unix_ms()
+        ));
+        std::fs::create_dir_all(&directory).expect("temp dir");
+        let control_path = directory.join("control.jsonl");
+        let mut store = ControlStore::open(&control_path).expect("control store");
+        store
+            .register_host("tenant-a", "host-1", "prod", now_unix_ms())
+            .expect("host");
+        store
+            .register_agent(
+                "tenant-a",
+                "host-1",
+                "agent-1",
+                "a".repeat(64),
+                now_unix_ms() + 1,
+            )
+            .expect("agent");
+        let journal = Journal::open(directory.join("journal.jsonl")).expect("journal");
+        let service = TransportService::with_control_store(store, journal);
+        let pki = TestPki::generate();
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let address = listener.local_addr().expect("addr");
+        let tls = server_tls_config(&pki.server_cert_pem, &pki.server_key_pem, &pki.ca_pem);
+        let router = tonic::transport::Server::builder()
+            .tls_config(tls)
+            .expect("tls")
+            .add_service(server(service.clone()));
+        let handle = tokio::spawn(async move {
+            let _ = router
+                .serve_with_incoming(TcpListenerStream::new(listener))
+                .await;
+        });
+        (
+            TestServer {
+                address,
+                service,
+                pki,
+                handle,
+            },
+            control_path,
+        )
+    }
+
     fn capabilities(values: &[&str]) -> BTreeSet<String> {
         values.iter().map(|value| (*value).to_owned()).collect()
     }
@@ -687,6 +878,7 @@ mod tests {
                 "tenant-a",
                 "host-1",
                 "prod",
+                "agent-1",
                 capabilities(&["host.uptime.inspect"]),
                 MIN_TTL_MS,
                 now_unix_ms(),
@@ -784,6 +976,7 @@ mod tests {
                 "tenant-a",
                 "host-1",
                 "prod",
+                "agent-1",
                 capabilities(&["host.uptime.inspect"]),
                 MIN_TTL_MS,
                 now_unix_ms(),
@@ -850,6 +1043,7 @@ mod tests {
                 "tenant-a",
                 "host-1",
                 "prod",
+                "agent-1",
                 capabilities(&["host.uptime.inspect"]),
                 MIN_TTL_MS,
                 now_unix_ms(),
@@ -861,5 +1055,77 @@ mod tests {
 
         let (_client, _sender, _stream, second) = connect(&server, issued.expose_secret()).await;
         assert_eq!(second.denial_code, "enrollment_already_consumed");
+    }
+
+    #[test]
+    fn published_enrollment_debug_redacts_the_secret() {
+        let published = PublishedEnrollment {
+            secret: "enr_secret_must_not_appear".to_owned(),
+            token_hash: "a".repeat(64),
+        };
+        let rendered = format!("{published:?}");
+        assert!(!rendered.contains("enr_secret_must_not_appear"));
+        assert!(rendered.contains("<redacted>"));
+    }
+
+    #[tokio::test]
+    async fn durable_enrollment_is_hashed_and_single_use_over_the_wire() {
+        let (server, control_path) = start_durable_server("durable").await;
+        assert!(server.service.enrollment_is_durable());
+
+        let issued = server
+            .service
+            .issue_enrollment(
+                "tenant-a",
+                "host-1",
+                "prod",
+                "agent-1",
+                capabilities(&["host.uptime.inspect"]),
+                MIN_TTL_MS,
+                now_unix_ms(),
+            )
+            .expect("issue");
+        let secret = issued.expose_secret().to_owned();
+        let token_hash = issued.token_hash().to_owned();
+
+        let raw = std::fs::read_to_string(&control_path).expect("read control log");
+        assert!(raw.contains(&token_hash));
+        assert!(!raw.contains(&secret));
+        assert!(!raw.contains("enr_"));
+
+        let (_client, _sender, _stream, hello) = connect(&server, &secret).await;
+        assert!(hello.denial_code.is_empty());
+        assert!(hello.session_id.starts_with("ses_"));
+        let session_id = hello.session_id.clone();
+
+        let (_client, _sender, _stream, second) = connect(&server, &secret).await;
+        assert_eq!(second.denial_code, "enrollment_already_consumed");
+
+        let raw = std::fs::read_to_string(&control_path).expect("read consumed log");
+        assert!(raw.contains(&token_hash));
+        assert!(raw.contains("\"type\":\"enrollment_consumed\""));
+        assert!(raw.contains(&format!("\"session_id\":\"{session_id}\"")));
+        assert!(!raw.contains(&secret));
+    }
+
+    #[tokio::test]
+    async fn durable_enrollment_requires_a_registered_agent() {
+        let (server, _control_path) = start_durable_server("durable-unknown").await;
+        let error = server
+            .service
+            .issue_enrollment(
+                "tenant-a",
+                "host-1",
+                "prod",
+                "agent-9",
+                capabilities(&["host.uptime.inspect"]),
+                MIN_TTL_MS,
+                now_unix_ms(),
+            )
+            .expect_err("unregistered agent");
+        assert!(matches!(
+            error,
+            TransportError::Enrollment(EnrollmentError::InvalidField("agent_id"))
+        ));
     }
 }

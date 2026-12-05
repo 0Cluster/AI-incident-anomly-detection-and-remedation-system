@@ -27,7 +27,8 @@ use std::path::{Path, PathBuf};
 
 use agent_contracts::{ResultStatus, validate_capabilities, validate_error_code, validate_id};
 use agent_enrollment::{
-    EnrollmentBinding, EnrollmentIdentity, MAX_TTL_MS, MIN_TTL_MS, TOKEN_CHARS, TOKEN_PREFIX,
+    EnrollmentBinding, EnrollmentConsumer, EnrollmentError, EnrollmentIdentity, MAX_TTL_MS,
+    MIN_TTL_MS, TOKEN_CHARS, TOKEN_PREFIX,
 };
 use agent_protocol::OperationId;
 use getrandom::fill;
@@ -267,6 +268,37 @@ impl ControlError {
             Self::InvalidParameterHash => "invalid_parameter_hash",
             Self::InvalidPublicKey => "invalid_public_key",
         }
+    }
+}
+
+/// Let the transport consume enrollment grants from this durable store instead
+/// of the in-memory authority. The session ID is persisted on the consumed
+/// grant, which is what a future session-resume design can audit against.
+impl EnrollmentConsumer for ControlStore {
+    fn consume(
+        &mut self,
+        token: &str,
+        binding: &EnrollmentBinding,
+        session_id: &str,
+        now_ms: u64,
+    ) -> Result<EnrollmentIdentity, EnrollmentError> {
+        self.consume_enrollment(token, binding, session_id, now_ms)
+            .map_err(map_control_error)
+    }
+}
+
+fn map_control_error(error: ControlError) -> EnrollmentError {
+    match error {
+        ControlError::EnrollmentUnknown => EnrollmentError::UnknownToken,
+        ControlError::EnrollmentConsumed => EnrollmentError::AlreadyConsumed,
+        ControlError::EnrollmentExpired => EnrollmentError::Expired,
+        ControlError::EnrollmentBindingMismatch => EnrollmentError::BindingMismatch,
+        ControlError::EnrollmentCapabilityNotGranted(capability) => {
+            EnrollmentError::CapabilityNotGranted(capability)
+        }
+        ControlError::InvalidField(field) => EnrollmentError::InvalidField(field),
+        ControlError::InvalidOperation(_) => EnrollmentError::InvalidField("capabilities"),
+        _ => EnrollmentError::Unavailable,
     }
 }
 

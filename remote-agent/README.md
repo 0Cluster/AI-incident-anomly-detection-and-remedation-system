@@ -1,7 +1,7 @@
 # Remote Agent Workspace
 
 This workspace is the Rust track of the remote infrastructure operations work.
-It is deliberately unprivileged. It currently contains four independently
+It is deliberately unprivileged. It currently contains five independently
 testable pieces:
 
 1. A typed R0 host-diagnostics core with a local allowlist.
@@ -9,12 +9,14 @@ testable pieces:
 3. A versioned mTLS gRPC transport with single-use enrollment and
    journal-wired sessions.
 4. A durable control-plane store for hosts, agents, enrollment hashes, and jobs.
+5. Durable enrollment consumption in the transport through that store.
 
 It is **not** a deployable remote agent or control plane. The transport is a
-library with a loopback integration test; it is not started by the CLI and is
-not wired to the control store. There is no certificate authority, durable
-session store, reconnection, privileged helper, central policy, approval,
-signed grant, outbox dispatcher, or audit layer.
+library with a loopback integration test; it is not started by the CLI. There is
+no certificate authority, durable session store, session resume/reconnection,
+privileged helper, central policy, approval, signed grant, outbox dispatcher, or
+audit layer. Job state in the transport is still journal-only, not control-store
+state.
 
 ## Current scope
 
@@ -44,15 +46,18 @@ Implemented:
 - A tenant-scoped control-plane store for host and agent registration,
   single-use enrollment hashes, durable job intent before dispatch, dispatch
   records, and terminal job state.
+- An `EnrollmentConsumer` boundary so the transport can consume enrollment
+  through the durable store instead of only the in-memory authority. The
+  consumed session ID is persisted with the grant.
 - Unit, journal, session, control, transport, and CLI tests. No live service,
   root privilege, hosted credential, or external network is required.
 
 Not implemented in this increment:
 
-- Transport integration with the control store; the transport still uses its
-  in-memory enrollment authority.
-- A deployed control-plane API, durable session store, session resume, or
-  reconnection.
+- Session persistence/resume; a transport restart still requires a new token.
+- Control-store job state in the transport; assignments remain journal-only,
+  so there is no unified job lifecycle yet.
+- A deployed control-plane API, durable session store, or reconnection.
 - Certificate issuance, rotation, revocation, and TLS-1.3-only pinning.
 - Central policy, approval binding, signed execution grants, an outbox
   dispatcher, audit export, or reconciliation.
@@ -221,7 +226,7 @@ TLS-1.3-only pinning, durable session state, or an outbox. A dropped stream
 removes the in-memory session; running jobs remain in the journal and must be
 reconciled explicitly.
 
-## Control-plane store (R1a)
+## Control-plane store (R1a) and transport enrollment (R1b)
 
 `agent-control` is the first durable control-plane boundary. It keeps one
 append-only JSON Lines file behind an exclusive advisory lock and records:
@@ -248,10 +253,22 @@ Only the hash is written. A binding or capability mismatch does not consume the
 token. `pending_jobs(tenant)` returns never-dispatched jobs oldest first; it is
 the restart retry set, **not** an outbox dispatcher.
 
-The store is not wired to the transport, and it does not yet enforce a policy
-decision, approval, or signed grant before a job can be created. It stores no
-result payload, certificate, or durable session record. See
-[docs/architecture/r1-control-plane-state.md](../docs/architecture/r1-control-plane-state.md).
+R1b wires enrollment into the transport. `AgentSession` consumes through an
+`EnrollmentConsumer` trait; `TransportService::with_control_store` selects the
+durable store. Issuance requires a registered host and agent, consumption records
+the session ID on the grant, and the token remains hash-only. `TransportService::new`
+still selects the Day 15 in-memory authority.
+
+Durable enrollment performs a blocking append and fsync under the transport's
+enrollment mutex; this is a library and loopback slice, not a measured server
+design. The store and transport still do not enforce a policy decision,
+approval, or signed grant before a job can be created or assigned. Job state is split:
+enrollment is durable in the control store, while assignments and results are
+journal-only. No result payload, certificate, or durable session record is
+stored. See
+[docs/architecture/r1-control-plane-state.md](../docs/architecture/r1-control-plane-state.md)
+and
+[docs/architecture/r1b-durable-enrollment-transport.md](../docs/architecture/r1b-durable-enrollment-transport.md).
 
 ## Safety properties
 
@@ -283,6 +300,10 @@ result payload, certificate, or durable session record. See
   truncated.
 - Control-plane accessors are tenant-scoped, and enrollment tokens are stored
   only as hashes.
+- The transport can consume enrollment from the durable store; only the hash
+  reaches disk and the consumed session ID is persisted.
+- A binding or capability mismatch does not consume a durable enrollment token,
+  and reuse is rejected with `enrollment_already_consumed`.
 
 ## Build, test, and run
 
@@ -300,9 +321,9 @@ cargo run -q -p node-agent -- \
   --pretty
 ```
 
-Full workspace suite: **101 passed, 0 failed** (protocol 4, diagnostics 8,
+Full workspace suite: **104 passed, 0 failed** (protocol 4, diagnostics 8,
 policy 6, core 9, CLI 5, journal 15, contracts 6, enrollment 10, session 17,
-transport 5, control 16).
+transport 8, control 16).
 
 Unknown operation and extra-argument behavior:
 
@@ -332,16 +353,16 @@ The diagnostics timeout bounds the caller. A blocking `/proc` read is
 short-lived here; a future operation with cancellable or subprocess work must
 use a real kill or cancellation path rather than relying on the timeout alone.
 
-The transport proves a versioned mTLS handshake, single-use enrollment, session
-checks, and journal-before-send ordering on loopback. R1a adds a durable
-control-plane store, but the transport is still not wired to it. There is no
+The transport proves a versioned mTLS handshake, durable single-use enrollment,
+session checks, and journal-before-send ordering on loopback. R1a adds the
+durable control store; R1b wires enrollment through it. There is still no
 durable session, certificate lifecycle, resume/reconnection, central policy,
-approval, signed grant, or outbox dispatcher.
+approval, signed grant, or outbox dispatcher, and job state is still journal-only.
 
-The next increment should wire the control store into the transport, add
-durable session identity and resume with bounded backoff without reusing the
-enrollment token, add central policy and approval binding, and add Ed25519-signed
-execution grants plus an outbox dispatcher. Certificate issuance/rotation and a
-TLS-version decision follow. The privileged helper and any R1+ operation must
+The next increment should add durable session identity and resume with bounded
+backoff without reusing the enrollment token, choose a single owner for job
+state, add central policy and approval binding, and add Ed25519-signed execution
+grants plus an outbox dispatcher. Certificate issuance/rotation and a TLS-version
+decision follow. The privileged helper and any R1+ operation must
 not be added before the local authorization and grant-validation boundary is
 designed and tested.

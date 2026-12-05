@@ -105,6 +105,7 @@ name = "agent-transport"
 version = "0.1.0"
 dependencies = [
  "agent-contracts",
+ "agent-control",
  "agent-enrollment",
  "agent-journal",
  "agent-session",

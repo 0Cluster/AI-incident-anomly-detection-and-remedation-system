@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 agent-contracts.workspace = true
+agent-control.workspace = true
 agent-enrollment.workspace = true
 agent-journal.workspace = true
 agent-session.workspace = true

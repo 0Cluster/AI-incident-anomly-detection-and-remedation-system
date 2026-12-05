@@ -1,12 +1,120 @@
 # Project Status
 
-**Snapshot date:** 2026-12-04
-**Current increment:** R1a — durable control-plane state for hosts, agents, enrollment hashes, and jobs
-**Overall status:** R1a is implemented and tested as a local Rust library. It adds `agent-control`, a tenant-scoped, append-only, fsynced store for host and agent registration, single-use enrollment hashes, durable job intent before dispatch, dispatch records, and explicit terminal state. It is **not wired to the transport** and is **not a deployed control plane**. Durable sessions, transport-store integration, certificate issuance/rotation/revocation, central policy, approval binding, signed execution grants, an outbox dispatcher, the privileged helper, and MCP remote-operation tools are **not implemented**. Day 15 remains verified historically as the loopback mTLS transport and session slice; Day 14, Day 13, Day 12, Day 11, and Day 8 remain historical.
+**Snapshot date:** 2026-12-05
+**Current increment:** R1b — durable enrollment in the mTLS transport
+**Overall status:** R1b is implemented and tested on loopback. The transport now consumes enrollment grants through the durable `agent-control` store instead of only the in-memory authority, persists the consumed session ID, and keeps the token hash-only. It is **not a deployed control plane**. Session persistence/resume, control-store job state in the transport, certificate issuance/rotation/revocation, central policy, approval binding, signed execution grants, an outbox dispatcher, the privileged helper, and MCP remote-operation tools are **not implemented**. R1a remains verified historically as the durable store increment; Day 15 remains verified historically as the loopback mTLS transport and session slice; Day 14, Day 13, Day 12, Day 11, and Day 8 remain historical.
 
-This file separates what was actually verified from what is planned or unverified. Do not read a planned feature as implemented. The R1a tests were run on 2026-12-04. The Day 15, Day 14, Day 13, Day 12, Day 11, and Day 8 tests and smokes remain historical and unchanged below.
+This file separates what was actually verified from what is planned or unverified. Do not read a planned feature as implemented. The R1b tests were run on 2026-12-05. The R1a, Day 15, Day 14, Day 13, Day 12, Day 11, and Day 8 tests and smokes remain historical and unchanged below.
 
-## R1a (current)
+## R1b (current)
+
+### What changed
+
+- Added an `EnrollmentConsumer` trait in `agent-enrollment`, implemented by the
+  in-memory `EnrollmentAuthority` and by `ControlStore`. `AgentSession::establish`
+  is now generic over this trait.
+- Added `EnrollmentSource::{Memory,Durable}` and
+  `TransportService::with_control_store` in `agent-transport`.
+  `TransportService::new` preserves the Day 15 in-memory path.
+- Durable issuance requires a registered host and agent and returns the secret
+  once plus the persisted hash.
+- Durable consumption persists the session ID on the grant, so the enrollment
+  survives a transport restart.
+- Added three transport tests:
+  - durable enrollment is issued, consumed over real mTLS, stored hash-only,
+    records the session ID, and rejects reuse;
+  - issuance for an unregistered agent is rejected;
+  - `PublishedEnrollment` redacts the secret from `Debug`.
+- The five original transport tests still pass, so the in-memory behavior is
+  unchanged.
+
+### Verification environment
+
+```text
+Rust 1.99.0
+Cargo 1.99.0
+Linux
+Loopback TLS and local temporary files only
+No external service, root privilege, or hosted credential used
+```
+
+### Commands and results
+
+```bash
+cd remote-agent
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+```
+
+Observed:
+
+```text
+cargo fmt --check: PASS
+cargo clippy -D warnings: PASS
+cargo test --workspace: 104 passed, 0 failed
+```
+
+Test groups:
+
+```text
+protocol 4
+diagnostics 8
+policy 6
+core 9
+CLI 5
+journal 15
+contracts 6
+enrollment 10
+session 17
+transport 8
+control 16
+```
+
+### Explicitly not run / not implemented
+
+- Session persistence, resume, and reconnection: **NOT IMPLEMENTED**. A transport
+  restart still requires a new enrollment token.
+- Control-store job state in the transport: **NOT IMPLEMENTED**. Assignments
+  remain journal-only, so there is no dual-write or cross-store consistency
+  claim.
+- Certificate issuance, rotation, revocation, CRL/OCSP, and a certificate
+  authority: **NOT IMPLEMENTED**. The stored public key is still shape-only.
+- Central policy, approval binding, signed execution grants, an outbox
+  dispatcher, a control-plane HTTP/gRPC API, audit export, and reconciliation:
+  **NOT IMPLEMENTED**.
+- Privileged helper, Unix-domain socket, local grant validation, R1-R4
+  operations, remediation, and post-execution verification: **NOT IMPLEMENTED**.
+- MCP gateway remote-operation tools: **NOT IMPLEMENTED**.
+- OpenTelemetry, Langfuse, and production telemetry redaction: **NOT IMPLEMENTED**.
+- Throughput, latency, disk growth, crash-injection, long-running stability, and
+  multi-process contention: **NOT MEASURED**.
+- Hosted provider, judge, or LLM calls: **NOT RUN**.
+
+### Limitations
+
+- The control store is a single local file for one process. It is not a
+  database, a distributed store, an outbox dispatcher, or a replication layer.
+- It has no encryption at rest and no tamper-proofing against a local privileged
+  attacker. Tenant isolation is logical, not cryptographic.
+- The transport still keeps connected sessions in memory. The consumed grant is
+  durable, but an interrupted session cannot resume without a new token.
+- Job state is split: enrollment is durable in the control store, while
+  assignments and results are journal-only. That split is intentional for this
+  increment and must be resolved before claiming a unified job lifecycle.
+- An assignment is not yet guarded by a policy decision, approval, or signed
+  grant. A caller with direct store or journal access can create a job for a
+  registered agent.
+- The stored public key is not used for certificate issuance or grant
+  verification, and the client certificate identity is not yet bound to the
+  agent ID.
+- The log grows without compaction. No rotation or archival policy exists.
+- Durable enrollment performs a blocking append and fsync while holding the
+  transport's enrollment mutex on the async task. This is a loopback/library
+  slice, not a measured server design.
+- No performance or long-running stability measurement was run.
+
+## R1a (historical, Done)
 
 ### What changed
 
@@ -94,8 +202,9 @@ The 16 control tests use real temporary files and cover:
 
 ### Explicitly not run / not implemented
 
-- Transport integration with the control store: **NOT IMPLEMENTED**. The mTLS
-  transport still uses the in-memory enrollment authority.
+- Transport integration with the control store: **NOT IMPLEMENTED in R1a**.
+  R1b later added durable enrollment consumption; job-state integration is still
+  not implemented.
 - Durable session records, session resume, and reconnection: **NOT IMPLEMENTED**.
 - Certificate issuance, rotation, revocation, CRL/OCSP, and a certificate
   authority: **NOT IMPLEMENTED**. The public key is stored only as a
@@ -118,9 +227,8 @@ The 16 control tests use real temporary files and cover:
   distributed store, an outbox dispatcher, or a replication layer.
 - It has no encryption at rest and no tamper-proofing against a local privileged
   attacker. Tenant isolation is logical, not cryptographic.
-- The enrollment authority in the transport is still in memory. Restarting the
-  transport loses unconsumed tokens and consumed-token history even though the
-  control store can persist them.
+- In R1a the enrollment authority in the transport was still in memory.
+  R1b later made enrollment durable; connected sessions remain in memory.
 - Job results and diagnostic payloads are not stored. The control store records
   state and machine error codes only.
 - An assignment is not yet guarded by a policy decision, approval, or signed
@@ -131,6 +239,9 @@ The 16 control tests use real temporary files and cover:
 - If a dispatch send fails after `mark_dispatched`, the job remains
   `dispatched`; there is no outbox dispatcher or automatic reconciliation.
 - The log grows without compaction. No rotation or archival policy exists.
+- Durable enrollment performs a blocking append and fsync while holding the
+  transport's enrollment mutex on the async task. This is a loopback/library
+  slice, not a measured server design.
 - No performance or long-running stability measurement was run.
 
 ## Day 15 (historical, Done)
@@ -236,8 +347,8 @@ rcgen-generated CA, server, and client certificates. They cover:
 - A durable host/agent/session/job store and multi-instance control plane:
   **NOT IMPLEMENTED in Day 15**. The service held one in-memory authority, one
   process journal, and one in-memory session map. R1a later added a durable
-  host/agent/enrollment/job store as a separate local library, but the Day 15
-  transport is still not wired to it.
+  host/agent/enrollment/job store, and R1b wired durable enrollment into the
+  transport; session state and job state integration are still incomplete.
 - Central policy, approvals, signed execution grants, an outbox, audit, and
   control-plane APIs: **NOT IMPLEMENTED**.
 - Privileged helper, Unix-domain socket, local grant validation, R1-R4

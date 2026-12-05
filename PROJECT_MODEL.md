@@ -25,7 +25,8 @@ an explicit `unknown_outcome` state, crash recovery, and a non-idempotent retry
 prohibition. Day 15 added versioned Protobuf contracts, single-use hashed enrollment tokens,
 session heartbeats, mTLS gRPC streaming, and journal-wired assignment. The R1a
 post-capstone increment added a durable, tenant-scoped control-plane store for
-hosts, agents, enrollment hashes, and jobs.
+hosts, agents, enrollment hashes, and jobs. R1b wired durable enrollment into the
+mTLS transport through an `EnrollmentConsumer` boundary.
 
 ## What the platform is for
 
@@ -67,10 +68,12 @@ single-use enrollment tokens stored only as hashes, a transport-agnostic
 session with heartbeat sequencing and replay checks, and assignment that is
 written to the journal before it is sent. R1a added a local durable control-plane
 store for host and agent registration, enrollment hashes, durable job intent,
-dispatch records, and terminal state. Planned next: transport integration with
-that store, certificate issuance/rotation/revocation, session resume, central
-policy, approvals, signed grants, a separate privileged helper, and bounded
-concurrency.
+dispatch records, and terminal state. R1b made the transport consume enrollment
+through that store instead of the in-memory authority, persisting the consumed
+session ID and keeping only token hashes. Planned next: session persistence and
+resume, a single owner for job state, certificate issuance/rotation/revocation,
+central policy, approvals, signed grants, a separate privileged helper, and
+bounded concurrency.
 
 The earlier Rust LSM-tree key-value engine is deferred and is not part of the
 remote-operations claims. It is intentionally not mixed into the Java ingestion
@@ -158,7 +161,7 @@ distributed epoch issuer in this repository.
 
 The Day 2 in-memory request path remains documented in [docs/architecture/day-02-ingestion.md](docs/architecture/day-02-ingestion.md).
 
-## Day 13/14/15 and R1a remote-agent model
+## Day 13/14/15, R1a, and R1b remote-agent model
 
 ```text
 node-agent CLI
@@ -186,7 +189,7 @@ agent transport (Day 15)
   -> mark_running
   -> succeeded | failed | unknown_outcome
 
-control-plane store (R1a)
+control-plane store (R1a/R1b)
   -> append-only JSONL + exclusive lock + sync_data
   -> host / agent registration (tenant scoped)
   -> enrollment grant (SHA-256 token hash only)
@@ -230,11 +233,18 @@ Lines file with an exclusive lock. Each mutation is appended and `sync_data`d
 before the in-memory projection changes. Replay truncates only a torn tail and
 fails closed on a corrupt complete record or an unsupported schema version. The
 store exposes `pending_jobs(tenant)` as a restart retry set; it is not an outbox
-dispatcher. The transport still uses the in-memory enrollment authority and is
-not wired to this store.
+dispatcher.
 
-The deployed control plane, transport-to-store integration, durable session
-store, certificate issuance/rotation/revocation, session resume/reconnection,
+R1b makes the transport's enrollment authority pluggable. `AgentSession` accepts
+any `EnrollmentConsumer`; `TransportService::with_control_store` selects the
+durable store, records the consumed session ID, and persists only the token
+hash. Session state itself is still in memory, and job assignments are still
+journal-only, so there is no session resume or cross-store job consistency
+claim.
+
+The deployed control plane, job-state integration with the control store,
+durable session store, certificate issuance/rotation/revocation, session
+resume/reconnection,
 TLS-1.3-only pinning, central policy, approval binding, signed execution grants,
 an outbox dispatcher, the privileged helper, and the MCP gateway are not
 implemented. The transport is a library with a loopback test; it is not wired
@@ -297,7 +307,7 @@ operations must use a real cancellation or subprocess-kill path.
 | Lakehouse | Iceberg 1.11 + Trino 476, local REST catalog + MinIO | Implemented Day 8 | Append-only alert table, checkpoint-committed snapshots, `$files`/`$snapshots` and historical reads; Paimon not implemented |
 | Retrieval | Qdrant | Implemented Day 11 | Tenant-scoped dense + BM25/RRF runbook evidence; lexical hash embedding by default |
 | AI | Groq + offline mock fallback | Implemented Day 11/12; hosted unverified | RAG/ReAct investigation and read-only Platform MCP; hosted calls require credentials |
-| Rust remote agent | Rust 1.99 + Tokio + tonic/prost + JSONL journal/control store | Implemented Day 13/14/15 and R1a (R0 + journal + mTLS transport + control store) | Offline diagnostics, durable job state, a loopback-tested bidi gRPC session, and durable host/agent/enrollment/job state; transport-store integration, resume, policy, approvals, grants, helper, and outbox dispatcher not implemented |
+| Rust remote agent | Rust 1.99 + Tokio + tonic/prost + JSONL journal/control store | Implemented Day 13/14/15, R1a, and R1b (R0 + journal + mTLS transport + control store + durable enrollment) | Offline diagnostics, durable job state, a loopback-tested bidi gRPC session, durable host/agent/enrollment/job state, and durable enrollment in the transport; session resume, control-store job wiring, policy, approvals, grants, helper, and outbox dispatcher not implemented |
 
 ### The Spring Boot override
 
@@ -329,12 +339,13 @@ API.
 
 MySQL, Redis, and Kafka are single local containers on loopback. Their Compose limits are local-development bounds. Kafka replication factor 1 is not HA. See [ROADMAP.md](ROADMAP.md) and [docs/project-status.md](docs/project-status.md).
 
-R1a adds a durable control-plane store library, not a deployed control plane.
-The mTLS gRPC server binds only in tests (loopback) and is not started by the
-`node-agent` CLI; it is not wired to the control store. There is a durable local
-host/agent/enrollment/job store, but no durable session store, certificate
-authority, central policy, approval, signed grant, outbox dispatcher, privileged
-helper, or MCP remote-operation tool. The journal and control store are local
+R1a adds a durable control-plane store library, and R1b wires durable enrollment
+into the transport, but this is not a deployed control plane. The mTLS gRPC
+server binds only in tests (loopback) and is not started by the `node-agent`
+CLI. There is a durable local host/agent/enrollment/job store and durable
+transport enrollment, but no durable session store, certificate authority,
+central policy, approval, signed grant, outbox dispatcher, privileged helper, or
+MCP remote-operation tool. Job state remains journal-only in the transport. The journal and control store are local
 files with exclusive locks, not distributed job stores. The agent is not
 installed as a service and no systemd sandboxing claim is made.
 
@@ -380,6 +391,6 @@ This contract is intentionally strict and preserved from Day 2. Schema evolution
 3. Decide the real epoch issuer/lease authority before any multi-node incident writer exists; the current epoch column is enforcement, not issuance.
 4. Add service-level load tests and real metrics for the DB/Redis/Kafka paths, including consumer lag, pause time, and breaker-state transitions under sustained failure.
 5. Connect incident correlation and AI investigation only after the evidence path is trustworthy; add public incident APIs only with their contract.
-6. Continue the control-plane boundary: wire the R1a store into the transport in place of the in-memory enrollment authority, persist/restore session identity without reusing the enrollment token, add central policy, approval binding, signed execution grants, and an outbox dispatcher so no job is dispatched without a durable grant, then add certificate issuance/rotation/revocation.
+6. Continue the control-plane boundary: persist/restore session identity without reusing the enrollment token, choose a single owner for job state and integrate the store with the journal, add central policy, approval binding, signed execution grants, and an outbox dispatcher so no job is dispatched without a durable grant, then add certificate issuance/rotation/revocation.
 7. Add the privileged helper only after local grant validation is designed and tested; never let the unprivileged agent or MCP layer become a root shell.
 8. Keep the earlier Rust LSM project deferred and separate from the remote-operations claims.

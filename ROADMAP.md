@@ -38,7 +38,7 @@ days:
 
 | Phase | Scope | Status |
 |---|---|---|
-| R1 | Control plane, host/agent registry, durable jobs, central policy, approval binding, signed execution grants | **Partially implemented (R1a)**: durable host/agent/enrollment/job state; transport integration, policy, approvals, grants, and outbox dispatcher planned |
+| R1 | Control plane, host/agent registry, durable jobs, central policy, approval binding, signed execution grants | **Partially implemented (R1a/R1b)**: durable host/agent/enrollment/job state and durable transport enrollment; session resume, control-store job wiring, policy, approvals, grants, and outbox dispatcher planned |
 | R2 | Separate privileged helper, Unix-domain socket, local grant validation, post-execution verification | Planned |
 | R3 | MCP gateway remote-diagnostic tools and proposal/approval/remediation flow | Planned |
 | R4 | OpenTelemetry, Langfuse, production redaction, load/failure tests, end-to-end review | Planned |
@@ -61,18 +61,54 @@ Current state by boundary:
 | Rust node agent R0 diagnostics and local policy | Implemented Day 13 |
 | Durable job journal and `UNKNOWN_OUTCOME` handling | Implemented Day 14 |
 | Versioned agent Protobuf, gRPC bidi stream, mTLS, single-use enrollment | Implemented Day 15 as a library and loopback test; no deployed control plane |
-| Durable control-plane state: hosts, agents, enrollment hashes, jobs | Implemented R1a as a local append-only library; not wired to the transport; no sessions, certificates, policy, approvals, grants, or outbox dispatcher |
+| Durable control-plane state: hosts, agents, enrollment hashes, jobs | Implemented R1a as a local append-only library |
+| Durable enrollment consumed by the mTLS transport | Implemented R1b on loopback; session resume and control-store job wiring not implemented |
 | Reconnection/resume, certificate issuance, rotation, revocation | Not implemented |
 | Privileged helper and signed-grant validation | Not implemented |
-| Central policy, approvals, grants, audit | Not implemented; R1a records durable jobs only |
+| Central policy, approvals, grants, audit | Not implemented; R1a/R1b record durable enrollment and job state only |
 | MCP gateway for remote operations | Not implemented |
 | OpenTelemetry, Langfuse, production redaction | Not implemented |
 
-## Current post-capstone increment: R1a durable control-plane state (Done)
+## Current post-capstone increment: R1b durable enrollment in the transport (Done)
 
-R1a adds `remote-agent/crates/agent-control`, a tenant-scoped, append-only
-control-plane store. It is a local library, not a deployed control plane, and
-the transport still uses its in-memory enrollment authority.
+R1b connects the R1a control store to the mTLS transport. Enrollment is now
+authority-agnostic: `AgentSession` consumes through an `EnrollmentConsumer`
+trait, and `TransportService::with_control_store` selects the durable store.
+
+Implemented:
+
+- An `EnrollmentConsumer` trait in `agent-enrollment`, implemented by both the
+  in-memory authority and `ControlStore`.
+- `EnrollmentSource::{Memory,Durable}` in `agent-transport`, with
+  `TransportService::new` for the Day 15 path and `with_control_store` for the
+  durable path.
+- Durable issuance requires a registered host and agent and returns the secret
+  once plus the persisted hash.
+- Durable consumption records the session ID on the grant and survives a
+  transport restart.
+- Three transport tests cover hash-only storage, single use over the wire, the
+  persisted consumed session ID, rejection of an unregistered agent, and secret
+  redaction in `Debug`.
+
+Evidence:
+
+- `cargo fmt --all -- --check`: PASS.
+- `cargo clippy --workspace --all-targets -- -D warnings`: PASS.
+- `cargo test --workspace`: **104 passed, 0 failed**.
+- Transport tests: 8. Control tests: 16.
+
+Not implemented: session persistence/resume, control-store job state in the
+transport, certificate issuance/rotation/revocation, central policy, approval
+binding, signed execution grants, an outbox dispatcher, a control-plane
+HTTP/gRPC API, audit export, the privileged helper, remediation, MCP
+remote-operation tools, OpenTelemetry, and Langfuse. Details are in
+[docs/architecture/r1b-durable-enrollment-transport.md](docs/architecture/r1b-durable-enrollment-transport.md).
+
+## R1a durable control-plane state (historical, Done)
+
+R1a added `remote-agent/crates/agent-control`, a tenant-scoped, append-only
+control-plane store. At that point the transport still used its in-memory
+enrollment authority.
 
 Implemented:
 
@@ -362,24 +398,25 @@ The final repository should make these statements true and verifiable:
 - Training a foundation model.
 - A complete query optimizer or storage engine beyond the documented scope.
 
-## Next action after R1a
+## Next action after R1b
 
 Continue the control-plane boundary:
 
-1. Wire the durable control store into the transport in place of the in-memory
-   enrollment authority, and persist/restore session identity without reusing
+1. Persist and restore session identity and connection metadata without reusing
    the enrollment token.
-2. Add central policy evaluation and a versioned policy record before job
+2. Decide a single owner for job state, then integrate the control store with
+   the journal before claiming a consistent job lifecycle.
+3. Add central policy evaluation and a versioned policy record before job
    creation or dispatch.
-3. Add approval binding and Ed25519-signed execution grants over tenant, host,
+4. Add approval binding and Ed25519-signed execution grants over tenant, host,
    agent, operation, version, parameter hash, policy version, playbook version,
    expiry, and nonce.
-4. Add an outbox dispatcher that only sends a job after its durable grant is
+5. Add an outbox dispatcher that only sends a job after its durable grant is
    recorded, and reconcile uncertain sends as `unknown_outcome`.
-5. Add certificate issuance, rotation, revocation, and a TLS-version decision.
-6. Add the separate privileged helper only after local grant validation is
+6. Add certificate issuance, rotation, revocation, and a TLS-version decision.
+7. Add the separate privileged helper only after local grant validation is
    designed and tested.
-7. Add OpenTelemetry and Langfuse only after redaction is tested end to end.
+8. Add OpenTelemetry and Langfuse only after redaction is tested end to end.
 
 The incident-correlation contract is still open: the event schema has only
 `source` and `eventType`, and no public incident API or correlation worker

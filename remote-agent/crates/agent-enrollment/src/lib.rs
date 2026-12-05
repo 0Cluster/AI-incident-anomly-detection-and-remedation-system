@@ -147,6 +147,23 @@ pub enum EnrollmentError {
     AuthorityFull,
     #[error("secure randomness is unavailable")]
     Randomness,
+    #[error("enrollment authority is unavailable")]
+    Unavailable,
+}
+
+/// Consume an enrollment token for a new session.
+///
+/// The in-memory authority ignores `session_id`. A durable implementation must
+/// persist it with the consumed grant so a later restart can audit which
+/// session redeemed the token.
+pub trait EnrollmentConsumer {
+    fn consume(
+        &mut self,
+        token: &str,
+        binding: &EnrollmentBinding,
+        session_id: &str,
+        now_ms: u64,
+    ) -> Result<EnrollmentIdentity, EnrollmentError>;
 }
 
 /// In-memory enrollment authority. It stores one record per issued token hash.
@@ -159,6 +176,18 @@ pub struct EnrollmentAuthority {
 impl Default for EnrollmentAuthority {
     fn default() -> Self {
         Self::with_limit(MAX_RECORDS)
+    }
+}
+
+impl EnrollmentConsumer for EnrollmentAuthority {
+    fn consume(
+        &mut self,
+        token: &str,
+        binding: &EnrollmentBinding,
+        _session_id: &str,
+        now_ms: u64,
+    ) -> Result<EnrollmentIdentity, EnrollmentError> {
+        EnrollmentAuthority::consume(self, token, binding, now_ms)
     }
 }
 

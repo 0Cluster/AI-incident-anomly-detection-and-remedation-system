@@ -5,7 +5,7 @@ A 15-day capstone monorepo with two resume projects:
 1. **Distributed AI incident platform**: event ingestion, incident persistence, lakehouse analytics, and an AI-assisted investigation workflow.
 2. **Rust infrastructure operations agent**: typed, policy-controlled remote diagnostics starting from a bounded, unprivileged R0 core. The earlier Rust LSM-tree storage-engine idea is deferred and is not part of the remote-operations claims.
 
-The repository is built in small, verifiable increments. The current post-capstone increment is **R1a: a durable control-plane state store**, building on the Day 15 mTLS gRPC transport, the Day 14 durable job journal, the Day 13 offline Rust R0 diagnostics core, the Day 12 bounded ReAct investigation and read-only Platform MCP slice, the Day 11 tenant-scoped Qdrant retrieval, the Day 8 Iceberg/Trino baseline, the Day 7 Flink job, and the Day 6 bounded Kafka consumer. R1a adds a tenant-scoped, append-only, fsynced store for host and agent registration, single-use enrollment hashes, durable job intent, dispatch records, and terminal state. It is a local library: it is not wired to the transport, and it does not add central policy, approval binding, signed execution grants, certificate issuance, session persistence/resume, an outbox dispatcher, a privileged helper, or MCP remote-operation tools. The earlier Rust LSM engine work is deferred.
+The repository is built in small, verifiable increments. The current post-capstone increment is **R1b: durable enrollment in the mTLS transport**, building on the R1a durable control-plane store, the Day 15 mTLS gRPC transport, the Day 14 durable job journal, the Day 13 offline Rust R0 diagnostics core, the Day 12 bounded ReAct investigation and read-only Platform MCP slice, the Day 11 tenant-scoped Qdrant retrieval, the Day 8 Iceberg/Trino baseline, the Day 7 Flink job, and the Day 6 bounded Kafka consumer. R1b lets the transport consume and persist enrollment grants through `agent-control`'s append-only store instead of its in-memory authority, records the consumed session ID, and keeps the token hash-only. It does not add central policy, approval binding, signed execution grants, certificate issuance, session resume/reconnection, job-state integration with the control store, an outbox dispatcher, a privileged helper, or MCP remote-operation tools. The earlier Rust LSM engine work is deferred.
 
 > **202 still means queued only.** A worker may persist accepted events to MySQL and publish them to Kafka after the response, but `202` does not wait for either the database commit or a broker acknowledgement. A crash can still lose an accepted-but-unprocessed event. There is no outbox or exactly-once claim.
 >
@@ -25,37 +25,57 @@ The repository is built in small, verifiable increments. The current post-capsto
 >
 > **The Day 11/12 AI analyst is a local read-only slice.** Tenant identity comes from a single configured bearer token, not a production identity provider. The default path uses deterministic hash embeddings, fixture diagnostics, and a mock LLM/planner; hosted and live adapters were not exercised without credentials or services. The original SSE analysis endpoint does not execute tools. The Day 12 investigation path exposes only three fixed read-only diagnostics and no arbitrary SQL, shell, write, restart, or deployment path. It does not remediate systems or claim production retrieval/model quality. The MCP process is single-tenant local configuration; its SQL diagnostics do not add a tenant predicate because the existing `events` table has no tenant column.
 >
-> **The Rust agent remains an unprivileged R0 diagnostics core plus local libraries, not a deployed remote agent or control plane.** R1a adds a durable control-plane store for hosts, agents, enrollment hashes, and jobs, but the transport still uses its in-memory enrollment authority and is not wired to that store. There is no durable session store, certificate authority, reconnection/resume, central policy, approval binding, signed execution grant, outbox dispatcher, privileged helper, or MCP remote-operation tool. The `node-agent` CLI opens no network listener, and the transport is not started in production. The agent exposes only six fixed read-only host diagnostics, accepts no arguments, and runs unprivileged. The control store and job journal are single local files with an exclusive lock; they are not distributed stores, replication layers, or cross-system transactions. rustls negotiates TLS 1.2/1.3; TLS-1.3-only is not enforced or asserted. No performance target is claimed or measured.
+> **The Rust agent remains an unprivileged R0 diagnostics core plus local libraries, not a deployed remote agent or control plane.** R1b wires durable enrollment into the transport: grants are issued and consumed through the `agent-control` store, only token hashes are written, and the consumed session ID is persisted. The transport still does not resume sessions after restart, and job state is still journal-only rather than control-store state. There is no certificate authority, reconnection/resume, central policy, approval binding, signed execution grant, outbox dispatcher, privileged helper, or MCP remote-operation tool. The `node-agent` CLI opens no network listener, and the transport is not started in production. The agent exposes only six fixed read-only host diagnostics, accepts no arguments, and runs unprivileged. The control store and job journal are single local files with an exclusive lock; they are not distributed stores, replication layers, or cross-system transactions. rustls negotiates TLS 1.2/1.3; TLS-1.3-only is not enforced or asserted. No performance target is claimed or measured.
 
 ## Current status
 
-### R1a durable control-plane state (current)
+### R1b durable enrollment in the transport (current)
 
-R1a was verified on 2026-12-04 with Rust 1.99.0 and Cargo 1.99.0. It uses only
-local temporary files; no external service or hosted credential was used.
+R1b was verified on 2026-12-05 with Rust 1.99.0 and Cargo 1.99.0. It uses only
+local temporary files and loopback TLS; no external service or hosted
+credential was used.
 
 - `cargo fmt --all -- --check`: **PASS**.
 - `cargo clippy --workspace --all-targets -- -D warnings`: **PASS**.
-- `cargo test --workspace`: **101 passed, 0 failed**.
-- **16 new tests** cover the control store: durable host/agent registration,
-  tenant scoping, hashed single-use enrollment across reopen, binding and
-  capability mismatches that do not consume a token, durable job intent before
-  dispatch, idempotent and conflicting intents, explicit result mapping,
-  cancellation rules, ordered pending jobs, torn-tail recovery, corrupt-line and
-  schema-version fail-closed behavior, lock exclusion, and idempotent replay.
-- The store writes one append-only JSON Lines file, fsyncs every mutation before
-  updating the in-memory projection, truncates only a trailing partial record,
-  and rejects a corrupt complete record or unsupported schema version.
-- Transport integration, central policy, approval binding, signed execution
-  grants, an outbox dispatcher, certificate issuance, session persistence and
-  resume, the privileged helper, and MCP remote-operation tools were **NOT
-  IMPLEMENTED**.
-- No throughput, latency, disk-growth, crash-injection, or long-running
-  measurement was run.
+- `cargo test --workspace`: **104 passed, 0 failed**.
+- `agent-enrollment` now exposes an `EnrollmentConsumer` trait; the in-memory
+  authority and the durable control store both implement it, so
+  `AgentSession::establish` is authority-agnostic.
+- The transport accepts either `EnrollmentSource::Memory` or
+  `EnrollmentSource::Durable(ControlStore)`. `TransportService::with_control_store`
+  selects the durable path.
+- Three new transport tests cover the durable source and secret redaction:
+  - a real loopback mTLS session consumes a store-issued token, the raw control
+    log contains the hash and the consumed session ID but never the secret, and
+    a second connection with the same token is denied;
+  - issuing for an unregistered agent is rejected;
+  - `PublishedEnrollment` redacts the secret from `Debug`.
+- The original five in-memory transport tests still pass, so the Day 15 behavior
+  is unchanged.
+
+Explicitly **NOT IMPLEMENTED** in R1b:
+
+- Session persistence or resume across a transport restart; a restart still
+  loses connected sessions.
+- Control-store job state in the transport. Assignments remain journal-only,
+  so there is no dual-write or reconciliation claim.
+- Certificate issuance/rotation/revocation, central policy, approval binding,
+  signed execution grants, an outbox dispatcher, the privileged helper, and MCP
+  remote-operation tools.
+- Throughput, latency, disk-growth, crash-injection, or long-running
+  measurement.
 
 Full details are in
-[docs/architecture/r1-control-plane-state.md](docs/architecture/r1-control-plane-state.md)
+[docs/architecture/r1b-durable-enrollment-transport.md](docs/architecture/r1b-durable-enrollment-transport.md)
 and [remote-agent/README.md](remote-agent/README.md).
+
+### R1a durable control-plane state (historical, Done)
+
+R1a was verified on 2026-12-04 with Rust 1.99.0 and Cargo 1.99.0. It added
+`agent-control`, a tenant-scoped, append-only, fsynced store for hosts, agents,
+enrollment hashes, and jobs. At that point the transport was still using its
+in-memory enrollment authority. The full record is in
+[docs/architecture/r1-control-plane-state.md](docs/architecture/r1-control-plane-state.md).
 
 ### Day 15 (historical)
 
@@ -202,7 +222,7 @@ Day 11.
 
 Requirements: JDK 21, Maven 3.10+, Docker Compose (or Podman with a Compose provider), and the local images named in [compose.yaml](compose.yaml). The Day 11 AI analyst additionally needs Python 3.11+ and [`uv`](https://docs.astral.sh/uv/).
 
-### Day 13/14/15 and R1a remote-agent smoke (offline loopback)
+### Day 13/14/15, R1a, and R1b remote-agent smoke (offline loopback)
 
 The agent is a local CLI; the journal, session, control store, and transport are
 local libraries. The transport test starts a loopback mTLS server itself. None
@@ -1031,7 +1051,7 @@ uv run pytest -q
 uv run python -m ai_analyst.evaluation
 ```
 
-The Rust workspace suite is **101 passed, 0 failed**; `cargo fmt` and
+The Rust workspace suite is **104 passed, 0 failed**; `cargo fmt` and
 `cargo clippy --workspace --all-targets -- -D warnings` passed. The tests cover
 the Protobuf contracts, single-use hashed enrollment, the session state machine,
 a real loopback mTLS tonic stream, and the durable control-plane store. No
@@ -1080,6 +1100,7 @@ duplicate rows from two runs because the sink is append-only.
 
 ## Documentation
 
+- [Architecture: R1b durable enrollment in the transport](docs/architecture/r1b-durable-enrollment-transport.md)
 - [Architecture: R1a durable control-plane state](docs/architecture/r1-control-plane-state.md)
 - [Architecture: Day 15 agent transport and enrollment](docs/architecture/day-15-transport-enrollment.md)
 - [Architecture: Day 14 durable job journal](docs/architecture/day-14-durable-job-journal.md)

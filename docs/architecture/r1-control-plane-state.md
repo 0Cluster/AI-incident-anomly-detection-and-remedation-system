@@ -1,10 +1,11 @@
 # R1a — Durable Control-Plane State
 
-**Status:** Implemented and tested as a local Rust library. It is not wired to
-the transport and is not a deployed control plane. Durable sessions, transport
-integration, certificate issuance/rotation/revocation, central policy, approval
-binding, signed execution grants, an outbox dispatcher, the privileged helper,
-and MCP remote-operation tools are not implemented.
+**Status:** Implemented and tested as a local Rust library. It is not a deployed
+control plane. R1b later wired durable enrollment consumption into the transport;
+session persistence, control-store job state in the transport, certificate
+issuance/rotation/revocation, central policy, approval binding, signed execution
+grants, an outbox dispatcher, the privileged helper, and MCP remote-operation
+tools are not implemented.
 
 ## 1. Why this increment
 
@@ -196,8 +197,8 @@ Remaining risks:
 - the file is not encrypted at rest and is not tamper-proof against a local
   privileged attacker;
 - tenant isolation is logical inside one file, not cryptographic;
-- the transport still uses its in-memory authority, so a restart still loses
-  session and unconsumed-token state until integration is done;
+- in R1a the transport still used its in-memory authority. R1b made enrollment
+  durable, but connected session state is still in memory;
 - no central policy, approval, or signed grant gates `create_job` or
   `mark_dispatched`;
 - the stored Ed25519 public key is only shape-validated and is not used yet;
@@ -243,9 +244,9 @@ measurement was used.
 
 ## 9. Next boundary
 
-1. Wire the store into `agent-transport` in place of the in-memory enrollment
-   authority, and persist/restore session identity without reusing the
-   enrollment token.
+1. ~~Wire the store into `agent-transport` for enrollment.~~ Done in R1b.
+   Next: persist and restore session identity without reusing the enrollment
+   token.
 2. Add central policy evaluation with a versioned policy record.
 3. Add approval binding and Ed25519-signed execution grants over tenant, host,
    agent, operation, version, parameter hash, policy version, playbook version,

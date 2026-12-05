@@ -4,8 +4,9 @@
 integration test, not a deployed control plane. Reconnection, certificate
 issuance/rotation/revocation, TLS-1.3-only pinning, central policy, approvals,
 signed grants, an outbox, the privileged helper, and MCP remote-operation tools
-are not implemented. The later R1a increment added a separate durable
-control-plane store; this transport is still not wired to it.
+are not implemented. R1a later added a separate durable control-plane store, and
+R1b wired durable enrollment consumption into this transport; session resume and
+control-store job state are still not implemented.
 
 ## 1. Why this increment
 

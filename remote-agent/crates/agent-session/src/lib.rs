@@ -19,7 +19,7 @@ use agent_contracts::{
     JobCancellationAck, JobResultAck, ResultStatus, ServerHello,
 };
 use agent_enrollment::{
-    EnrollmentAuthority, EnrollmentBinding, EnrollmentError, EnrollmentIdentity,
+    EnrollmentBinding, EnrollmentConsumer, EnrollmentError, EnrollmentIdentity,
 };
 use agent_journal::{AssignOutcome, JobIntent, JobRecord, JobState, Journal, JournalError};
 use agent_protocol::OperationId;
@@ -157,6 +157,7 @@ impl SessionError {
                 EnrollmentError::InvalidTtl(_) => "enrollment_invalid_ttl",
                 EnrollmentError::AuthorityFull => "enrollment_authority_full",
                 EnrollmentError::Randomness => "enrollment_randomness",
+                EnrollmentError::Unavailable => "enrollment_unavailable",
             },
             Self::Journal(_) => "journal_error",
             Self::InvalidConfig(_) => "invalid_config",
@@ -205,10 +206,10 @@ impl AgentSession {
     /// The protocol version comes from the enclosing `AgentMessage`; it is
     /// checked before the token is consumed, so a version mismatch does not burn
     /// a legitimate grant.
-    pub fn establish(
+    pub fn establish<A: EnrollmentConsumer>(
         protocol_version: u32,
         hello: &AgentHello,
-        authority: &mut EnrollmentAuthority,
+        authority: &mut A,
         config: SessionConfig,
         now_ms: u64,
     ) -> Result<Self, SessionError> {
@@ -247,14 +248,15 @@ impl AgentSession {
             hello.agent_id.clone(),
             requested_capabilities,
         )?;
+        let session_id = random_id("ses_");
         let identity: EnrollmentIdentity =
-            authority.consume(&hello.enrollment_token, &binding, now_ms)?;
+            authority.consume(&hello.enrollment_token, &binding, &session_id, now_ms)?;
 
         let expires_at_unix_ms = now_ms
             .checked_add(config.session_ttl_ms)
             .ok_or(SessionError::InvalidConfig("session_ttl_ms"))?;
         Ok(Self {
-            session_id: random_id("ses_"),
+            session_id,
             server_nonce: random_id("snonce_"),
             tenant_id: identity.tenant_id,
             host_id: identity.host_id,
@@ -640,7 +642,7 @@ impl fmt::Display for SessionConfig {
 mod tests {
     use super::*;
     use agent_contracts::PROTOCOL_VERSION;
-    use agent_enrollment::MIN_TTL_MS;
+    use agent_enrollment::{EnrollmentAuthority, MIN_TTL_MS};
     use std::path::PathBuf;
 
     struct TempJournal {
