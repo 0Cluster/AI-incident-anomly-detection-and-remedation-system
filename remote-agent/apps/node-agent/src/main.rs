@@ -1,19 +1,47 @@
-//! Local, unprivileged node-agent CLI for the first remote-operations slice.
+//! Local, unprivileged node-agent CLI.
 //!
-//! This binary does not open a network listener, enroll, or execute privileged
-//! operations. It is the bounded R0 diagnostics core that a future gRPC/mTLS
-//! transport will call.
+//! Modes:
+//!
+//! - one-shot diagnostics (`--operation`), the original offline path;
+//! - `status --config <path>`: validate configuration and print a redacted
+//!   summary without opening a network connection;
+//! - `serve --config <path>`: connect to the control plane, run assignments
+//!   through the local grant gate with bounded results, reconnect with
+//!   exponential backoff and jitter, and stop on Ctrl-C/SIGTERM.
+//!
+//! The agent is unprivileged. It has no privileged operation, no shell, and no
+//! LLM/MCP client.
 
 use std::process::ExitCode;
 use std::sync::Arc;
 
+use agent_authorization::{GrantVerifier, TrustedKey};
+use agent_config::{AgentConfig, ProcessEnv, load_enrollment_token};
 use agent_core::AgentRuntime;
 use agent_diagnostics::SystemDiagnostics;
+use agent_observability::{JsonLogger, LogLevel as EventLevel};
 use agent_policy::LocalPolicy;
 use agent_protocol::{OperationRequest, OperationStatus, now_unix_ms};
-use serde_json::Value;
+use agent_runner::{AgentRunner, RunnerConfig};
+use agent_transport::client_tls_config;
+use serde_json::{Map, Value, json};
+use tonic::transport::Channel;
 
 const MAX_OUTPUT_BYTES: usize = 65_536;
+
+enum Command {
+    Once(Cli),
+    Status {
+        config: String,
+    },
+    Serve {
+        config: String,
+        max_results: Option<usize>,
+        max_sessions: Option<usize>,
+    },
+    Help,
+    Version,
+}
 
 struct Cli {
     operation: String,
@@ -25,24 +53,34 @@ struct Cli {
 #[tokio::main]
 async fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    if args.iter().any(|arg| arg == "--help" || arg == "-h") {
-        print_usage();
-        return ExitCode::SUCCESS;
-    }
-    if args.iter().any(|arg| arg == "--version" || arg == "-V") {
-        println!("node-agent {}", env!("CARGO_PKG_VERSION"));
-        return ExitCode::SUCCESS;
-    }
-
-    let cli = match parse_args(&args) {
-        Ok(cli) => cli,
+    let command = match parse_command(&args) {
+        Ok(command) => command,
         Err(message) => {
             eprintln!("node-agent: {message}");
             eprintln!("run `node-agent --help` for usage");
             return ExitCode::from(2);
         }
     };
+    match command {
+        Command::Help => {
+            print_usage();
+            ExitCode::SUCCESS
+        }
+        Command::Version => {
+            println!("node-agent {}", env!("CARGO_PKG_VERSION"));
+            ExitCode::SUCCESS
+        }
+        Command::Once(cli) => run_once(cli).await,
+        Command::Status { config } => run_status(&config),
+        Command::Serve {
+            config,
+            max_results,
+            max_sessions,
+        } => run_serve(&config, max_results, max_sessions).await,
+    }
+}
 
+async fn run_once(cli: Cli) -> ExitCode {
     let arguments: Value = serde_json::from_str(&cli.arguments_raw).unwrap_or(Value::Null);
     let request = OperationRequest {
         request_id: cli.request_id,
@@ -78,6 +116,321 @@ async fn main() -> ExitCode {
         | OperationStatus::Unsupported => ExitCode::from(2),
         OperationStatus::Timeout | OperationStatus::Error => ExitCode::from(3),
     }
+}
+
+fn run_status(config_path: &str) -> ExitCode {
+    let config = match AgentConfig::load(config_path, &ProcessEnv) {
+        Ok(config) => config,
+        Err(error) => {
+            eprintln!("node-agent: {error}");
+            return ExitCode::from(2);
+        }
+    };
+    let document = status_document(&config, env!("CARGO_PKG_VERSION"));
+    match serde_json::to_string_pretty(&document) {
+        Ok(json) => {
+            println!("{json}");
+            ExitCode::SUCCESS
+        }
+        Err(_) => ExitCode::from(3),
+    }
+}
+
+/// Pure status document, testable without a network or a live config.
+pub fn status_document(config: &AgentConfig, version: &str) -> Value {
+    json!({
+        "service": "node-agent",
+        "version": version,
+        "status": "ok",
+        "mode": "local-config",
+        "config": config.summary(),
+        "operations": [
+            "host.cpu.inspect", "host.memory.inspect", "host.disk.inspect",
+            "host.filesystem.inspect", "host.network.inspect", "host.uptime.inspect"
+        ],
+        "privileged_operations": false,
+    })
+}
+
+async fn run_serve(
+    config_path: &str,
+    max_results: Option<usize>,
+    max_sessions: Option<usize>,
+) -> ExitCode {
+    let config = match AgentConfig::load(config_path, &ProcessEnv) {
+        Ok(config) => config,
+        Err(error) => {
+            eprintln!("node-agent: {error}");
+            return ExitCode::from(2);
+        }
+    };
+    let logger = JsonLogger::stderr(level(config.log_level));
+    let token = match load_enrollment_token(&config.enrollment_token_file) {
+        Ok(token) => token,
+        Err(error) => {
+            logger.error(
+                "config_invalid",
+                Map::from_iter([("code".to_owned(), json!(error.code()))]),
+            );
+            return ExitCode::from(2);
+        }
+    };
+    let trusted = match TrustedKey::new(
+        config.trusted_grant_key_id.clone(),
+        config.trusted_grant_public_key_hex.clone(),
+    ) {
+        Ok(trusted) => trusted,
+        Err(_) => {
+            logger.error(
+                "config_invalid",
+                Map::from_iter([("code".to_owned(), json!("config_invalid_field"))]),
+            );
+            return ExitCode::from(2);
+        }
+    };
+    let material = match read_tls_material(&config) {
+        Ok(material) => material,
+        Err(()) => {
+            logger.error(
+                "tls_material_unavailable",
+                Map::from_iter([("code".to_owned(), json!("tls_material_unavailable"))]),
+            );
+            return ExitCode::from(2);
+        }
+    };
+    let domain = match endpoint_host(&config.control_endpoint) {
+        Some(domain) => domain,
+        None => {
+            logger.error(
+                "config_invalid",
+                Map::from_iter([("code".to_owned(), json!("config_invalid_field"))]),
+            );
+            return ExitCode::from(2);
+        }
+    };
+    let tls = client_tls_config(
+        material.ca,
+        material.certificate,
+        material.private_key,
+        &domain,
+    );
+    let endpoint = match Channel::from_shared(config.control_endpoint.clone()) {
+        Ok(endpoint) => endpoint,
+        Err(_) => return ExitCode::from(2),
+    };
+    let endpoint = match endpoint.tls_config(tls) {
+        Ok(endpoint) => endpoint,
+        Err(_) => return ExitCode::from(2),
+    };
+
+    let mut attempt = 0u32;
+    let mut sessions = 0usize;
+    let results_per_session = max_results.unwrap_or(config.max_results_per_session);
+    loop {
+        if max_sessions.is_some_and(|limit| sessions >= limit) {
+            return ExitCode::SUCCESS;
+        }
+        let channel = tokio::select! {
+            _ = shutdown_signal() => {
+                logger.info("shutdown_requested", Map::new());
+                return ExitCode::SUCCESS;
+            }
+            connected = endpoint.connect() => match connected {
+                Ok(channel) => channel,
+                Err(error) => {
+                    attempt = attempt.saturating_add(1);
+                    let delay = config.reconnect_delay(attempt);
+                    logger.warn(
+                        "connect_failed",
+                        Map::from_iter([
+                            ("code".to_owned(), json!("transport_connect_failed")),
+                            ("attempt".to_owned(), json!(attempt)),
+                            ("retry_in_ms".to_owned(), json!(delay.as_millis() as u64)),
+                            ("error".to_owned(), json!(error.to_string())),
+                        ]),
+                    );
+                    tokio::select! {
+                        _ = shutdown_signal() => return ExitCode::SUCCESS,
+                        _ = tokio::time::sleep(delay) => {}
+                    }
+                    continue;
+                }
+            }
+        };
+
+        let runtime = AgentRuntime::new(
+            Arc::new(LocalPolicy::default()),
+            Arc::new(SystemDiagnostics),
+            MAX_OUTPUT_BYTES,
+        );
+        let runner = AgentRunner::new(
+            RunnerConfig::new(
+                config.tenant_id.clone(),
+                config.host_id.clone(),
+                config.environment.clone(),
+                config.agent_id.clone(),
+                config.diagnostics.iter().cloned().collect(),
+                token.expose_secret(),
+                format!("serve-{}", now_unix_ms()),
+            ),
+            GrantVerifier::new(trusted.clone()),
+            runtime,
+        );
+        logger.info(
+            "session_connecting",
+            Map::from_iter([
+                ("agent_id".to_owned(), json!(config.agent_id)),
+                ("attempt".to_owned(), json!(attempt)),
+            ]),
+        );
+        tokio::select! {
+            _ = shutdown_signal() => {
+                logger.info("shutdown_requested", Map::new());
+                return ExitCode::SUCCESS;
+            }
+            outcome = runner.run(channel, results_per_session) => match outcome {
+                Ok(summary) => {
+                    attempt = 0;
+                    sessions += 1;
+                    logger.info(
+                        "session_complete",
+                        Map::from_iter([
+                            ("session_id".to_owned(), json!(summary.session_id)),
+                            ("results_accepted".to_owned(), json!(summary.results_accepted)),
+                        ]),
+                    );
+                }
+                Err(error) => {
+                    attempt = attempt.saturating_add(1);
+                    let delay = config.reconnect_delay(attempt);
+                    logger.warn(
+                        "session_failed",
+                        Map::from_iter([
+                            ("code".to_owned(), json!("session_failed")),
+                            ("attempt".to_owned(), json!(attempt)),
+                            ("retry_in_ms".to_owned(), json!(delay.as_millis() as u64)),
+                            ("error".to_owned(), json!(error.to_string())),
+                        ]),
+                    );
+                    tokio::select! {
+                        _ = shutdown_signal() => return ExitCode::SUCCESS,
+                        _ = tokio::time::sleep(delay) => {}
+                    }
+                }
+            }
+        }
+    }
+}
+
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    #[cfg(unix)]
+    let terminate = async {
+        if let Ok(mut signal) =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        {
+            signal.recv().await;
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+    tokio::select! {
+        _ = ctrl_c => {}
+        _ = terminate => {}
+    }
+}
+
+/// CA certificate, client certificate, and client private key PEMs.
+struct TlsMaterial {
+    ca: Vec<u8>,
+    certificate: Vec<u8>,
+    private_key: Vec<u8>,
+}
+
+fn read_tls_material(config: &AgentConfig) -> Result<TlsMaterial, ()> {
+    let ca = std::fs::read(&config.ca_file).map_err(|_| ())?;
+    let certificate = std::fs::read(&config.certificate_file).map_err(|_| ())?;
+    let private_key = std::fs::read(&config.private_key_file).map_err(|_| ())?;
+    if ca.is_empty() || certificate.is_empty() || private_key.is_empty() {
+        return Err(());
+    }
+    Ok(TlsMaterial {
+        ca,
+        certificate,
+        private_key,
+    })
+}
+
+/// Extract the TLS domain name from an `https://host[:port][/path]` endpoint.
+pub fn endpoint_host(endpoint: &str) -> Option<String> {
+    let rest = endpoint.strip_prefix("https://")?;
+    let authority = rest.split('/').next()?;
+    if authority.is_empty() {
+        return None;
+    }
+    let host = if let Some(inner) = authority.strip_prefix('[') {
+        inner.split(']').next()?
+    } else {
+        authority.split(':').next()?
+    };
+    if host.is_empty() {
+        None
+    } else {
+        Some(host.to_owned())
+    }
+}
+
+fn level(level: agent_config::LogLevel) -> EventLevel {
+    match level {
+        agent_config::LogLevel::Debug => EventLevel::Debug,
+        agent_config::LogLevel::Info => EventLevel::Info,
+        agent_config::LogLevel::Warn => EventLevel::Warn,
+        agent_config::LogLevel::Error => EventLevel::Error,
+    }
+}
+
+fn parse_command(args: &[String]) -> Result<Command, String> {
+    if args.is_empty() {
+        return Ok(Command::Help);
+    }
+    match args[0].as_str() {
+        "--help" | "-h" | "help" => Ok(Command::Help),
+        "--version" | "-V" | "version" => Ok(Command::Version),
+        "status" => Ok(Command::Status {
+            config: option_value(args, "--config")?.to_owned(),
+        }),
+        "serve" => Ok(Command::Serve {
+            config: option_value(args, "--config")?.to_owned(),
+            max_results: optional_number(args, "--max-results")?,
+            max_sessions: optional_number(args, "--max-sessions")?,
+        }),
+        _ => Ok(Command::Once(parse_args(args)?)),
+    }
+}
+
+fn option_value<'a>(args: &'a [String], name: &str) -> Result<&'a str, String> {
+    let index = args
+        .iter()
+        .position(|arg| arg == name)
+        .ok_or_else(|| format!("{name} is required"))?;
+    args.get(index + 1)
+        .map(String::as_str)
+        .ok_or_else(|| format!("{name} requires a value"))
+}
+
+fn optional_number(args: &[String], name: &str) -> Result<Option<usize>, String> {
+    let Some(index) = args.iter().position(|arg| arg == name) else {
+        return Ok(None);
+    };
+    let value = args
+        .get(index + 1)
+        .ok_or_else(|| format!("{name} requires a value"))?;
+    value
+        .parse::<usize>()
+        .map(Some)
+        .map_err(|_| format!("{name} must be a positive integer"))
 }
 
 fn parse_args(args: &[String]) -> Result<Cli, String> {
@@ -131,6 +484,8 @@ fn print_usage() {
          \n\
          Usage:\n\
            node-agent --operation <operation-id> [--arguments <json>] [--request-id <id>] [--pretty]\n\
+           node-agent status --config <path>\n\
+           node-agent serve --config <path> [--max-results <n>] [--max-sessions <n>]\n\
          \n\
          Registered R0 operations:\n\
            host.cpu.inspect\n\
@@ -140,7 +495,130 @@ fn print_usage() {
            host.network.inspect\n\
            host.uptime.inspect\n\
          \n\
-         The agent is unprivileged, offline, and accepts no shell or SQL command.",
+         The agent is unprivileged and accepts no shell or SQL command.\n\
+         `serve` uses the control-plane endpoint, TLS files, enrollment token\n\
+         file, and trusted grant key from the configuration document.\n\
+         OPS_AGENT_<FIELD> environment variables override allowlisted fields.",
         env!("CARGO_PKG_VERSION")
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(values: &[&str]) -> Vec<String> {
+        values.iter().map(|value| (*value).to_owned()).collect()
+    }
+
+    #[test]
+    fn the_one_shot_mode_is_unchanged() {
+        match parse_command(&args(&[
+            "--operation",
+            "host.memory.inspect",
+            "--request-id",
+            "req-1",
+            "--pretty",
+        ]))
+        .expect("parse")
+        {
+            Command::Once(cli) => {
+                assert_eq!(cli.operation, "host.memory.inspect");
+                assert_eq!(cli.request_id, "req-1");
+                assert!(cli.pretty);
+            }
+            _ => panic!("expected one-shot mode"),
+        }
+        assert!(parse_command(&args(&["--operation"])).is_err());
+        assert!(parse_command(&args(&["--unknown"])).is_err());
+    }
+
+    #[test]
+    fn status_and_serve_parse_their_bounded_options() {
+        match parse_command(&args(&["status", "--config", "/etc/ops-agent/agent.json"]))
+            .expect("status")
+        {
+            Command::Status { config } => assert_eq!(config, "/etc/ops-agent/agent.json"),
+            _ => panic!("expected status"),
+        }
+        match parse_command(&args(&[
+            "serve",
+            "--config",
+            "agent.json",
+            "--max-results",
+            "5",
+            "--max-sessions",
+            "2",
+        ]))
+        .expect("serve")
+        {
+            Command::Serve {
+                max_results,
+                max_sessions,
+                ..
+            } => {
+                assert_eq!(max_results, Some(5));
+                assert_eq!(max_sessions, Some(2));
+            }
+            _ => panic!("expected serve"),
+        }
+        assert!(parse_command(&args(&["serve"])).is_err());
+        assert!(parse_command(&args(&["serve", "--config", "x", "--max-results", "x"])).is_err());
+    }
+
+    #[test]
+    fn endpoint_hosts_are_extracted_without_a_url_parser() {
+        assert_eq!(
+            endpoint_host("https://control.example.invalid:7443").as_deref(),
+            Some("control.example.invalid")
+        );
+        assert_eq!(
+            endpoint_host("https://control.example/api").as_deref(),
+            Some("control.example")
+        );
+        assert_eq!(endpoint_host("https://[::1]:7443").as_deref(), Some("::1"));
+        assert_eq!(endpoint_host("http://control.example"), None);
+        assert_eq!(endpoint_host("https://"), None);
+    }
+
+    #[test]
+    fn the_status_document_contains_no_secret() {
+        // Built through the public config type from a temp file.
+        let dir = std::env::temp_dir().join(format!("node-agent-status-{}", now_unix_ms()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let path = dir.join("agent.json");
+        std::fs::write(
+            &path,
+            serde_json::to_vec(&json!({
+                "schema_version": 1,
+                "agent_id": "agent-1",
+                "tenant_id": "tenant-a",
+                "host_id": "host-1",
+                "environment": "prod",
+                "control_endpoint": "https://control.example.invalid:7443",
+                "ca_file": "/etc/ops-agent/ca.pem",
+                "certificate_file": "/etc/ops-agent/agent.pem",
+                "private_key_file": "/etc/ops-agent/agent.key",
+                "enrollment_token_file": "/etc/ops-agent/enrollment.token",
+                "trusted_grant_key_id": "key-1",
+                "trusted_grant_public_key_hex": "ab".repeat(32),
+                "max_concurrent_jobs": 2,
+                "max_results_per_session": 10,
+                "heartbeat_interval_ms": 5000,
+                "reconnect_initial_ms": 500,
+                "reconnect_max_ms": 30000,
+                "log_level": "info",
+                "diagnostics": ["host.memory.inspect"]
+            }))
+            .expect("json"),
+        )
+        .expect("write");
+        let config = AgentConfig::load(&path, &std::collections::BTreeMap::new()).expect("load");
+        let document = status_document(&config, "test");
+        assert_eq!(document["status"], json!("ok"));
+        assert_eq!(document["privileged_operations"], json!(false));
+        assert_eq!(document["config"]["agent_id"], json!("agent-1"));
+        assert!(!document.to_string().contains("enr_"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

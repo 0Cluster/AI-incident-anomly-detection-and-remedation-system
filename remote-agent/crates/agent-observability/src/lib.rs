@@ -9,6 +9,7 @@
 //! context is implemented.
 
 use std::collections::{BTreeMap, VecDeque};
+use std::io::Write;
 use std::sync::{Arc, Mutex};
 
 use agent_redaction::Redactor;
@@ -17,6 +18,119 @@ use serde_json::{Map, Value, json};
 
 pub const DEFAULT_EVENT_CAPACITY: usize = 1_000;
 pub const MAX_EVENT_BYTES: usize = 64 * 1024;
+pub const MAX_LOG_LINE_BYTES: usize = 16 * 1024;
+pub const MAX_LOG_EVENT_CHARS: usize = 128;
+
+/// Ordered log severity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum LogLevel {
+    Debug,
+    Info,
+    Warn,
+    Error,
+}
+
+impl LogLevel {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Debug => "debug",
+            Self::Info => "info",
+            Self::Warn => "warn",
+            Self::Error => "error",
+        }
+    }
+}
+
+/// Minimal structured JSON logger with redaction and a hard line bound.
+///
+/// It is not `tracing` or OpenTelemetry: one JSON object per line, written to a
+/// caller-supplied sink. Fields are redacted before serialization, and an
+/// oversized record is replaced with a bounded marker rather than written
+/// partially.
+pub struct JsonLogger {
+    level: LogLevel,
+    sink: Mutex<Box<dyn Write + Send>>,
+    redactor: Redactor,
+}
+
+impl std::fmt::Debug for JsonLogger {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("JsonLogger")
+            .field("level", &self.level)
+            .field("sink", &"<dynamic>")
+            .finish()
+    }
+}
+
+impl JsonLogger {
+    pub fn new(level: LogLevel, sink: Box<dyn Write + Send>) -> Self {
+        Self {
+            level,
+            sink: Mutex::new(sink),
+            redactor: Redactor::new(),
+        }
+    }
+
+    pub fn stderr(level: LogLevel) -> Self {
+        Self::new(level, Box::new(std::io::stderr()))
+    }
+
+    pub fn level(&self) -> LogLevel {
+        self.level
+    }
+
+    pub fn enabled(&self, level: LogLevel) -> bool {
+        level >= self.level
+    }
+
+    pub fn log(&self, level: LogLevel, event: &str, fields: Map<String, Value>) {
+        if !self.enabled(level) {
+            return;
+        }
+        let event: String = event.chars().take(MAX_LOG_EVENT_CHARS).collect();
+        let redacted = self.redactor.redact_json(&Value::Object(fields));
+        let mut record = json!({
+            "ts": now_unix_ms(),
+            "level": level.as_str(),
+            "event": event,
+            "fields": redacted,
+        });
+        let mut line = serde_json::to_vec(&record).unwrap_or_default();
+        if line.len() > MAX_LOG_LINE_BYTES {
+            let field_count = record["fields"]
+                .as_object()
+                .map(Map::len)
+                .unwrap_or_default();
+            record["fields"] = json!({"truncated": true, "field_count": field_count});
+            line = serde_json::to_vec(&record).unwrap_or_default();
+        }
+        if line.len() > MAX_LOG_LINE_BYTES {
+            return;
+        }
+        line.push(b'\n');
+        if let Ok(mut sink) = self.sink.lock() {
+            let _ = sink.write_all(&line);
+            let _ = sink.flush();
+        }
+    }
+
+    pub fn debug(&self, event: &str, fields: Map<String, Value>) {
+        self.log(LogLevel::Debug, event, fields);
+    }
+
+    pub fn info(&self, event: &str, fields: Map<String, Value>) {
+        self.log(LogLevel::Info, event, fields);
+    }
+
+    pub fn warn(&self, event: &str, fields: Map<String, Value>) {
+        self.log(LogLevel::Warn, event, fields);
+    }
+
+    pub fn error(&self, event: &str, fields: Map<String, Value>) {
+        self.log(LogLevel::Error, event, fields);
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -316,5 +430,116 @@ mod tests {
             )
             .expect("bounded record");
         assert!(recorder.export_jsonl().contains("REDACTED_OVERSIZED_INPUT"));
+    }
+
+    #[derive(Clone)]
+    struct SharedSink(Arc<Mutex<Vec<u8>>>);
+
+    impl Write for SharedSink {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().expect("sink").extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn logger(level: LogLevel) -> (JsonLogger, SharedSink) {
+        let sink = SharedSink(Arc::new(Mutex::new(Vec::new())));
+        (JsonLogger::new(level, Box::new(sink.clone())), sink)
+    }
+
+    fn output(sink: &SharedSink) -> String {
+        String::from_utf8(sink.0.lock().expect("sink").clone()).expect("utf8")
+    }
+
+    #[test]
+    fn levels_filter_and_records_are_structured_json() {
+        let (logger, sink) = logger(LogLevel::Info);
+        logger.debug("hidden", Map::new());
+        logger.info(
+            "started",
+            Map::from_iter([("service".to_owned(), json!("agent"))]),
+        );
+        logger.error("failed", Map::from_iter([("code".to_owned(), json!("x"))]));
+        let lines: Vec<&str> = output(&sink)
+            .lines()
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+            .leak()
+            .iter()
+            .map(|s| s.as_str())
+            .collect();
+        assert_eq!(lines.len(), 2);
+        let first: Value = serde_json::from_str(lines[0]).expect("json");
+        assert_eq!(first["level"], json!("info"));
+        assert_eq!(first["event"], json!("started"));
+        assert_eq!(first["fields"]["service"], json!("agent"));
+    }
+
+    #[test]
+    fn fields_are_redacted_before_writing() {
+        let (logger, sink) = logger(LogLevel::Debug);
+        logger.info(
+            "enrollment",
+            Map::from_iter([
+                ("agent_id".to_owned(), json!("agent-1")),
+                ("token".to_owned(), json!("enr_secret")),
+                ("nested".to_owned(), json!({"password": "hunter2", "ok": 1})),
+            ]),
+        );
+        let written = output(&sink);
+        assert!(written.contains("agent-1"));
+        assert!(!written.contains("enr_secret"));
+        assert!(!written.contains("hunter2"));
+        assert!(written.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn an_oversized_record_is_replaced_with_a_bounded_marker() {
+        let (logger, sink) = logger(LogLevel::Info);
+        let mut fields = Map::new();
+        for index in 0..4_000 {
+            fields.insert(format!("key{index}"), json!(index));
+        }
+        logger.info("wide", fields);
+        let written = output(&sink);
+        assert!(written.len() <= MAX_LOG_LINE_BYTES);
+        let record: Value = serde_json::from_str(written.trim()).expect("json");
+        assert_eq!(record["fields"]["truncated"], json!(true));
+        assert_eq!(record["fields"]["field_count"], json!(4_000));
+    }
+
+    #[test]
+    fn concurrent_writers_produce_whole_lines() {
+        let (logger, sink) = logger(LogLevel::Info);
+        let logger = Arc::new(logger);
+        let mut handles = Vec::new();
+        for worker in 0..4 {
+            let logger = Arc::clone(&logger);
+            handles.push(std::thread::spawn(move || {
+                for index in 0..50 {
+                    logger.info(
+                        "tick",
+                        Map::from_iter([
+                            ("worker".to_owned(), json!(worker)),
+                            ("index".to_owned(), json!(index)),
+                        ]),
+                    );
+                }
+            }));
+        }
+        for handle in handles {
+            handle.join().expect("join");
+        }
+        let written = output(&sink);
+        let lines: Vec<&str> = written.lines().collect();
+        assert_eq!(lines.len(), 200);
+        for line in lines {
+            let record: Value = serde_json::from_str(line).expect("whole line");
+            assert_eq!(record["event"], json!("tick"));
+        }
     }
 }

@@ -59,13 +59,14 @@ Observed:
 ```text
 cargo fmt --check: PASS
 cargo clippy -D warnings: PASS
-cargo test --workspace: 223 passed, 0 failed
+cargo test --workspace: 238 passed, 0 failed
 ```
 
 Test groups:
 
 ```text
 authorization 17
+config 7
 contracts 7
 control 27
 control-api 8
@@ -78,7 +79,7 @@ gate 14
 helper 10
 journal 15
 mcp 4
-observability 3
+observability 7
 outbox 4
 pki 7
 policy 6
@@ -86,7 +87,7 @@ protocol 4
 redaction 10
 session 20
 transport 16
-CLI 5
+CLI 9
 ops-console 3
 playbook 5
 runner 1
@@ -222,6 +223,22 @@ Not implemented:
 - a reconciliation UI or operator workflow.
 
 Details: [docs/architecture/r1f-control-api-reconciliation.md](docs/architecture/r1f-control-api-reconciliation.md).
+
+### Agent foundation: config, logging, status, serve
+
+- `agent-config` loads a bounded versioned JSON document with allowlisted
+  `OPS_AGENT_*` overrides and strict validation; the enrollment token is a
+  separately loaded, redacted secret.
+- `agent-observability` gained a bounded, redacting JSON logger.
+- `node-agent` gained `status` (offline redacted summary) and `serve`
+  (mTLS connect, bounded assignment loop, reconnect backoff with jitter,
+  graceful Ctrl-C/SIGTERM).
+- Measured in debug on the local i3-10110U / 7.7 GiB host: one-shot CLI peak
+  RSS 12.4–12.6 MiB; idle serve in reconnect backoff 10.2 MiB RSS and 0.0 % CPU
+  over 8 s with a graceful SIGTERM exit. Per-process network and loaded-agent
+  behavior were not measured.
+
+Details: [docs/architecture/agent-foundation.md](docs/architecture/agent-foundation.md).
 
 ### Agent execution loop
 

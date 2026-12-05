@@ -509,6 +509,29 @@ and
 - Collected diagnostics are redacted before the output bound and before they
   can reach a result payload, prompt, trace, or log.
 
+## Configuration, status, and serve
+
+The node agent reads a versioned JSON configuration (see
+`docs/architecture/agent-foundation.md`):
+
+```bash
+node-agent status --config /etc/ops-agent/agent.json
+node-agent serve --config /etc/ops-agent/agent.json
+```
+
+`status` validates the document and prints a redacted summary without network
+access. `serve` connects over mTLS, runs assignments through the grant gate,
+reconnects with bounded exponential backoff and jitter, and exits 0 on
+Ctrl-C/SIGTERM. The enrollment token is read from its own file and never logged.
+
+Resource measurement scripts:
+
+```bash
+python3 scripts/measure-resources.py ./target/debug/node-agent \
+  --operation host.memory.inspect --request-id measure-1
+python3 scripts/measure-serve-idle.py ./target/debug/node-agent
+```
+
 ## Build, test, and run
 
 ```bash
@@ -525,10 +548,10 @@ cargo run -q -p node-agent -- \
   --pretty
 ```
 
-Full workspace suite: **223 passed, 0 failed** (authorization 17, contracts 7,
+Full workspace suite: **238 passed, 0 failed** (authorization 17, config 7, contracts 7,
 control 27, control-api 8, control-plane 7, core 10, diagnostics 8, dispatch 2,
-enrollment 10, gate 14, helper 10, journal 15, mcp 4, observability 3, outbox 4,
-pki 7, policy 6, protocol 4, redaction 10, session 20, transport 16, CLI 5,
+enrollment 10, gate 14, helper 10, journal 15, mcp 4, observability 7, outbox 4,
+pki 7, policy 6, protocol 4, redaction 10, session 20, transport 16, CLI 9,
 ops-console 3, playbook 5, runner 1).
 
 Unknown operation and extra-argument behavior:

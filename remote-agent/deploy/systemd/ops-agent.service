@@ -3,14 +3,15 @@ Description=Unprivileged infrastructure operations agent
 After=network-online.target
 Wants=network-online.target
 Documentation=https://example.invalid/ops-agent
-# This unit is a deployment template. The node-agent binary does not yet
-# ship a long-running serve mode; install it only when that exists.
+# The serve mode loads /etc/ops-agent/agent.json, connects over mTLS,
+# executes assignments through the local grant gate, and stops on SIGTERM.
+# This unit is still a template: it has been syntax-checked, not installed.
 
 [Service]
 Type=simple
 User=ops-agent
 Group=ops-agent
-ExecStart=/usr/local/bin/ops-agent serve
+ExecStart=/usr/local/bin/ops-agent serve --config /etc/ops-agent/agent.json
 Restart=on-failure
 RestartSec=5s
 TimeoutStopSec=30s

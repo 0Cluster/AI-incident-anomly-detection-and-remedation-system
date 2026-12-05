@@ -69,7 +69,7 @@ external service, root privilege, hosted credential, or benchmark was used.
 
 - `cargo fmt --all -- --check`: **PASS**.
 - `cargo clippy --workspace --all-targets -- -D warnings`: **PASS**.
-- `cargo test --workspace`: **223 passed, 0 failed**.
+- `cargo test --workspace`: **238 passed, 0 failed**.
 - R1c: exact-match policy, bound approvals, Ed25519 grants, local gate, durable
   job authorization, authorized-only outbox, and control-plane facade.
 - R1d: durable session registration/resume with rotating hashed tokens,
@@ -1134,7 +1134,7 @@ uv run pytest -q
 uv run python -m ai_analyst.evaluation
 ```
 
-The Rust workspace suite is **223 passed, 0 failed**; `cargo fmt` and
+The Rust workspace suite is **238 passed, 0 failed**; `cargo fmt` and
 `cargo clippy --workspace --all-targets -- -D warnings` passed. The tests cover
 the Protobuf contracts, single-use hashed enrollment, session resume and token
 rotation, a real loopback mTLS tonic stream, the durable control-plane store,
@@ -1192,6 +1192,7 @@ duplicate rows from two runs because the sink is append-only.
 - [Architecture: AI investigation workflow](docs/architecture/ai-investigation-workflow.md)
 - [Architecture: Java operations REST facade](docs/architecture/java-operations-rest-facade.md)
 - [Architecture: Playbook registry](docs/architecture/playbook-registry.md)
+- [Architecture: Agent foundation (Phase 1)](docs/architecture/agent-foundation.md)
 - [Architecture: Threat model](docs/architecture/threat-model.md)
 - [Architecture: Remote agent deployment artifacts](docs/architecture/deployment-artifacts.md)
 - [Architecture: R4 bounded redacted telemetry](docs/architecture/r4-observability.md)
