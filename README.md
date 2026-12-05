@@ -211,10 +211,10 @@ planner:
 - `uv run ruff format --check .`: **PASS** (68 files).
 - `uv run ruff check .`: **PASS**.
 - `uv run mypy ai_analyst`: **PASS**, 44 source files.
-- `uv run pytest -q -m 'not integration'`: **121 passed, 4 deselected**.
+- `uv run pytest -q -m 'not integration'`: **136 passed, 4 deselected**.
 - `uv run pytest -q -m integration`: **4 passed** with live local Qdrant and
   Redis.
-- `uv run pytest -q`: **125 passed, 0 failures**.
+- `uv run pytest -q`: **140 passed, 0 failures**.
 - `uv run python -m ai_analyst.evaluation`: **20 cases, 17 passed, 3 failed,
   0 inconclusive, gate passed**. Average faithfulness 4.55, answer relevance
   4.60, context relevance 4.30.
@@ -1122,9 +1122,9 @@ revocation checks, certificate issuance/rotation/CRL, the MCP gateway, bounded
 redacted telemetry, the helper protocol with a mock backend, and redaction. No external network, root privilege, hosted
 credential, or performance measurement was used.
 
-The Day 12 offline suite was **121 passed, 4 deselected**; the optional
+The Day 12 offline suite was **136 passed, 4 deselected**; the optional
 integration subset was **4 passed** with Qdrant `v1.20.3` and Redis
-`7.4.2-alpine`; the full suite was **125 passed**. A real stdio MCP subprocess
+`7.4.2-alpine`; the full suite was **140 passed**. A real stdio MCP subprocess
 smoke completed in 3 hops with three diagnostic observations and three runbook
 sources, and the deterministic evaluation gate passed **17/20** with zero
 inconclusive cases. Hosted provider/planner/judge calls, live Kafka/MySQL, and
@@ -1165,6 +1165,7 @@ duplicate rows from two runs because the sink is append-only.
 ## Documentation
 
 - [Architecture: R2 certificates, helper boundary, and redaction](docs/architecture/r2-certificates-helper-redaction.md)
+- [Architecture: AI investigation workflow](docs/architecture/ai-investigation-workflow.md)
 - [Architecture: R4 bounded redacted telemetry](docs/architecture/r4-observability.md)
 - [Architecture: R3 MCP remote operations](docs/architecture/r3-mcp-remote-operations.md)
 - [Architecture: R2b durable certificate records and CRL enforcement](docs/architecture/r2b-durable-certificates-crl.md)

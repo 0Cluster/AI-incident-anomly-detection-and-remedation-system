@@ -247,6 +247,16 @@ Not implemented:
 
 Details: [docs/architecture/r1e-authorized-assignment-transport.md](docs/architecture/r1e-authorized-assignment-transport.md).
 
+### AI investigation workflow
+
+`ai_analyst.workflow` implements the explicit state graph from incident
+creation through post-execution verification. It has typed evidence, bounded
+diagnostic hops, policy/approval/grant/execution ports, separation of duties,
+prompt-injection filtering of untrusted tool output, and redacted trace events.
+A command result alone never resolves an incident. Offline suite: 136 passed.
+
+Details: [docs/architecture/ai-investigation-workflow.md](docs/architecture/ai-investigation-workflow.md).
+
 ### Operator workflow
 
 `apps/ops-console` provides bounded commands for pending jobs, dispatch plans,
@@ -1019,9 +1029,9 @@ Observed:
 ruff format --check: PASS (68 files)
 ruff check: PASS
 mypy: PASS (44 source files)
-offline pytest: 121 passed, 4 deselected
+offline pytest: 136 passed, 4 deselected
 integration pytest: 4 passed
-full pytest: 125 passed, 0 failures
+full pytest: 140 passed, 0 failures
 evaluation: 20 cases, 17 passed, 3 failed, 0 inconclusive,
             gate_passed=true
 evaluation averages: faithfulness 4.55, answer relevance 4.60,

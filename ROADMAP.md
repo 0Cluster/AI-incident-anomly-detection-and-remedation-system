@@ -153,6 +153,10 @@ R1h adds one shared dispatch coordinator:
 R2c binds the verified client certificate to the enrolled tenant, host, and
 agent identity before a session is registered.
 
+The AI investigation workflow now implements the explicit state graph with
+typed evidence, bounded diagnostics, mandatory policy/approval/grant/execution
+boundaries, untrusted-output filtering, and redacted traces.
+
 R4 adds bounded, redacted telemetry:
 
 - `agent-observability::Recorder` with a bounded ring, redacted fields,
@@ -440,8 +444,8 @@ and [remote-agent/README.md](remote-agent/README.md).
 
 Day 12 added the bounded ReAct incident investigator, the read-only Platform MCP
 diagnostics server, and the deterministic 20-case RAG evaluation gate. The
-recorded offline suite was **121 passed, 4 deselected**, the optional integration
-subset was **4 passed**, the full suite was **125 passed**, and the evaluation
+recorded offline suite was **136 passed, 4 deselected**, the optional integration
+subset was **4 passed**, the full suite was **140 passed**, and the evaluation
 gate passed **17/20** with zero inconclusive cases. Hosted planner/judge calls,
 live Kafka/MySQL diagnostics, and Streamable HTTP were **NOT RUN**. Details are
 in [docs/architecture/day-12-mcp-react.md](docs/architecture/day-12-mcp-react.md).
