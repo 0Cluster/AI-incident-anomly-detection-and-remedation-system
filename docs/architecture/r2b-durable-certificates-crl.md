@@ -79,7 +79,11 @@ Coverage includes:
 - a revoked client certificate is rejected at `Open` with
   `pki_certificate_revoked`.
 
-No external CA, hosted credential, root privilege, or benchmark was used.
+R2c later bound the presented client certificate to the enrolled tenant, host,
+and agent identity: a certificate issued for a different agent is denied at the
+session boundary with `certificate_binding_mismatch`, and non-client certificate
+use is denied at `Open`. The full workspace suite is **207 passed, 0 failed**
+(transport 16).
 
 ## 5. Remaining risks
 

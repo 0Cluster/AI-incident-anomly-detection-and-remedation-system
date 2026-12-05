@@ -53,7 +53,7 @@ use agent_enrollment::{
 };
 use agent_gate::{GateError, SessionBinding, verify_assignment};
 use agent_journal::{JobState, Journal};
-use agent_pki::CertificateAuthority;
+use agent_pki::{CertificateAuthority, CertificateRecord, CertificateUse};
 use agent_session::{AgentSession, AssignmentOutcome, SessionConfig, SessionError};
 use tokio::sync::mpsc;
 use tokio_stream::Stream;
@@ -693,6 +693,7 @@ impl TransportService {
         self,
         mut stream: Streaming<AgentMessage>,
         sender: mpsc::Sender<Result<ServerMessage, Status>>,
+        certificate_identity: Option<CertificateRecord>,
     ) {
         let first = match stream.message().await {
             Ok(Some(message)) => message,
@@ -783,6 +784,17 @@ impl TransportService {
                 return;
             }
         };
+
+        if let Some(certificate) = &certificate_identity
+            && (certificate.tenant_id != session.tenant_id()
+                || certificate.host_id != session.host_id()
+                || certificate.agent_id != session.agent_id())
+        {
+            let _ = sender
+                .send(Ok(denial_hello("certificate_binding_mismatch")))
+                .await;
+            return;
+        }
 
         let session_id = session.session_id().to_owned();
         let session = Arc::new(Mutex::new(session));
@@ -923,7 +935,7 @@ impl AgentTransport for TransportService {
             .lock()
             .map_err(|_| Status::internal("certificate_authority_unavailable"))?
             .clone();
-        if let Some(authority) = authority {
+        let certificate_identity = if let Some(authority) = authority {
             let der = request
                 .peer_certs()
                 .and_then(|certificates| {
@@ -936,16 +948,24 @@ impl AgentTransport for TransportService {
                 .lock()
                 .map_err(|_| Status::internal("certificate_authority_unavailable"))?;
             let now_ms = now_unix_ms();
-            authority
+            let record = authority
                 .verify_der(&der, now_ms)
                 .map_err(|error| Status::unauthenticated(error.code()))?;
-        }
+            if record.use_case != CertificateUse::Client {
+                return Err(Status::unauthenticated("certificate_use_mismatch"));
+            }
+            Some(record)
+        } else {
+            None
+        };
 
         let (sender, receiver) = mpsc::channel(SESSION_CHANNEL_CAPACITY);
         let service = self.clone();
         let stream = request.into_inner();
         tokio::spawn(async move {
-            service.run_connection(stream, sender).await;
+            service
+                .run_connection(stream, sender, certificate_identity)
+                .await;
         });
         Ok(Response::new(Box::pin(ReceiverStream::new(receiver))))
     }
@@ -1999,7 +2019,11 @@ mod tests {
         );
     }
 
-    async fn start_ca_server(label: &str, revoke_client: bool) -> (TestServer, String, String) {
+    async fn start_ca_server(
+        label: &str,
+        revoke_client: bool,
+        client_agent: &str,
+    ) -> (TestServer, String, String) {
         let directory = std::env::temp_dir().join(format!(
             "agent-transport-ca-{label}-{}-{}",
             std::process::id(),
@@ -2031,8 +2055,8 @@ mod tests {
             .issue(
                 "tenant-a",
                 "host-1",
-                "agent-1",
-                "agent-1",
+                client_agent,
+                client_agent,
                 CertificateUse::Client,
                 MIN_CERT_TTL_MS,
                 now,
@@ -2084,7 +2108,7 @@ mod tests {
 
     #[tokio::test]
     async fn ca_verifier_accepts_a_known_client_certificate() {
-        let (server, _, _) = start_ca_server("known", false).await;
+        let (server, _, _) = start_ca_server("known", false, "agent-1").await;
         let issued = server
             .service
             .issue_enrollment(
@@ -2103,7 +2127,8 @@ mod tests {
 
     #[tokio::test]
     async fn ca_verifier_rejects_a_revoked_client_certificate() {
-        let (server, client_cert_pem, client_key_pem) = start_ca_server("revoked", true).await;
+        let (server, client_cert_pem, client_key_pem) =
+            start_ca_server("revoked", true, "agent-1").await;
         let tls = client_tls_config(
             &server.pki.ca_pem,
             &client_cert_pem,
@@ -2131,5 +2156,54 @@ mod tests {
             .expect_err("revoked certificate");
         assert_eq!(error.code(), tonic::Code::Unauthenticated);
         assert!(error.message().contains("pki_certificate_revoked"));
+    }
+
+    #[tokio::test]
+    async fn ca_verifier_rejects_a_certificate_bound_to_another_agent() {
+        let (server, client_cert_pem, client_key_pem) =
+            start_ca_server("wrong-agent", false, "agent-2").await;
+        let issued = server
+            .service
+            .issue_enrollment(
+                "tenant-a",
+                "host-1",
+                "prod",
+                "agent-1",
+                capabilities(&["host.uptime.inspect"]),
+                MIN_TTL_MS,
+                now_unix_ms(),
+            )
+            .expect("issue");
+        let tls = client_tls_config(
+            &server.pki.ca_pem,
+            &client_cert_pem,
+            &client_key_pem,
+            "localhost",
+        );
+        let channel = Channel::from_shared(format!("https://localhost:{}", server.address.port()))
+            .expect("endpoint")
+            .tls_config(tls)
+            .expect("client tls")
+            .connect()
+            .await
+            .expect("connect");
+        let mut client = client(channel);
+        let (sender, receiver) = mpsc::channel(4);
+        sender
+            .send(hello(issued.expose_secret()))
+            .await
+            .expect("hello queued");
+        let mut stream = client
+            .open(ReceiverStream::new(receiver))
+            .await
+            .expect("open")
+            .into_inner();
+        let response = stream.message().await.expect("denial").expect("message");
+        let denial = match response.body {
+            Some(server_message::Body::Hello(hello)) => hello,
+            other => panic!("expected denial hello, got {other:?}"),
+        };
+        assert_eq!(denial.denial_code, "certificate_binding_mismatch");
+        assert_eq!(server.service.connected_sessions().expect("sessions"), 0);
     }
 }

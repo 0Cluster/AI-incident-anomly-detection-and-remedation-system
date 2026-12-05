@@ -57,7 +57,7 @@ Observed:
 ```text
 cargo fmt --check: PASS
 cargo clippy -D warnings: PASS
-cargo test --workspace: 206 passed, 0 failed
+cargo test --workspace: 207 passed, 0 failed
 ```
 
 Test groups:
@@ -83,7 +83,7 @@ policy 6
 protocol 4
 redaction 10
 session 20
-transport 15
+transport 16
 CLI 5
 ```
 
@@ -263,6 +263,13 @@ exporters, distributed trace context, sampling, per-tenant telemetry isolation,
 benchmarks, crash injection, or long-running load tests.
 
 Details: [docs/architecture/r4-observability.md](docs/architecture/r4-observability.md).
+
+### R2c — certificate identity binding
+
+The transport now checks the verified client certificate's tenant, host, and
+agent against the enrolled session identity before registering the stream. A
+certificate for a different agent is denied with `certificate_binding_mismatch`,
+and a non-client certificate use is denied at gRPC Open.
 
 ### R3 — MCP remote-operation gateway
 
