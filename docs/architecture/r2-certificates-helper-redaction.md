@@ -74,7 +74,8 @@ Not implemented / not verified:
 - no real privilege separation can be verified in this environment;
 - the backend is an in-process trait; no R1+ privileged operation exists;
 - no systemd unit, socket activation, seccomp/landlock profile, or sandbox;
-- no durable helper audit sink; the returned audit is in-process only;
+- the returned audit can now be persisted to a durable, fsynced JSONL sink
+  (`FileAuditSink`) containing only the secret-free summary;
 - no broker/client reconnect, concurrency, or timeout test beyond the socket
   read/write timeout.
 

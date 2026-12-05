@@ -15,7 +15,8 @@
 //! separation and the installed helper binary remain unimplemented. The tests
 //! run over a real Unix socket with a mock backend.
 
-use std::io::{Read, Write};
+use std::fs::{File, OpenOptions};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -115,13 +116,118 @@ impl HelperResponse {
 
 /// Audit summary emitted for every accepted connection. It intentionally omits
 /// arguments, output, grants, and approval material.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HelperAudit {
     pub request_id: String,
     pub operation_id: String,
     pub status: HelperStatus,
     pub verification: VerificationOutcome,
     pub error_code: Option<String>,
+}
+
+/// Durable audit boundary. A helper must not silently drop an audit record.
+pub trait HelperAuditSink {
+    fn record(&mut self, audit: &HelperAudit, now_ms: u64) -> Result<(), HelperError>;
+}
+
+const AUDIT_SCHEMA_VERSION: u32 = 1;
+const MAX_AUDIT_RECORDS: u64 = 1_000_000;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct AuditEntry {
+    schema_version: u32,
+    seq: u64,
+    recorded_at_unix_ms: u64,
+    audit: HelperAudit,
+}
+
+/// Append-only, fsynced audit log. It stores the secret-free [`HelperAudit`]
+/// summary only: no arguments, output, grant, approval, or prompt.
+pub struct FileAuditSink {
+    file: File,
+    path: PathBuf,
+    next_seq: u64,
+}
+
+impl std::fmt::Debug for FileAuditSink {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("FileAuditSink")
+            .field("path", &self.path)
+            .field("next_seq", &self.next_seq)
+            .finish()
+    }
+}
+
+impl FileAuditSink {
+    pub fn open(path: impl AsRef<Path>) -> Result<Self, HelperError> {
+        let path = path.as_ref().to_path_buf();
+        let mut file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&path)?;
+        let mut next_seq = 0u64;
+        let mut reader = BufReader::new(file.try_clone()?);
+        loop {
+            let mut line = String::new();
+            let read = reader.read_line(&mut line)?;
+            if read == 0 {
+                break;
+            }
+            if !line.ends_with('\n') {
+                let position = reader.stream_position()?;
+                file.set_len(position.saturating_sub(read as u64))?;
+                break;
+            }
+            let entry: AuditEntry = serde_json::from_str(&line)
+                .map_err(|_| HelperError::InvalidField("audit_record"))?;
+            if entry.schema_version != AUDIT_SCHEMA_VERSION || entry.seq != next_seq {
+                return Err(HelperError::InvalidField("audit_record"));
+            }
+            next_seq += 1;
+        }
+        file.seek(SeekFrom::End(0))?;
+        Ok(Self {
+            file,
+            path,
+            next_seq,
+        })
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn record_count(&self) -> u64 {
+        self.next_seq
+    }
+}
+
+impl HelperAuditSink for FileAuditSink {
+    fn record(&mut self, audit: &HelperAudit, now_ms: u64) -> Result<(), HelperError> {
+        if now_ms == 0 {
+            return Err(HelperError::InvalidField("now_ms"));
+        }
+        if self.next_seq >= MAX_AUDIT_RECORDS {
+            return Err(HelperError::InvalidField("audit_full"));
+        }
+        let entry = AuditEntry {
+            schema_version: AUDIT_SCHEMA_VERSION,
+            seq: self.next_seq,
+            recorded_at_unix_ms: now_ms,
+            audit: audit.clone(),
+        };
+        let mut line = serde_json::to_vec(&entry)?;
+        line.push(b'\n');
+        self.file.seek(SeekFrom::End(0))?;
+        self.file.write_all(&line)?;
+        self.file.flush()?;
+        self.file.sync_data()?;
+        self.next_seq += 1;
+        Ok(())
+    }
 }
 
 /// Backend invoked only after the grant has been verified.
@@ -196,6 +302,7 @@ pub struct HelperServer {
     allowed_uid: u32,
     verifier: GrantVerifier,
     timeout: Duration,
+    audit_sink: Option<Box<dyn HelperAuditSink>>,
 }
 
 impl HelperServer {
@@ -215,11 +322,19 @@ impl HelperServer {
             allowed_uid,
             verifier,
             timeout: Duration::from_millis(DEFAULT_HELPER_TIMEOUT_MS),
+            audit_sink: None,
         })
     }
 
     pub fn socket_path(&self) -> &Path {
         &self.socket_path
+    }
+
+    /// Persist every handled request's audit summary. A sink error is returned
+    /// to the caller instead of being dropped.
+    pub fn with_audit_sink(mut self, sink: Box<dyn HelperAuditSink>) -> Self {
+        self.audit_sink = Some(sink);
+        self
     }
 
     /// Serve exactly one connection from the expected peer and return its audit.
@@ -266,13 +381,17 @@ impl HelperServer {
             },
         };
         write_frame(&mut stream, &response)?;
-        Ok(HelperAudit {
+        let audit = HelperAudit {
             request_id: response.request_id.clone(),
             operation_id: request.authorization.operation_id.clone(),
             status: response.status,
             verification: response.verification,
             error_code: response.error_code.clone(),
-        })
+        };
+        if let Some(sink) = self.audit_sink.as_mut() {
+            sink.record(&audit, now_ms)?;
+        }
+        Ok(audit)
     }
 
     fn authorize_and_execute(
@@ -726,5 +845,88 @@ mod tests {
             Some("helper_backend_failed")
         );
         assert!(response.result.is_none());
+    }
+
+    #[test]
+    fn audit_records_are_durable_and_secret_free() {
+        let dir = TempDir::new();
+        let audit_path = dir.path.join("helper-audit.jsonl");
+        let (request, trusted) = material();
+        let sink = FileAuditSink::open(&audit_path).expect("sink");
+        let mut server =
+            HelperServer::bind(dir.socket(), current_uid(), GrantVerifier::new(trusted))
+                .expect("bind")
+                .with_audit_sink(Box::new(sink));
+        let mut backend = FakeBackend::new(VerificationOutcome::Verified);
+
+        let mut responses = Vec::new();
+        for _ in 0..2 {
+            let socket = server.socket_path().to_path_buf();
+            let client_request = request.clone();
+            let client = std::thread::spawn(move || {
+                call_helper(&socket, &client_request, Duration::from_secs(2))
+            });
+            server
+                .accept_and_serve(&mut backend, NOW + 3)
+                .expect("serve");
+            responses.push(client.join().expect("join").expect("call"));
+        }
+        assert_eq!(responses[0].status, HelperStatus::Completed);
+        assert_eq!(responses[1].status, HelperStatus::Denied);
+
+        let written = std::fs::read_to_string(&audit_path).expect("audit file");
+        let lines: Vec<&str> = written.lines().collect();
+        assert_eq!(lines.len(), 2);
+        assert!(written.contains("\"operation_id\":\"host.cpu.inspect\""));
+        assert!(written.contains("authorization_replayed_grant"));
+        // No grant, argument, approval, or output material is persisted.
+        assert!(!written.contains("grant-"));
+        assert!(!written.contains("arguments"));
+        assert!(!written.contains("\"data\""));
+        assert!(!written.contains(&request.grant.binding.nonce));
+
+        let reopened = FileAuditSink::open(&audit_path).expect("reopen");
+        assert_eq!(reopened.record_count(), 2);
+    }
+
+    #[test]
+    fn a_torn_audit_tail_is_truncated_and_a_corrupt_record_fails_closed() {
+        let dir = TempDir::new();
+        let audit_path = dir.path.join("audit.jsonl");
+        std::fs::write(&audit_path, b"{\"schema_version\":1,").expect("partial");
+        let sink = FileAuditSink::open(&audit_path).expect("truncates torn tail");
+        assert_eq!(sink.record_count(), 0);
+        drop(sink);
+
+        std::fs::write(&audit_path, b"not json\n").expect("corrupt");
+        let error = FileAuditSink::open(&audit_path).expect_err("fails closed");
+        assert_eq!(error.code(), "helper_invalid_field");
+    }
+
+    struct FailingSink;
+
+    impl HelperAuditSink for FailingSink {
+        fn record(&mut self, _audit: &HelperAudit, _now_ms: u64) -> Result<(), HelperError> {
+            Err(HelperError::InvalidField("audit_sink"))
+        }
+    }
+
+    #[test]
+    fn a_sink_failure_is_returned_instead_of_dropped() {
+        let dir = TempDir::new();
+        let (request, trusted) = material();
+        let mut server =
+            HelperServer::bind(dir.socket(), current_uid(), GrantVerifier::new(trusted))
+                .expect("bind")
+                .with_audit_sink(Box::new(FailingSink));
+        let mut backend = FakeBackend::new(VerificationOutcome::Verified);
+        let socket = server.socket_path().to_path_buf();
+        let client =
+            std::thread::spawn(move || call_helper(&socket, &request, Duration::from_secs(2)));
+        let error = server
+            .accept_and_serve(&mut backend, NOW + 4)
+            .expect_err("sink failure");
+        assert_eq!(error.code(), "helper_invalid_field");
+        let _ = client.join().expect("join");
     }
 }

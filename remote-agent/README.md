@@ -525,9 +525,9 @@ cargo run -q -p node-agent -- \
   --pretty
 ```
 
-Full workspace suite: **220 passed, 0 failed** (authorization 17, contracts 7,
+Full workspace suite: **223 passed, 0 failed** (authorization 17, contracts 7,
 control 27, control-api 8, control-plane 7, core 10, diagnostics 8, dispatch 2,
-enrollment 10, gate 14, helper 7, journal 15, mcp 4, observability 3, outbox 4,
+enrollment 10, gate 14, helper 10, journal 15, mcp 4, observability 3, outbox 4,
 pki 7, policy 6, protocol 4, redaction 10, session 20, transport 16, CLI 5,
 ops-console 3, playbook 5, runner 1).
 
