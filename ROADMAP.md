@@ -158,6 +158,9 @@ typed evidence, bounded diagnostics, mandatory policy/approval/grant/execution
 boundaries, untrusted-output filtering, and redacted traces
 (`services/ai-analyst/ai_analyst/workflow.py`, 15 tests).
 
+`agent-playbook` adds an immutable, signed, versioned playbook registry; it is
+not yet consulted by grant issuance.
+
 `services/operations-service` pins the versioned Java control-plane REST
 contract with deterministic risk policy, idempotent job intent, a distinct-human
 approval boundary with exact request digests, tenant-scoped audit, and an inert
@@ -201,11 +204,11 @@ Evidence:
 
 - `cargo fmt --all -- --check`: PASS.
 - `cargo clippy --workspace --all-targets -- -D warnings`: PASS.
-- `cargo test --workspace`: **210 passed, 0 failed**.
+- `cargo test --workspace`: **215 passed, 0 failed**.
 - Groups: authorization 17, contracts 7, control 27, control-api 8,
   control-plane 6, core 10, diagnostics 8, dispatch 2, enrollment 10, gate 11,
   helper 7, journal 15, mcp 4, observability 3, outbox 4, pki 7, policy 6,
-  protocol 4, redaction 10, session 20, transport 16, CLI 5, ops-console 3.
+  protocol 4, redaction 10, session 20, transport 16, CLI 5, ops-console 3, playbook 5.
 
 Not implemented: a production identity provider, token rotation/revocation,
 CRL enforcement, a distributed queue or cross-process job ownership, an executor loop
@@ -450,8 +453,8 @@ and [remote-agent/README.md](remote-agent/README.md).
 
 Day 12 added the bounded ReAct incident investigator, the read-only Platform MCP
 diagnostics server, and the deterministic 20-case RAG evaluation gate. The
-recorded offline suite was **136 passed, 4 deselected**, the optional integration
-subset was **4 passed**, the full suite was **140 passed**, and the evaluation
+recorded offline suite was **121 passed, 4 deselected**, the optional integration
+subset was **4 passed**, the full suite was **125 passed**, and the evaluation
 gate passed **17/20** with zero inconclusive cases. Hosted planner/judge calls,
 live Kafka/MySQL diagnostics, and Streamable HTTP were **NOT RUN**. Details are
 in [docs/architecture/day-12-mcp-react.md](docs/architecture/day-12-mcp-react.md).

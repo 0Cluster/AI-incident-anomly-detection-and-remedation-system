@@ -7,6 +7,7 @@ from dataclasses import dataclass
 import pytest
 from pydantic import ValidationError
 
+from ai_analyst.tracing import LocalExporter, WorkflowTracer
 from ai_analyst.workflow import (
     ALLOWED_DIAGNOSTICS,
     Approval,
@@ -164,6 +165,7 @@ class Execution:
 def engine(
     *,
     planner: Planner | None = None,
+    tracer: WorkflowTracer | None = None,
     diagnostics: DiagnosticPort | None = None,
     policy: PolicyPort | None = None,
     approvals: ApprovalPort | None = None,
@@ -173,6 +175,7 @@ def engine(
 ) -> WorkflowEngine:
     return WorkflowEngine(
         planner=planner,
+        tracer=tracer,
         diagnostics=diagnostics,
         policy=policy,
         approvals=approvals,
@@ -395,3 +398,22 @@ def test_proposal_contract_is_strict() -> None:
             risk_class="R9",
             rationale="x",
         )
+
+
+def test_workflow_emits_redacted_trace_spans() -> None:
+    exporter = LocalExporter(capacity=64)
+    engine(
+        planner=Planner(),
+        diagnostics=Diagnostics(),
+        policy=Policy(effect=PolicyEffect.REQUIRE_APPROVAL),
+        approvals=Approvals(),
+        execution=Execution(),
+        tracer=WorkflowTracer(exporter),
+    ).run(CONTEXT, evidence())
+    exported = exporter.export_jsonl()
+    assert "workflow.incident_created.incident_created" in exported
+    assert "workflow.resolution_assessment.status" in exported
+    assert "agent-ai" not in exported
+    assert all(
+        span.context.trace_id == exporter.spans[0].context.trace_id for span in exporter.spans
+    )

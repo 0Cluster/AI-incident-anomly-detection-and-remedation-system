@@ -69,7 +69,7 @@ external service, root privilege, hosted credential, or benchmark was used.
 
 - `cargo fmt --all -- --check`: **PASS**.
 - `cargo clippy --workspace --all-targets -- -D warnings`: **PASS**.
-- `cargo test --workspace`: **210 passed, 0 failed**.
+- `cargo test --workspace`: **215 passed, 0 failed**.
 - R1c: exact-match policy, bound approvals, Ed25519 grants, local gate, durable
   job authorization, authorized-only outbox, and control-plane facade.
 - R1d: durable session registration/resume with rotating hashed tokens,
@@ -123,7 +123,7 @@ Explicitly **NOT IMPLEMENTED OR NOT VERIFIED** in the current increment:
   verification evidence is required.
 - `mvn -q test`: **205 Java tests passed, 0 failures, 0 errors** (including 6
   new operations-service loopback tests).
-- `uv run pytest -q -m 'not integration'`: **136 passed, 4 deselected**
+- `uv run pytest -q -m 'not integration'`: **142 passed, 4 deselected**
   (including 15 new workflow tests).
 - These adapters are fixtures: no hosted LLM, Qdrant, Kafka, MySQL, or root
   privilege was used. Playbook registry, Langfuse/OTel exporters, and the full
@@ -231,10 +231,10 @@ planner:
 - `uv run ruff format --check .`: **PASS** (68 files).
 - `uv run ruff check .`: **PASS**.
 - `uv run mypy ai_analyst`: **PASS**, 44 source files.
-- `uv run pytest -q -m 'not integration'`: **136 passed, 4 deselected**.
+- `uv run pytest -q -m 'not integration'`: **121 passed, 4 deselected**.
 - `uv run pytest -q -m integration`: **4 passed** with live local Qdrant and
   Redis.
-- `uv run pytest -q`: **140 passed, 0 failures**.
+- `uv run pytest -q`: **125 passed, 0 failures**.
 - `uv run python -m ai_analyst.evaluation`: **20 cases, 17 passed, 3 failed,
   0 inconclusive, gate passed**. Average faithfulness 4.55, answer relevance
   4.60, context relevance 4.30.
@@ -1135,7 +1135,7 @@ uv run pytest -q
 uv run python -m ai_analyst.evaluation
 ```
 
-The Rust workspace suite is **210 passed, 0 failed**; `cargo fmt` and
+The Rust workspace suite is **215 passed, 0 failed**; `cargo fmt` and
 `cargo clippy --workspace --all-targets -- -D warnings` passed. The tests cover
 the Protobuf contracts, single-use hashed enrollment, session resume and token
 rotation, a real loopback mTLS tonic stream, the durable control-plane store,
@@ -1146,9 +1146,10 @@ revocation checks, certificate issuance/rotation/CRL, the MCP gateway, bounded
 redacted telemetry, the helper protocol with a mock backend, and redaction. No external network, root privilege, hosted
 credential, or performance measurement was used.
 
-The Day 12 offline suite was **136 passed, 4 deselected**; the optional
+The Day 12 offline suite was **121 passed, 4 deselected**; the optional
 integration subset was **4 passed** with Qdrant `v1.20.3` and Redis
-`7.4.2-alpine`; the full suite was **140 passed**. A real stdio MCP subprocess
+`7.4.2-alpine`; the full suite was **125 passed**. The current offline suite,
+including the new workflow and tracing tests, is **142 passed, 4 deselected**. A real stdio MCP subprocess
 smoke completed in 3 hops with three diagnostic observations and three runbook
 sources, and the deterministic evaluation gate passed **17/20** with zero
 inconclusive cases. Hosted provider/planner/judge calls, live Kafka/MySQL, and
@@ -1191,6 +1192,7 @@ duplicate rows from two runs because the sink is append-only.
 - [Architecture: R2 certificates, helper boundary, and redaction](docs/architecture/r2-certificates-helper-redaction.md)
 - [Architecture: AI investigation workflow](docs/architecture/ai-investigation-workflow.md)
 - [Architecture: Java operations REST facade](docs/architecture/java-operations-rest-facade.md)
+- [Architecture: Playbook registry](docs/architecture/playbook-registry.md)
 - [Architecture: R4 bounded redacted telemetry](docs/architecture/r4-observability.md)
 - [Architecture: R3 MCP remote operations](docs/architecture/r3-mcp-remote-operations.md)
 - [Architecture: R2b durable certificate records and CRL enforcement](docs/architecture/r2b-durable-certificates-crl.md)

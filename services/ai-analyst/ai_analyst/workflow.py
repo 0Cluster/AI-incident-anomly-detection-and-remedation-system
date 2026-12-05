@@ -21,6 +21,8 @@ from typing import Any, Protocol, runtime_checkable
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from ai_analyst.tracing import WorkflowTracer
+
 MAX_TEXT = 2_000
 MAX_EVIDENCE = 40
 MAX_HYPOTHESES = 10
@@ -351,6 +353,7 @@ class WorkflowEngine:
         grants: GrantPort | None = None,
         execution: ExecutionPort | None = None,
         planner: PlannerPort | None = None,
+        tracer: WorkflowTracer | None = None,
         host_id: str = "host-1",
         max_hops: int = MAX_HOPS,
     ) -> None:
@@ -360,6 +363,7 @@ class WorkflowEngine:
         self.grants = grants
         self.execution = execution
         self.planner = planner
+        self.tracer = tracer
         self.host_id = host_id
         self.max_hops = max(1, min(max_hops, MAX_HOPS))
 
@@ -696,14 +700,17 @@ class WorkflowEngine:
         data: Mapping[str, Any],
     ) -> None:
         states.append(state)
+        redacted = redact_trace_data(data)
         trace.append(
             TraceEvent(
                 sequence=len(trace),
                 state=state,
                 code=code,
-                data=redact_trace_data(data),
+                data=redacted,
             )
         )
+        if self.tracer is not None:
+            self.tracer.state(state.value, code, redacted)
 
     @staticmethod
     def _select_diagnostics(hypotheses: tuple[Hypothesis, ...]) -> tuple[str, ...]:

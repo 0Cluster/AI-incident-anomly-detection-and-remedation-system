@@ -59,7 +59,7 @@ Observed:
 ```text
 cargo fmt --check: PASS
 cargo clippy -D warnings: PASS
-cargo test --workspace: 210 passed, 0 failed
+cargo test --workspace: 215 passed, 0 failed
 ```
 
 Test groups:
@@ -88,6 +88,7 @@ session 20
 transport 16
 CLI 5
 ops-console 3
+playbook 5
 ```
 
 ### R1c — authorization, grants, and outbox
@@ -250,6 +251,15 @@ Not implemented:
 
 Details: [docs/architecture/r1e-authorized-assignment-transport.md](docs/architecture/r1e-authorized-assignment-transport.md).
 
+### Playbook registry
+
+`agent-playbook` implements an immutable, versioned, Ed25519-signed playbook
+registry: content hashing, trusted publishers, registered typed operations only,
+risk/approval consistency, bounded timeout and output, and capability-checked
+selection with an exact parameter hash. It is a tested library (5 tests) and is
+not yet consulted by grant issuance. Details:
+[docs/architecture/playbook-registry.md](docs/architecture/playbook-registry.md).
+
 ### Java operations REST facade
 
 `services/operations-service` is a Java 21 JDK `HttpServer` facade with a
@@ -269,7 +279,8 @@ Details: [docs/architecture/java-operations-rest-facade.md](docs/architecture/ja
 creation through post-execution verification. It has typed evidence, bounded
 diagnostic hops, policy/approval/grant/execution ports, separation of duties,
 prompt-injection filtering of untrusted tool output, and redacted trace events.
-A command result alone never resolves an incident. Offline suite: 136 passed.
+A command result alone never resolves an incident. Current offline suite:
+142 passed (including local trace export).
 
 Details: [docs/architecture/ai-investigation-workflow.md](docs/architecture/ai-investigation-workflow.md).
 
@@ -1045,9 +1056,9 @@ Observed:
 ruff format --check: PASS (68 files)
 ruff check: PASS
 mypy: PASS (44 source files)
-offline pytest: 136 passed, 4 deselected
+offline pytest: 121 passed, 4 deselected
 integration pytest: 4 passed
-full pytest: 140 passed, 0 failures
+full pytest: 125 passed, 0 failures
 evaluation: 20 cases, 17 passed, 3 failed, 0 inconclusive,
             gate_passed=true
 evaluation averages: faithfulness 4.55, answer relevance 4.60,

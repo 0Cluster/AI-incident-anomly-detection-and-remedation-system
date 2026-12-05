@@ -30,6 +30,7 @@ testable pieces:
 17. Durable certificate metadata and revocation enforcement at gRPC Open.
 18. An allowlisted MCP stdio gateway over the authenticated control API.
 19. Bounded, redacted telemetry with counters and JSON Lines export.
+20. An immutable, signed, versioned playbook registry.
 
 It is **not** a deployable remote agent or control plane. The transport is a
 library with a loopback integration test; it is not started by the CLI. There is
@@ -392,6 +393,14 @@ state ordering, `DispatchFailurePolicy`, and reconciliation. Both
 RPC call it. Neither retries or requeues. The API requires an attached transport
 for `Dispatch`.
 
+### Playbook registry
+
+`agent-playbook` verifies Ed25519-signed, content-hashed playbooks from trusted
+publishers, rejects mutable versions and unregistered operations, enforces
+risk/approval and timeout/output bounds, and selects a version only for the
+exact canonical parameter hash and granted capabilities. It is not yet wired
+into grant issuance.
+
 ### R2b — durable certificate records and revocation enforcement
 
 `CertificateStore` persists issued/revoked certificate metadata in a locked,
@@ -506,10 +515,10 @@ cargo run -q -p node-agent -- \
   --pretty
 ```
 
-Full workspace suite: **210 passed, 0 failed** (authorization 17, contracts 7,
+Full workspace suite: **215 passed, 0 failed** (authorization 17, contracts 7,
 control 27, control-api 8, control-plane 6, core 10, diagnostics 8, dispatch 2,
 enrollment 10, gate 11, helper 7, journal 15, mcp 4, observability 3, outbox 4,
-pki 7, policy 6, protocol 4, redaction 10, session 20, transport 16, CLI 5, ops-console 3).
+pki 7, policy 6, protocol 4, redaction 10, session 20, transport 16, CLI 5, ops-console 3, playbook 5).
 
 Unknown operation and extra-argument behavior:
 
