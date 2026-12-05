@@ -110,6 +110,13 @@ message JobAssignment {
   uint64 issued_at_unix_ms = 6;
   uint64 expires_at_unix_ms = 7;
   string nonce = 8;
+  // Version of the playbook that produced this assignment. Part of the signed
+  // grant binding; the agent builds the authorization request from this value.
+  uint32 playbook_version = 9;
+  // Bounded JSON for agent_authorization::GrantEnvelope (signed grant plus
+  // optional approval). Empty for legacy/un-gated assignments; an
+  // authorization-required receiver must reject that case.
+  bytes authorization_json = 10;
 }
 
 message JobProgress {

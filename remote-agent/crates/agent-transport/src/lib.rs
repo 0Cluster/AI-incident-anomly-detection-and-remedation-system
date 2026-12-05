@@ -15,9 +15,15 @@
 //! - A transport loss does not rewrite a running job; the caller must reconcile
 //!   it as `unknown_outcome` if the local outcome is not known.
 //!
-//! This is not a control plane. The service holds one local journal and one
-//! in-memory enrollment authority. It has no persistence, replication, approval,
-//! grant, or audit layer.
+//! The durable enrollment mode uses the R1a/R1b control store. An optional
+//! authorization requirement can be enabled with [`TransportService::require_authorization`]:
+//! every assignment must then carry a [`GrantEnvelope`] that verifies against the
+//! connected session's binding and is fresh. [`TransportService::dispatch_pending_authorized`]
+//! is the adapter from persisted grants to that wire path.
+//!
+//! This is still not a deployed control plane. It has no HTTP API, replication,
+//! signing-key custody, or reconciliation UI, and a failed send leaves the job
+//! in `dispatched` state for explicit reconciliation.
 
 pub mod pb {
     pub use agent_contracts::v1::*;
@@ -28,6 +34,7 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use agent_authorization::{GrantEnvelope, GrantVerifier};
 use agent_contracts::v1::agent_message;
 use agent_contracts::v1::agent_transport_client::AgentTransportClient;
 use agent_contracts::v1::agent_transport_server::{AgentTransport, AgentTransportServer};
@@ -36,11 +43,13 @@ use agent_contracts::{
     AgentMessage, JobAssignment, MAX_MESSAGE_BYTES, PROTOCOL_VERSION, ResultStatus, ServerError,
     ServerHello, ServerMessage,
 };
-use agent_control::ControlStore;
+use agent_control::{ControlError, ControlJob, ControlStore, JobAuthorization};
 use agent_enrollment::{
     EnrollmentAuthority, EnrollmentBinding, EnrollmentConsumer, EnrollmentError, EnrollmentIdentity,
 };
+use agent_gate::{GateError, SessionBinding, verify_assignment};
 use agent_journal::{JobState, Journal};
+use agent_outbox::DispatchOutcome;
 use agent_session::{AgentSession, AssignmentOutcome, SessionConfig, SessionError};
 use tokio::sync::mpsc;
 use tokio_stream::Stream;
@@ -232,6 +241,12 @@ pub enum TransportError {
     Session(#[from] SessionError),
     #[error(transparent)]
     Enrollment(#[from] agent_enrollment::EnrollmentError),
+    #[error(transparent)]
+    Control(#[from] ControlError),
+    #[error("assignment is not authorized: {0}")]
+    Unauthorized(&'static str),
+    #[error("a durable control store is required for authorized dispatch")]
+    DurableStoreRequired,
     #[error("session `{0}` is not connected")]
     UnknownSession(String),
     #[error("session `{0}` closed before the message could be sent")]
@@ -246,6 +261,9 @@ impl TransportError {
     pub fn code(&self) -> &'static str {
         match self {
             Self::Session(error) => error.code(),
+            Self::Control(error) => error.code(),
+            Self::Unauthorized(code) => code,
+            Self::DurableStoreRequired => "durable_store_required",
             Self::Enrollment(_) => "enrollment_error",
             Self::UnknownSession(_) => "unknown_session",
             Self::SessionClosed(_) => "session_closed",
@@ -264,6 +282,18 @@ struct Inner {
     authority: Mutex<EnrollmentSource>,
     journal: Mutex<Journal>,
     sessions: Mutex<HashMap<String, SessionHandle>>,
+    authorization: Mutex<Option<GrantVerifier>>,
+}
+
+/// One control-store job selected for dispatch.
+enum PendingDispatch {
+    Authorized {
+        job: ControlJob,
+        authorization: Box<JobAuthorization>,
+    },
+    NotAuthorized {
+        job: ControlJob,
+    },
 }
 
 /// Cloneable gRPC service and control-side handle.
@@ -290,8 +320,29 @@ impl TransportService {
                 authority: Mutex::new(source),
                 journal: Mutex::new(journal),
                 sessions: Mutex::new(HashMap::new()),
+                authorization: Mutex::new(None),
             }),
         }
+    }
+
+    /// Require a valid signed grant on every newly accepted assignment.
+    ///
+    /// This is a transport-level check in addition to the agent-side gate. A
+    /// verifier owns a nonce replay cache, so each `TransportService` clones
+    /// gets the same shared verifier through `Arc<Inner>`.
+    pub fn require_authorization(self, verifier: GrantVerifier) -> Self {
+        if let Ok(mut authorization) = self.inner.authorization.lock() {
+            *authorization = Some(verifier);
+        }
+        self
+    }
+
+    pub fn authorization_is_required(&self) -> bool {
+        self.inner
+            .authorization
+            .lock()
+            .map(|authorization| authorization.is_some())
+            .unwrap_or(false)
     }
 
     pub fn enrollment_is_durable(&self) -> bool {
@@ -402,6 +453,35 @@ impl TransportService {
             (Arc::clone(&handle.session), handle.sender.clone())
         };
 
+        // An already-journaled job is an idempotent duplicate. Re-verifying it
+        // would consume the single-use grant nonce a second time, so only new
+        // jobs pass the authorization boundary.
+        let already_assigned = self
+            .inner
+            .journal
+            .lock()
+            .map_err(|_| TransportError::Poisoned)?
+            .get(&assignment.job_id)
+            .is_some();
+        if !already_assigned {
+            let mut authorization = self
+                .inner
+                .authorization
+                .lock()
+                .map_err(|_| TransportError::Poisoned)?;
+            if let Some(verifier) = authorization.as_mut() {
+                let identity = self.session_identity(session_id)?;
+                let binding = SessionBinding {
+                    tenant_id: &identity.0,
+                    host_id: &identity.1,
+                    environment: &identity.2,
+                    agent_id: &identity.3,
+                };
+                verify_assignment(&binding, &assignment, verifier, now_ms)
+                    .map_err(|error: GateError| TransportError::Unauthorized(error.code()))?;
+            }
+        }
+
         let outcome = {
             let mut session = session.lock().map_err(|_| TransportError::Poisoned)?;
             let mut journal = self
@@ -423,6 +503,195 @@ impl TransportService {
                 .map_err(|_| TransportError::SessionClosed(session_id.to_owned()))?;
         }
         Ok(outcome)
+    }
+
+    /// Dispatch every authorized, never-dispatched job for one tenant over the
+    /// connected session. This is the adapter from the durable control store to
+    /// the mTLS assignment path.
+    ///
+    /// Dispatch is recorded before the send. A transport error leaves the job
+    /// in `dispatched` state and is reported as `SendFailed { uncertain: false }`;
+    /// the job is not retried by this method.
+    pub async fn dispatch_pending_authorized(
+        &self,
+        tenant_id: &str,
+        session_id: &str,
+        now_ms: u64,
+    ) -> Result<Vec<DispatchOutcome>, TransportError> {
+        let pending = {
+            let authority = self
+                .inner
+                .authority
+                .lock()
+                .map_err(|_| TransportError::Poisoned)?;
+            let EnrollmentSource::Durable(store) = &*authority else {
+                return Err(TransportError::DurableStoreRequired);
+            };
+            let mut pending = Vec::new();
+            for job in store.pending_jobs(tenant_id) {
+                match store.job_authorization(tenant_id, &job.job_id) {
+                    Some(authorization) => pending.push(PendingDispatch::Authorized {
+                        job,
+                        authorization: Box::new(authorization.clone()),
+                    }),
+                    None => pending.push(PendingDispatch::NotAuthorized { job }),
+                }
+            }
+            pending
+        };
+
+        let mut outcomes = Vec::with_capacity(pending.len());
+        for entry in pending {
+            match entry {
+                PendingDispatch::NotAuthorized { job } => {
+                    outcomes.push(DispatchOutcome::NotAuthorized { job_id: job.job_id });
+                }
+                PendingDispatch::Authorized { job, authorization } => {
+                    outcomes.push(
+                        self.dispatch_one_authorized(
+                            tenant_id,
+                            session_id,
+                            now_ms,
+                            &job,
+                            &authorization,
+                        )
+                        .await,
+                    );
+                }
+            }
+        }
+        Ok(outcomes)
+    }
+
+    async fn dispatch_one_authorized(
+        &self,
+        tenant_id: &str,
+        session_id: &str,
+        now_ms: u64,
+        job: &ControlJob,
+        authorization: &JobAuthorization,
+    ) -> DispatchOutcome {
+        // Check the destination before the dispatch state changes. A job for a
+        // different tenant, host, or agent must never be sent to this stream.
+        let (session_tenant, session_host, _, session_agent) =
+            match self.session_identity(session_id) {
+                Ok(identity) => identity,
+                Err(_) => {
+                    return DispatchOutcome::SendFailed {
+                        job_id: job.job_id.clone(),
+                        uncertain: false,
+                    };
+                }
+            };
+        if session_tenant != tenant_id
+            || session_host != job.host_id
+            || session_agent != job.agent_id
+        {
+            return DispatchOutcome::SendFailed {
+                job_id: job.job_id.clone(),
+                uncertain: false,
+            };
+        }
+
+        // A persisted grant must match the exact job before it is put on the
+        // wire; an expired grant is refused before the dispatch state changes.
+        if !authorization_matches_job(authorization, job)
+            || authorization.grant.binding.expires_at_unix_ms <= now_ms
+        {
+            return DispatchOutcome::SendFailed {
+                job_id: job.job_id.clone(),
+                uncertain: false,
+            };
+        }
+        let envelope =
+            match GrantEnvelope::new(authorization.grant.clone(), authorization.approval.clone())
+                .and_then(|envelope| envelope.to_json().map(|json| (envelope, json)))
+            {
+                Ok((_, json)) => json,
+                Err(_) => {
+                    return DispatchOutcome::SendFailed {
+                        job_id: job.job_id.clone(),
+                        uncertain: false,
+                    };
+                }
+            };
+        let assignment = JobAssignment {
+            job_id: job.job_id.clone(),
+            operation_id: job.operation_id.clone(),
+            operation_version: job.operation_version,
+            parameter_hash: job.parameter_hash.clone(),
+            arguments_json: b"{}".to_vec(),
+            issued_at_unix_ms: now_ms,
+            expires_at_unix_ms: authorization.grant.binding.expires_at_unix_ms,
+            nonce: authorization.grant.binding.nonce.clone(),
+            playbook_version: authorization.grant.binding.playbook_version,
+            authorization_json: envelope,
+        };
+
+        if self
+            .mark_dispatched(tenant_id, &job.job_id, session_id, now_ms)
+            .is_err()
+        {
+            return DispatchOutcome::SendFailed {
+                job_id: job.job_id.clone(),
+                uncertain: false,
+            };
+        }
+        match self.assign(session_id, assignment, now_ms).await {
+            Ok(_) => DispatchOutcome::Dispatched {
+                job_id: job.job_id.clone(),
+            },
+            Err(_) => DispatchOutcome::SendFailed {
+                job_id: job.job_id.clone(),
+                uncertain: false,
+            },
+        }
+    }
+
+    /// The binding of a connected session, read without performing any I/O.
+    fn session_identity(
+        &self,
+        session_id: &str,
+    ) -> Result<(String, String, String, String), TransportError> {
+        let sessions = self
+            .inner
+            .sessions
+            .lock()
+            .map_err(|_| TransportError::Poisoned)?;
+        let handle = sessions
+            .get(session_id)
+            .ok_or_else(|| TransportError::UnknownSession(session_id.to_owned()))?;
+        let session = handle
+            .session
+            .lock()
+            .map_err(|_| TransportError::Poisoned)?;
+        Ok((
+            session.tenant_id().to_owned(),
+            session.host_id().to_owned(),
+            session.environment().to_owned(),
+            session.agent_id().to_owned(),
+        ))
+    }
+
+    fn mark_dispatched(
+        &self,
+        tenant_id: &str,
+        job_id: &str,
+        session_id: &str,
+        now_ms: u64,
+    ) -> Result<(), TransportError> {
+        let mut authority = self
+            .inner
+            .authority
+            .lock()
+            .map_err(|_| TransportError::Poisoned)?;
+        match &mut *authority {
+            EnrollmentSource::Durable(store) => store
+                .mark_dispatched(tenant_id, job_id, session_id, now_ms)
+                .map(|_| ())
+                .map_err(TransportError::from),
+            EnrollmentSource::Memory(_) => Err(TransportError::DurableStoreRequired),
+        }
     }
 
     async fn run_connection(
@@ -663,6 +932,21 @@ impl AgentTransport for TransportService {
     }
 }
 
+/// Confirm that a persisted grant matches the exact job it authorizes. This is
+/// a consistency check; the signature and nonce are verified by `assign`.
+fn authorization_matches_job(authorization: &JobAuthorization, job: &ControlJob) -> bool {
+    let binding = &authorization.grant.binding;
+    authorization.tenant_id == job.tenant_id
+        && authorization.job_id == job.job_id
+        && binding.tenant_id == job.tenant_id
+        && binding.host_id == job.host_id
+        && binding.agent_id == job.agent_id
+        && binding.job_id == job.job_id
+        && binding.operation_id == job.operation_id
+        && binding.operation_version == job.operation_version
+        && binding.parameter_hash == job.parameter_hash
+}
+
 /// Build a server TLS configuration that requires a client certificate signed by
 /// the supplied CA.
 pub fn server_tls_config(
@@ -752,8 +1036,13 @@ pub fn now_unix_ms() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use agent_authorization::{
+        AuthorizationRequest, Authorizer, GrantIssuer, PolicyEffect, PolicyRule, PolicySet,
+        TrustedKey,
+    };
     use agent_contracts::v1::{AgentHello, JobResult, ResumeHello};
     use agent_enrollment::MIN_TTL_MS;
+    use agent_gate::{SessionBinding, verify_assignment};
     use rcgen::{
         BasicConstraints, CertificateParams, DnType, IsCa, Issuer, KeyPair, KeyUsagePurpose,
     };
@@ -927,6 +1216,8 @@ mod tests {
             issued_at_unix_ms: now,
             expires_at_unix_ms: now + 60_000,
             nonce: format!("assignment-{job_id}"),
+            playbook_version: 0,
+            authorization_json: Vec::new(),
         }
     }
 
@@ -1356,5 +1647,210 @@ mod tests {
         )
         .await;
         assert_eq!(denied.3.denial_code, "session_resume_unavailable");
+    }
+
+    async fn start_authorized_server(label: &str) -> (TestServer, TrustedKey, u64) {
+        let directory = std::env::temp_dir().join(format!(
+            "agent-transport-authorized-{label}-{}-{}",
+            std::process::id(),
+            now_unix_ms()
+        ));
+        std::fs::create_dir_all(&directory).expect("temp dir");
+        let now = now_unix_ms();
+        let mut store = ControlStore::open(directory.join("control.jsonl")).expect("control store");
+        store
+            .register_host("tenant-a", "host-1", "prod", now)
+            .expect("host");
+        store
+            .register_agent("tenant-a", "host-1", "agent-1", "a".repeat(64), now + 1)
+            .expect("agent");
+
+        let issuer = GrantIssuer::from_seed("key-1", [7u8; 32]).expect("issuer");
+        let trusted =
+            TrustedKey::new(issuer.key_id(), issuer.public_key_hex()).expect("trusted key");
+        let policy = PolicySet::new(
+            7,
+            vec![
+                PolicyRule::new(
+                    "tenant-a",
+                    "prod",
+                    "host.uptime.inspect",
+                    1,
+                    PolicyEffect::Allow,
+                )
+                .expect("policy rule"),
+            ],
+        )
+        .expect("policy");
+        let authorizer = Authorizer::new(policy, issuer);
+        let request = AuthorizationRequest::new(
+            "tenant-a",
+            "host-1",
+            "prod",
+            "agent-1",
+            "job-authorized",
+            "host.uptime.inspect",
+            1,
+            agent_session::canonical_empty_parameter_hash(),
+            3,
+        )
+        .expect("authorization request");
+        let grant = authorizer
+            .authorize(&request, None, now, 60_000)
+            .expect("grant");
+        store
+            .create_job(
+                "tenant-a",
+                "host-1",
+                "agent-1",
+                "job-authorized",
+                "host.uptime.inspect",
+                1,
+                &request.parameter_hash,
+                now,
+            )
+            .expect("job");
+        store
+            .authorize_job(grant, None, now)
+            .expect("authorization");
+
+        let journal = Journal::open(directory.join("journal.jsonl")).expect("journal");
+        let service = TransportService::with_control_store(store, journal)
+            .require_authorization(GrantVerifier::new(trusted.clone()));
+        let pki = TestPki::generate();
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let address = listener.local_addr().expect("addr");
+        let tls = server_tls_config(&pki.server_cert_pem, &pki.server_key_pem, &pki.ca_pem);
+        let router = tonic::transport::Server::builder()
+            .tls_config(tls)
+            .expect("tls")
+            .add_service(server(service.clone()));
+        let handle = tokio::spawn(async move {
+            let _ = router
+                .serve_with_incoming(TcpListenerStream::new(listener))
+                .await;
+        });
+        (
+            TestServer {
+                address,
+                service,
+                pki,
+                handle,
+            },
+            trusted,
+            now,
+        )
+    }
+
+    #[tokio::test]
+    async fn a_persisted_grant_verifies_after_crossing_the_mtls_stream() {
+        let (server, trusted, now) = start_authorized_server("wire").await;
+        assert!(server.service.authorization_is_required());
+
+        let issued = server
+            .service
+            .issue_enrollment(
+                "tenant-a",
+                "host-1",
+                "prod",
+                "agent-1",
+                capabilities(&["host.uptime.inspect"]),
+                MIN_TTL_MS,
+                now,
+            )
+            .expect("issue enrollment");
+        let (_client, _sender, mut stream, hello) = connect(&server, issued.expose_secret()).await;
+        assert!(hello.denial_code.is_empty());
+
+        let outcomes = server
+            .service
+            .dispatch_pending_authorized("tenant-a", &hello.session_id, now)
+            .await
+            .expect("dispatch");
+        assert_eq!(
+            outcomes,
+            vec![DispatchOutcome::Dispatched {
+                job_id: "job-authorized".to_owned()
+            }]
+        );
+
+        let assignment = match stream.message().await.expect("assignment") {
+            Some(ServerMessage {
+                body: Some(server_message::Body::Assignment(assignment)),
+                ..
+            }) => assignment,
+            other => panic!("expected authorized assignment, got {other:?}"),
+        };
+        assert_eq!(assignment.job_id, "job-authorized");
+        assert_eq!(assignment.playbook_version, 3);
+        assert!(!assignment.authorization_json.is_empty());
+
+        let binding = SessionBinding {
+            tenant_id: &hello.tenant_id,
+            host_id: &hello.host_id,
+            environment: &hello.environment,
+            agent_id: "agent-1",
+        };
+        let mut agent_verifier = GrantVerifier::new(trusted);
+        let verified = verify_assignment(&binding, &assignment, &mut agent_verifier, now + 1)
+            .expect("agent-side verification");
+        assert_eq!(verified.authorization.job_id, "job-authorized");
+        assert_eq!(verified.envelope.grant.binding.playbook_version, 3);
+        assert_eq!(
+            server.service.job_state("job-authorized").expect("state"),
+            Some(JobState::Assigned)
+        );
+    }
+
+    #[tokio::test]
+    async fn an_unauthorized_assignment_is_not_journaled_or_delivered() {
+        let (server, _trusted, now) = start_authorized_server("denied-assignment").await;
+        let issued = server
+            .service
+            .issue_enrollment(
+                "tenant-a",
+                "host-1",
+                "prod",
+                "agent-1",
+                capabilities(&["host.uptime.inspect"]),
+                MIN_TTL_MS,
+                now,
+            )
+            .expect("issue enrollment");
+        let (_client, sender, mut stream, hello) = connect(&server, issued.expose_secret()).await;
+
+        let error = server
+            .service
+            .assign(&hello.session_id, assignment("job-unauthorized"), now)
+            .await
+            .expect_err("unauthorized");
+        assert_eq!(error.code(), "gate_authorization_required");
+        assert_eq!(
+            server.service.job_state("job-unauthorized").expect("state"),
+            None
+        );
+
+        // The next stream message is the heartbeat ack, proving no assignment
+        // was queued for delivery.
+        sender
+            .send(AgentMessage {
+                protocol_version: PROTOCOL_VERSION,
+                body: Some(agent_message::Body::Heartbeat(
+                    agent_contracts::v1::Heartbeat {
+                        session_id: hello.session_id.clone(),
+                        sequence: 1,
+                        sent_at_unix_ms: now_unix_ms(),
+                    },
+                )),
+            })
+            .await
+            .expect("heartbeat");
+        match stream.message().await.expect("next message") {
+            Some(ServerMessage {
+                body: Some(server_message::Body::HeartbeatAck(ack)),
+                ..
+            }) => assert_eq!(ack.sequence, 1),
+            other => panic!("expected heartbeat ack, got {other:?}"),
+        }
     }
 }

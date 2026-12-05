@@ -1,17 +1,19 @@
 # Project Status
 
 **Snapshot date:** 2026-12-05
-**Current increment:** R1c/R1d/R2 — authorization and outbox, session resume,
-certificate lifecycle, helper protocol, and redaction
-**Overall status:** R1c, R1d, and the library parts of R2 are implemented and
-tested locally. The workspace now has central exact-match policy, bound
+**Current increment:** R1c–R1e/R2 — authorization and outbox, session resume,
+authorized grants on the wire, certificate lifecycle, helper protocol, and
+redaction
+**Overall status:** R1c, R1d, R1e, and the library parts of R2 are implemented
+and tested locally. The workspace now has central exact-match policy, bound
 approvals, Ed25519 signed execution grants, a local gate, durable authorization,
 an authorized-only outbox, a control-plane facade, durable session
 registration/resume with rotating hashed tokens, a CA-side certificate
 lifecycle library, a typed Unix-socket helper protocol with a mock backend, and
-a redaction library wired into the execution core. It is **not a deployed
-control plane or a root helper**. MCP remote-operation tools (R3) are not
-implemented. The privileged helper binary, real privilege separation, durable
+a redaction library wired into the execution core, plus a transport adapter
+that sends persisted grants over mTLS and verifies them at the assignment
+boundary. It is **not a deployed control plane or a root helper**. MCP
+remote-operation tools (R3) are not implemented. The privileged helper binary, real privilege separation, durable
 certificate storage, CA key custody, CRL enforcement in the live TLS verifier,
 end-to-end TLS-1.3-only enforcement, control-plane HTTP/gRPC API, trace/log
 export, OpenTelemetry, Langfuse, and load/failure testing (R4) are **not
@@ -23,7 +25,7 @@ unverified. Do not read a planned or partial feature as fully implemented. The
 current workspace tests were run on 2026-12-05. Historical sections below keep
 their original snapshots and counts.
 
-## Current: R1c/R1d/R2 (2026-12-05)
+## Current: R1c–R1e/R2 (2026-12-05)
 
 ### Verification environment
 
@@ -49,20 +51,20 @@ Observed:
 ```text
 cargo fmt --check: PASS
 cargo clippy -D warnings: PASS
-cargo test --workspace: 170 passed, 0 failed
+cargo test --workspace: 180 passed, 0 failed
 ```
 
 Test groups:
 
 ```text
-authorization 14
+authorization 17
 contracts 7
 control 23
 control-plane 6
 core 10
 diagnostics 8
 enrollment 10
-gate 6
+gate 11
 helper 7
 journal 15
 outbox 4
@@ -71,7 +73,7 @@ policy 6
 protocol 4
 redaction 10
 session 20
-transport 10
+transport 12
 CLI 5
 ```
 
@@ -99,7 +101,8 @@ Not implemented:
 
 - HTTP/gRPC control-plane API, tenant authentication, or an operator UI;
 - signing-key custody/rotation and an audit log with tamper evidence;
-- live outbox integration with `agent-transport`;
+- live outbox integration with `agent-transport` as a single shared outbox; the
+  R1e transport adapter is separate;
 - reconciliation of an uncertain send;
 - invoking `agent-gate` from the `node-agent` CLI;
 - multi-tenant isolation stronger than logical keys in one file.
@@ -130,6 +133,35 @@ Not implemented:
 - non-blocking durable writes on the async connection task.
 
 Details: [docs/architecture/r1d-session-resume.md](docs/architecture/r1d-session-resume.md).
+
+### R1e — authorized assignments over the mTLS transport
+
+Implemented and tested:
+
+- `agent.v1` `JobAssignment` carries `playbook_version` and a bounded
+  `authorization_json` `GrantEnvelope` (schema version, signed grant, optional
+  bound approval);
+- `TransportService::dispatch_pending_authorized` reads authorized `created`
+  jobs from the durable control store, checks the destination session tenant,
+  host, and agent, records dispatch before the send, and sends the envelope
+  over the existing mTLS stream;
+- `TransportService::require_authorization` verifies a new assignment against
+  the session binding, canonical parameter hash, signature, expiry, approval,
+  and nonce before `accept_assignment` journals it; an unauthorized assignment
+  is neither journaled nor delivered;
+- `agent-gate::verify_assignment` exposes the same check to an agent-side
+  caller and returns a `VerifiedAssignment` for the existing executor;
+- `GrantEnvelope` validates a 64 KiB bound and approval-to-grant binding.
+
+Not implemented:
+
+- control-plane HTTP/gRPC API or tenant authentication;
+- reconciliation of a `dispatched` job after a failed send;
+- an execution loop or CLI command that consumes assignments through the gate;
+- signing-key custody, rotation, or signing-key revocation;
+- a single outbox shared by `agent-outbox` and the transport adapter.
+
+Details: [docs/architecture/r1e-authorized-assignment-transport.md](docs/architecture/r1e-authorized-assignment-transport.md).
 
 ### R2 — certificate lifecycle, helper boundary, and redaction
 
@@ -173,7 +205,7 @@ Details: [docs/architecture/r2-certificates-helper-redaction.md](docs/architectu
 > Historical note: later increments added session resume, central policy,
 > approvals, signed grants, an outbox, certificate libraries, a helper protocol,
 > and redaction. Statements below that those features were not implemented
-> describe the R1b snapshot only; see the current section and the R1c/R1d/R2
+> describe the R1b snapshot only; see the current section and the R1c/R1d/R1e/R2
 > documents.
 
 ### What changed

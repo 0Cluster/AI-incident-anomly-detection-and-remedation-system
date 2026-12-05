@@ -1,8 +1,10 @@
 # R1c — Central Authorization, Signed Grants, and the Outbox
 
 **Status:** Implemented and tested as local Rust libraries. Not a deployed
-control plane. No HTTP/gRPC control-plane API, tenant database, key custody
-service, or live transport dispatch is implemented.
+control plane. No HTTP/gRPC control-plane API, tenant database, or key custody
+service is implemented. R1e later added a transport dispatch adapter that
+carries these signed grants over mTLS; this document keeps the R1c snapshot.
+A single shared outbox and reconciliation UI remain unimplemented.
 
 ## 1. Why this increment
 
@@ -158,8 +160,9 @@ Covered behavior includes:
   tamper-evident chain.
 - The signing key is supplied directly. There is no KMS/HSM, key rotation,
   multi-key trust window, or revocation list for signing keys.
-- The outbox transport is synchronous and not wired to `agent-transport`, so
-  live dispatch over mTLS is not implemented.
+- The R1c outbox transport is synchronous and remains separate from
+  `agent-transport`; R1e added a separate adapter rather than one shared
+  outbox.
 - There is no reconciliation command or UI for `UNKNOWN_OUTCOME` sends.
 - `agent-gate` is not invoked by the `node-agent` CLI yet; the CLI remains an
   offline R0 diagnostic tool.

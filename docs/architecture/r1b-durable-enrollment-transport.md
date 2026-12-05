@@ -5,7 +5,7 @@ transport consumes enrollment grants through the durable `agent-control` store
 instead of the in-memory authority. It is still not a deployed control plane.
 Later increments added session resume (R1d), central policy/approvals/grants and
 an outbox (R1c), certificate lifecycle, a helper protocol, and redaction (R2).
-This document keeps the R1b snapshot; see the R1c/R1d/R2 documents for the newer
+This document keeps the R1b snapshot; see the R1c/R1d/R1e/R2 documents for the newer
 boundaries. Live outbox-to-transport dispatch, a control-plane API, a real
 privileged helper, and MCP remote-operation tools remain unimplemented.
 

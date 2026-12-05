@@ -29,6 +29,10 @@ use ring::signature::{ED25519, Ed25519KeyPair, KeyPair, UnparsedPublicKey};
 use serde::{Deserialize, Serialize};
 
 pub const AUTHORIZATION_SCHEMA_VERSION: u32 = 1;
+/// Wire/domain envelope for a signed grant and its optional approval.
+pub const GRANT_ENVELOPE_SCHEMA_VERSION: u32 = 1;
+/// Maximum serialized envelope accepted from a transport or helper.
+pub const MAX_GRANT_ENVELOPE_BYTES: usize = 64 * 1024;
 pub const MAX_POLICY_RULES: usize = 4_096;
 pub const MIN_GRANT_TTL_MS: u64 = 1_000;
 pub const MAX_GRANT_TTL_MS: u64 = 15 * 60_000;
@@ -489,6 +493,77 @@ impl ExecutionGrant {
 
 /// The control-plane signer. Keep the seed out of logs and out of the control
 /// store.
+/// A grant plus the optional approval that the grant binds. The envelope is
+/// what a control plane sends to an agent or helper; the agent builds the
+/// [`AuthorizationRequest`] from its own session identity and the assignment,
+/// then verifies the grant against it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GrantEnvelope {
+    pub schema_version: u32,
+    pub grant: ExecutionGrant,
+    pub approval: Option<Approval>,
+}
+
+impl GrantEnvelope {
+    pub fn new(
+        grant: ExecutionGrant,
+        approval: Option<Approval>,
+    ) -> Result<Self, AuthorizationError> {
+        let envelope = Self {
+            schema_version: GRANT_ENVELOPE_SCHEMA_VERSION,
+            grant,
+            approval,
+        };
+        envelope.validate()?;
+        Ok(envelope)
+    }
+
+    pub fn validate(&self) -> Result<(), AuthorizationError> {
+        if self.schema_version != GRANT_ENVELOPE_SCHEMA_VERSION {
+            return Err(AuthorizationError::SchemaUnsupported(self.schema_version));
+        }
+        self.grant.validate_shape()?;
+        match (
+            &self.grant.binding.approval_id,
+            &self.grant.binding.approval_nonce,
+            &self.approval,
+        ) {
+            (Some(bound_id), Some(nonce), Some(approval)) => {
+                approval.validate()?;
+                if approval.approval_id != *bound_id || approval.nonce != *nonce {
+                    return Err(AuthorizationError::ApprovalMismatch);
+                }
+            }
+            (None, None, None) => {}
+            (Some(_), Some(_), None) | (None, None, Some(_)) => {
+                return Err(AuthorizationError::ApprovalMismatch);
+            }
+            _ => return Err(AuthorizationError::ApprovalMismatch),
+        }
+        Ok(())
+    }
+
+    /// Serialize with a hard size bound. The caller should pass the returned
+    /// bytes over the wire, not a larger ad-hoc JSON blob.
+    pub fn to_json(&self) -> Result<Vec<u8>, AuthorizationError> {
+        self.validate()?;
+        let bytes = serde_json::to_vec(self)?;
+        if bytes.len() > MAX_GRANT_ENVELOPE_BYTES {
+            return Err(AuthorizationError::EnvelopeTooLarge(bytes.len()));
+        }
+        Ok(bytes)
+    }
+
+    pub fn from_json(bytes: &[u8]) -> Result<Self, AuthorizationError> {
+        if bytes.len() > MAX_GRANT_ENVELOPE_BYTES {
+            return Err(AuthorizationError::EnvelopeTooLarge(bytes.len()));
+        }
+        let envelope: Self = serde_json::from_slice(bytes)?;
+        envelope.validate()?;
+        Ok(envelope)
+    }
+}
+
 pub struct GrantIssuer {
     key_pair: Ed25519KeyPair,
     key_id: String,
@@ -807,6 +882,8 @@ pub enum AuthorizationError {
     Randomness,
     #[error("authorization serialization failed: {0}")]
     Serialization(#[from] serde_json::Error),
+    #[error("authorization envelope is {0} bytes, above the supported bound")]
+    EnvelopeTooLarge(usize),
 }
 
 impl AuthorizationError {
@@ -833,6 +910,7 @@ impl AuthorizationError {
             Self::ReplayCacheFull => "authorization_replay_cache_full",
             Self::Randomness => "authorization_randomness_unavailable",
             Self::Serialization(_) => "authorization_serialization_error",
+            Self::EnvelopeTooLarge(_) => "authorization_envelope_too_large",
         }
     }
 }
@@ -1319,5 +1397,65 @@ mod tests {
         grant.schema_version = 2;
         let error = grant.validate_shape().expect_err("schema");
         assert!(matches!(error, AuthorizationError::SchemaUnsupported(2)));
+    }
+
+    #[test]
+    fn grant_envelope_round_trips_and_binds_an_approval() {
+        let request = request();
+        let authorizer = Authorizer::new(policy(PolicyEffect::Allow), issuer());
+        let grant = authorizer
+            .authorize(&request, None, NOW, 60_000)
+            .expect("grant");
+        let envelope = GrantEnvelope::new(grant.clone(), None).expect("envelope");
+        let bytes = envelope.to_json().expect("json");
+        let decoded = GrantEnvelope::from_json(&bytes).expect("decode");
+        assert_eq!(decoded, envelope);
+        assert_eq!(decoded.grant, grant);
+
+        let require = Authorizer::new(policy(PolicyEffect::RequireApproval), issuer());
+        let approval = approval(&request, 1);
+        let grant = require
+            .authorize(&request, Some(&approval), NOW, 60_000)
+            .expect("grant");
+        let envelope = GrantEnvelope::new(grant, Some(approval.clone())).expect("envelope");
+        let decoded = GrantEnvelope::from_json(&envelope.to_json().expect("json")).expect("decode");
+        assert_eq!(decoded.approval, Some(approval));
+        assert!(decoded.grant.binding.approval_id.is_some());
+    }
+
+    #[test]
+    fn grant_envelope_rejects_bad_schema_and_oversized_input() {
+        let request = request();
+        let authorizer = Authorizer::new(policy(PolicyEffect::Allow), issuer());
+        let grant = authorizer
+            .authorize(&request, None, NOW, 60_000)
+            .expect("grant");
+        let mut envelope = GrantEnvelope::new(grant, None).expect("envelope");
+        envelope.schema_version = 2;
+        assert!(matches!(
+            envelope.validate(),
+            Err(AuthorizationError::SchemaUnsupported(2))
+        ));
+        let oversized = vec![b' '; MAX_GRANT_ENVELOPE_BYTES + 1];
+        assert!(matches!(
+            GrantEnvelope::from_json(&oversized),
+            Err(AuthorizationError::EnvelopeTooLarge(_))
+        ));
+    }
+
+    #[test]
+    fn grant_envelope_rejects_an_approval_that_does_not_match_the_binding() {
+        let request = request();
+        let require = Authorizer::new(policy(PolicyEffect::RequireApproval), issuer());
+        let approval = approval(&request, 1);
+        let grant = require
+            .authorize(&request, Some(&approval), NOW, 60_000)
+            .expect("grant");
+        let mut detached = approval.clone();
+        detached.nonce = "different-nonce".to_owned();
+        let error = GrantEnvelope::new(grant.clone(), Some(detached)).expect_err("mismatch");
+        assert!(matches!(error, AuthorizationError::ApprovalMismatch));
+        let error = GrantEnvelope::new(grant, None).expect_err("missing approval");
+        assert!(matches!(error, AuthorizationError::ApprovalMismatch));
     }
 }

@@ -90,6 +90,7 @@ name = "agent-gate"
 version = "0.1.0"
 dependencies = [
  "agent-authorization",
+ "agent-contracts",
  "agent-core",
  "agent-diagnostics",
  "agent-policy",
@@ -188,10 +189,13 @@ dependencies = [
 name = "agent-transport"
 version = "0.1.0"
 dependencies = [
+ "agent-authorization",
  "agent-contracts",
  "agent-control",
  "agent-enrollment",
+ "agent-gate",
  "agent-journal",
+ "agent-outbox",
  "agent-session",
  "rcgen",
  "thiserror",

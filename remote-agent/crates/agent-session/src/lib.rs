@@ -895,6 +895,8 @@ mod tests {
             issued_at_unix_ms: 2_000,
             expires_at_unix_ms: 60_000,
             nonce: format!("assign-{job_id}"),
+            playbook_version: 0,
+            authorization_json: Vec::new(),
         }
     }
 

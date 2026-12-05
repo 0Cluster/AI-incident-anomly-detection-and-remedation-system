@@ -19,11 +19,13 @@ testable pieces:
 10. A CA-side certificate lifecycle library.
 11. A typed Unix-domain-socket helper protocol with a mock backend.
 12. Deterministic text/JSON secret redaction wired into the execution core.
+13. Persisted signed grants on the mTLS assignment path, verified before a job
+    is journaled.
 
 It is **not** a deployable remote agent or control plane. The transport is a
 library with a loopback integration test; it is not started by the CLI. There is
-no control-plane HTTP/gRPC API, live outbox-to-transport dispatch, distributed
-job/session ownership, installed root helper, durable certificate table, CA key
+no control-plane HTTP/gRPC API, single shared outbox across adapters, executor
+loop consuming assignments through the gate, distributed job/session ownership, installed root helper, durable certificate table, CA key
 custody, end-to-end TLS-1.3 pinning, MCP remote-operation gateway, or
 OpenTelemetry/Langfuse integration. The node-agent CLI remains an offline R0
 diagnostic tool and does not invoke the gate.
@@ -334,6 +336,19 @@ unknown, replayed, malformed, expired, revoked, and binding-mismatched
 requests. Memory enrollment mode returns `session_resume_unavailable`.
 `ReconnectBackoff` is bounded and exhausts.
 
+### R1e — authorized assignments over mTLS
+
+`agent.v1` `JobAssignment` carries `playbook_version` and bounded
+`authorization_json` (`GrantEnvelope`: signed grant plus optional bound
+approval). `TransportService::dispatch_pending_authorized` reads authorized
+jobs from the durable control store, checks the destination session's tenant,
+host, and agent, records dispatch before the send, and transmits the envelope.
+`TransportService::require_authorization` verifies the envelope, canonical
+parameter hash, signature, binding, expiry, approval, and nonce before
+`accept_assignment` journals a new job. `agent-gate::verify_assignment` exposes
+the same check to an agent-side caller. The CLI does not yet consume assignments
+through this path.
+
 ### R2 — certificate lifecycle, helper boundary, and redaction
 
 `agent-pki` issues, rotates, revokes, and CRLs leaf certificates in an in-memory
@@ -348,6 +363,7 @@ diagnostics before the output bound.
 See
 [docs/architecture/r1c-authorization-grants-outbox.md](../docs/architecture/r1c-authorization-grants-outbox.md),
 [docs/architecture/r1d-session-resume.md](../docs/architecture/r1d-session-resume.md),
+[docs/architecture/r1e-authorized-assignment-transport.md](../docs/architecture/r1e-authorized-assignment-transport.md),
 [docs/architecture/r2-certificates-helper-redaction.md](../docs/architecture/r2-certificates-helper-redaction.md),
 [docs/architecture/r1-control-plane-state.md](../docs/architecture/r1-control-plane-state.md),
 and
@@ -393,6 +409,8 @@ and
   records dispatch before sending and never blindly retries an uncertain send.
 - A replayed, tampered, expired, or parameter-mismatched grant is rejected
   before diagnostics; local policy still runs afterwards.
+- An assignment with no valid grant is rejected before the job is journaled and
+  before any message is queued to the agent.
 - The helper verifies the grant and canonical parameter hash server-side before
   invoking its backend, and checks the peer UID on the Unix socket.
 - Collected diagnostics are redacted before the output bound and before they
@@ -414,10 +432,10 @@ cargo run -q -p node-agent -- \
   --pretty
 ```
 
-Full workspace suite: **170 passed, 0 failed** (authorization 14, contracts 7,
-control 23, control-plane 6, core 10, diagnostics 8, enrollment 10, gate 6,
+Full workspace suite: **180 passed, 0 failed** (authorization 17, contracts 7,
+control 23, control-plane 6, core 10, diagnostics 8, enrollment 10, gate 11,
 helper 7, journal 15, outbox 4, pki 5, policy 6, protocol 4, redaction 10,
-session 20, transport 10, CLI 5).
+session 20, transport 12, CLI 5).
 
 Unknown operation and extra-argument behavior:
 
@@ -454,15 +472,16 @@ and the outbox; R1d adds durable session resume; R2 adds the CA-side certificate
 library, the typed helper protocol, and redaction.
 
 Still missing before this can be called an operations platform: a deployed
-control-plane API, live outbox-to-transport dispatch, a distributed owner for
-job and session state, signing-key and CA-key custody, durable certificate
+control-plane API, a single shared outbox across adapters, an executor loop that
+consumes assignments through the gate, reconciliation of an uncertain send, a
+distributed owner for job and session state, signing-key and CA-key custody, durable certificate
 records, CRL/OCSP enforcement in the live verifier, certificate-bound agent
 identity, a real root helper with verified privilege separation, MCP
 remote-operation tools, and observability/load/failure testing.
 
-The next safe increment is a control-plane API plus an outbox adapter that
-dispatches the persisted grant over the existing mTLS session, followed by
-durable certificate records and CRL enforcement. Any R1+ privileged operation
+The next safe increment is a versioned control-plane API over the existing
+adapter, followed by a single reconciler for dispatched jobs, durable
+certificate records, and CRL enforcement. Any R1+ privileged operation
 must not be added before the real helper's privilege boundary and local
 authorization path are implemented and verified; the current helper is a tested
 protocol boundary with a mock backend, not a root service.

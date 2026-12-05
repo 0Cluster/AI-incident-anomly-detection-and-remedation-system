@@ -12,8 +12,10 @@
 //! post-execution system verification are not implemented.
 
 use agent_authorization::{
-    Approval, AuthorizationError, AuthorizationRequest, ExecutionGrant, GrantVerifier,
+    Approval, AuthorizationError, AuthorizationRequest, ExecutionGrant, GrantEnvelope,
+    GrantVerifier,
 };
+use agent_contracts::JobAssignment;
 use agent_core::AgentRuntime;
 use agent_protocol::OperationRequest;
 use serde_json::{Map, Value};
@@ -34,6 +36,10 @@ pub enum GateError {
     ParameterHashMismatch { expected: String, actual: String },
     #[error("arguments could not be serialized canonically: {0}")]
     Serialization(#[from] serde_json::Error),
+    #[error("assignment carries no execution grant")]
+    AuthorizationRequired,
+    #[error("assignment has expired")]
+    AssignmentExpired,
 }
 
 impl GateError {
@@ -43,8 +49,87 @@ impl GateError {
             Self::ArgumentsNotObject => "gate_arguments_not_object",
             Self::ParameterHashMismatch { .. } => "gate_parameter_hash_mismatch",
             Self::Serialization(_) => "gate_serialization_error",
+            Self::AuthorizationRequired => "gate_authorization_required",
+            Self::AssignmentExpired => "gate_assignment_expired",
         }
     }
+}
+
+/// The identity a transport established for the connected agent. A grant is
+/// verified against this identity, never against values supplied on the
+/// assignment itself.
+#[derive(Debug, Clone, Copy)]
+pub struct SessionBinding<'a> {
+    pub tenant_id: &'a str,
+    pub host_id: &'a str,
+    pub environment: &'a str,
+    pub agent_id: &'a str,
+}
+
+/// A grant envelope that has been verified against the assignment and the
+/// session identity. The caller may now accept the job and execute it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedAssignment {
+    pub authorization: AuthorizationRequest,
+    pub envelope: GrantEnvelope,
+}
+
+/// Verify the signed grant carried by an assignment before the session accepts
+/// it. This is the agent-side wire boundary: the grant must bind this exact
+/// tenant, host, environment, agent, job, operation, version, parameter hash,
+/// and playbook version, and its nonce must be fresh.
+pub fn verify_assignment(
+    binding: &SessionBinding<'_>,
+    assignment: &JobAssignment,
+    verifier: &mut GrantVerifier,
+    now_ms: u64,
+) -> Result<VerifiedAssignment, GateError> {
+    if assignment.authorization_json.is_empty() {
+        return Err(GateError::AuthorizationRequired);
+    }
+    if now_ms >= assignment.expires_at_unix_ms {
+        return Err(GateError::AssignmentExpired);
+    }
+
+    let envelope = GrantEnvelope::from_json(&assignment.authorization_json)?;
+    let arguments = if assignment.arguments_json.is_empty() {
+        Value::Object(Map::new())
+    } else {
+        serde_json::from_slice(&assignment.arguments_json)?
+    };
+    if !arguments.is_object() {
+        return Err(GateError::ArgumentsNotObject);
+    }
+    let actual = canonical_parameter_hash(&arguments)?;
+    if actual != assignment.parameter_hash {
+        return Err(GateError::ParameterHashMismatch {
+            expected: assignment.parameter_hash.clone(),
+            actual,
+        });
+    }
+
+    let authorization = AuthorizationRequest::new(
+        binding.tenant_id,
+        binding.host_id,
+        binding.environment,
+        binding.agent_id,
+        assignment.job_id.clone(),
+        assignment.operation_id.clone(),
+        assignment.operation_version,
+        assignment.parameter_hash.clone(),
+        assignment.playbook_version,
+    )?;
+    verifier.verify(
+        &envelope.grant,
+        &authorization,
+        envelope.approval.as_ref(),
+        now_ms,
+    )?;
+
+    Ok(VerifiedAssignment {
+        authorization,
+        envelope,
+    })
 }
 
 pub struct AuthorizedExecutor {
@@ -299,5 +384,119 @@ mod tests {
             .await
             .expect("execute");
         assert_eq!(result.status, OperationStatus::Denied);
+    }
+
+    fn binding<'a>() -> SessionBinding<'a> {
+        SessionBinding {
+            tenant_id: "tenant-a",
+            host_id: "host-1",
+            environment: "prod",
+            agent_id: "agent-1",
+        }
+    }
+
+    fn assignment_for(
+        request: &AuthorizationRequest,
+        envelope: &GrantEnvelope,
+        now: u64,
+    ) -> JobAssignment {
+        JobAssignment {
+            job_id: request.job_id.clone(),
+            operation_id: request.operation_id.clone(),
+            operation_version: request.operation_version,
+            parameter_hash: request.parameter_hash.clone(),
+            arguments_json: b"{}".to_vec(),
+            issued_at_unix_ms: now,
+            expires_at_unix_ms: now + 60_000,
+            nonce: "assignment-nonce-1".to_owned(),
+            playbook_version: request.playbook_version,
+            authorization_json: envelope.to_json().expect("envelope json"),
+        }
+    }
+
+    #[test]
+    fn a_valid_assignment_envelope_verifies_against_the_session_binding() {
+        let request = authorization();
+        let (grant, trusted) = grant_for(&request, PolicyEffect::Allow, NOW, 60_000);
+        let envelope = GrantEnvelope::new(grant, None).expect("envelope");
+        let assignment = assignment_for(&request, &envelope, NOW);
+        let mut verifier = GrantVerifier::new(trusted);
+
+        let verified =
+            verify_assignment(&binding(), &assignment, &mut verifier, NOW + 1).expect("verified");
+        assert_eq!(verified.authorization, request);
+        assert_eq!(verified.envelope, envelope);
+    }
+
+    #[test]
+    fn an_assignment_without_an_envelope_is_rejected() {
+        let request = authorization();
+        let mut assignment = assignment_for(
+            &request,
+            &GrantEnvelope::new(
+                grant_for(&request, PolicyEffect::Allow, NOW, 60_000).0,
+                None,
+            )
+            .expect("envelope"),
+            NOW,
+        );
+        assignment.authorization_json.clear();
+        let (_grant, trusted) = grant_for(&request, PolicyEffect::Allow, NOW, 60_000);
+        let mut verifier = GrantVerifier::new(trusted);
+        let error = verify_assignment(&binding(), &assignment, &mut verifier, NOW + 1)
+            .expect_err("missing envelope");
+        assert!(matches!(error, GateError::AuthorizationRequired));
+    }
+
+    #[test]
+    fn a_tampered_envelope_is_rejected_before_acceptance() {
+        let request = authorization();
+        let (mut grant, trusted) = grant_for(&request, PolicyEffect::Allow, NOW, 60_000);
+        let envelope = GrantEnvelope::new(grant.clone(), None).expect("envelope");
+        let assignment = assignment_for(&request, &envelope, NOW);
+        grant.binding.policy_version += 1;
+        let tampered = GrantEnvelope::new(grant, None).expect("shape still valid");
+        let mut assignment = assignment;
+        assignment.authorization_json = tampered.to_json().expect("json");
+        let mut verifier = GrantVerifier::new(trusted);
+        let error = verify_assignment(&binding(), &assignment, &mut verifier, NOW + 1)
+            .expect_err("tampered");
+        assert!(matches!(error, GateError::Authorization(_)));
+    }
+
+    #[test]
+    fn a_mismatched_session_binding_is_rejected() {
+        let request = authorization();
+        let (grant, trusted) = grant_for(&request, PolicyEffect::Allow, NOW, 60_000);
+        let envelope = GrantEnvelope::new(grant, None).expect("envelope");
+        let assignment = assignment_for(&request, &envelope, NOW);
+        let wrong = SessionBinding {
+            environment: "staging",
+            ..binding()
+        };
+        let mut verifier = GrantVerifier::new(trusted);
+        let error = verify_assignment(&wrong, &assignment, &mut verifier, NOW + 1)
+            .expect_err("wrong binding");
+        assert!(matches!(error, GateError::Authorization(_)));
+    }
+
+    #[test]
+    fn parameter_and_expiry_mismatches_are_rejected() {
+        let request = authorization();
+        let (grant, trusted) = grant_for(&request, PolicyEffect::Allow, NOW, 60_000);
+        let envelope = GrantEnvelope::new(grant, None).expect("envelope");
+        let mut assignment = assignment_for(&request, &envelope, NOW);
+        assignment.arguments_json = br#"{"unexpected":true}"#.to_vec();
+        let mut verifier = GrantVerifier::new(trusted.clone());
+        let error = verify_assignment(&binding(), &assignment, &mut verifier, NOW + 1)
+            .expect_err("parameter mismatch");
+        assert!(matches!(error, GateError::ParameterHashMismatch { .. }));
+
+        let mut assignment = assignment_for(&request, &envelope, NOW);
+        assignment.expires_at_unix_ms = NOW;
+        let mut verifier = GrantVerifier::new(trusted);
+        let error =
+            verify_assignment(&binding(), &assignment, &mut verifier, NOW).expect_err("expired");
+        assert!(matches!(error, GateError::AssignmentExpired));
     }
 }
