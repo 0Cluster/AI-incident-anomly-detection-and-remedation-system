@@ -11,30 +11,114 @@ events -> bounded ingestion -> durable stream -> processing/correlation
 
 The master product specification extends this into a unified infrastructure
 operations platform with a Rust remote agent, policy-controlled jobs, human
-approvals, signed execution grants, and verified remediation. The earlier
-Rust LSM-tree idea is deferred; the Rust track is now the remote agent. Day 2
-built bounded, observable ingestion. Day 3 added asynchronous MySQL persistence,
-internal incident versioning, and a Redis admission limiter. Day 4 added
-database-enforced epoch fencing, transactional incident audit rollback, and a
-Resilience4j circuit breaker around incident writes. Day 5 added an idempotent
-Kafka producer. Day 6 added a bounded, resilient consumer with manual offsets,
-idempotent MySQL replay, and retry/DLQ handoff. Day 13 added an offline,
-unprivileged Rust R0 diagnostics core with a local allowlist and bounded
-execution. Day 14 added a local durable job journal with idempotent assignment,
-an explicit `unknown_outcome` state, crash recovery, and a non-idempotent retry
-prohibition. Day 15 added versioned Protobuf contracts, single-use hashed enrollment tokens,
-session heartbeats, mTLS gRPC streaming, and journal-wired assignment. The R1a
-post-capstone increment added a durable, tenant-scoped control-plane store for
-hosts, agents, enrollment hashes, and jobs. R1b wired durable enrollment into the
-mTLS transport through an `EnrollmentConsumer` boundary. R1c added central
-policy, bound approvals, Ed25519 grants, a local gate, durable authorization,
-and an authorized-only outbox. R1d added durable session resume. R1e added
-persisted grants on the mTLS assignment path with verification before job
-journaling. R2 added
-certificate lifecycle, durable certificate metadata with revocation checks at
-gRPC Open, a typed helper protocol with a mock backend, redaction, and an MCP remote-operation
-gateway, bounded redacted telemetry, and an explicit AI investigation state
-machine with policy, approval, grant, execution, and verification ports.
+approvals, signed execution grants, and verified remediation. The earlier Rust
+LSM-tree idea is deferred; the Rust track is now the remote agent.
+
+Historical increments: Day 2 built bounded, observable ingestion; Day 3 added
+asynchronous MySQL persistence, internal incident versioning, and a Redis
+admission limiter; Day 4 added database-enforced epoch fencing, transactional
+incident audit rollback, and a Resilience4j breaker; Day 5 added an idempotent
+Kafka producer; Day 6 added a bounded, resilient consumer with manual offsets,
+idempotent MySQL replay, and retry/DLQ handoff; Day 7 added the Flink 2.0
+detection job; Day 8 added the Iceberg/Trino lakehouse; Day 11 added the
+tenant-scoped Qdrant retrieval and AI analyst slice; Day 12 added the bounded
+ReAct investigator and read-only Platform MCP server.
+
+Remote-operations increments: Day 13 added the unprivileged Rust R0 diagnostics
+core; Day 14 the durable job journal with `unknown_outcome`; Day 15 the
+versioned Protobuf contracts, hashed single-use enrollment, heartbeats, and mTLS
+gRPC streaming. R1a added the durable tenant-scoped control store; R1b wired
+durable enrollment into the transport; R1c added exact-match central policy,
+bound approvals, Ed25519 grants, the local gate, durable authorization, an
+authorized-only outbox, and a control-plane facade; R1d added durable session
+resume with rotating hashed tokens; R1e carried persisted grants in
+`JobAssignment` and verified them before job journaling; R1f added the versioned
+control API and explicit reconciliation without requeue; R1g added tenant-bound
+bearer authentication with hashed tokens, mTLS, and failed-send reconciliation;
+R1h unified planning and reconciliation in one shared dispatch coordinator;
+R2/R2b added CA-side certificate lifecycle, durable certificate metadata, DER
+revocation/expiry checks at gRPC Open, a typed Unix-socket helper protocol with a
+durable secret-free audit sink, and deterministic redaction; R2c bound the
+client certificate to the enrolled tenant/host/agent identity; R3 added an
+allowlisted MCP remote-operation gateway; R4 added bounded redacted telemetry
+and deterministic synthetic-load tests. The agent runner now closes the
+execution loop (`serve` connects over mTLS, sends heartbeats, executes through
+the gate, reconnects with backoff, and shuts down gracefully), the operator
+console exposes pending/plan/job/reconcile commands, the signed playbook
+registry is enforced on submission when configured, and the Java operations
+facade has a MySQL-backed repository with a transactional outbox, Kafka relay,
+and bounded consumer with retry/DLQ.
+
+## Platform planes
+
+One product, four planes. The full architecture notes are organized the same way
+in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+
+```text
+ Data Plane          Intelligence Plane      Control Plane           Execution Plane
+ events, storage  ->  evidence, hypotheses -> policy, approval,   ->  managed Linux hosts
+ Kafka, Flink,        AI workflow, MCP        grant, dispatch,        node agent, mTLS,
+ lakehouse            gateway                 API, audit, identity    journal, gate, helper
+```
+
+### Control Plane
+
+Owns durable metadata, identity, policy, approvals, signed grants, dispatch
+orchestration, versioned APIs, operator tooling, playbooks, and audit.
+
+- **Implemented locally:** Rust append-only control store, enrollment and
+  session records, exact-match policy, bound approvals, Ed25519 grants, shared
+  dispatch/reconciliation, `control.v1` gRPC API with tenant-bound bearer
+  tokens and mTLS, Java operations REST facade with MySQL repository and
+  transactional outbox, operator console, signed playbook registry, CA-side
+  certificate metadata and revocation checks.
+- **Not implemented:** production identity provider, token rotation/revocation,
+  CA and signing-key custody (KMS/HSM), external CRL/OCSP, distributed queue or
+  cross-process job ownership, distributed leases/leadership.
+
+### Data Plane
+
+Owns event movement and storage: bounded ingestion, MySQL persistence, Redis
+admission limits, Kafka producer/consumer paths, Flink 2.0 detection, and the
+Iceberg/Trino lakehouse.
+
+- **Implemented Day 2–8 and documented historically:** the event API, durable
+  persistence, fenced incident writes, idempotent producing and bounded
+  consuming, event-time anomaly detection, and append-only lakehouse tables.
+- **Not re-verified in the latest increment:** live Kafka/MySQL/Trino and the
+  full data-plane suite were not re-run here.
+
+### Intelligence Plane
+
+Owns investigation and proposal: incident summarization, evidence collection,
+retrieval, hypothesis generation, diagnostic selection, root-cause assessment,
+remediation proposals, and post-execution verification.
+
+- **Implemented locally:** FastAPI AI analyst slice, Qdrant retrieval, bounded
+  ReAct runtime, read-only Platform MCP server, the explicit investigation
+  workflow with policy/approval/grant/execution/verification ports, local trace
+  export, and the MCP remote-operation gateway.
+- **Hard boundary:** the AI never approves its own proposal, never holds a
+  signing key, and never executes arbitrary commands. Tool output is untrusted
+  data, filtered and redacted before it can reach a prompt or trace.
+- **Not implemented/verified:** hosted LLM and Langfuse integration, live
+  Qdrant in the latest run, and a deployed MCP service.
+
+### Execution Plane
+
+Owns what runs on or next to a managed host: the unprivileged node agent, the
+mTLS transport, enrollment and session resume, the durable journal, the local
+grant gate, the runner/serve loop, the helper boundary, certificate
+enforcement, deployment artifacts, and telemetry.
+
+- **Implemented locally:** six bounded R0 diagnostics, journal recovery, mTLS
+  bidirectional gRPC, hashed enrollment, rotating session resume, grant
+  verification before execution, typed helper protocol with durable audit,
+  runner/serve with heartbeats and graceful shutdown, redacted telemetry, and
+  measured one-shot/idle resource use.
+- **Not implemented:** a real root/setuid helper and verified privilege
+  separation, systemd deployment (templates only), TLS-1.3-only enforcement in
+  the live transport, and external telemetry exporters.
 
 ## What the platform is for
 
@@ -60,7 +144,7 @@ Planned capabilities, in order:
 5. **Kafka consumer and handoff boundary** (implemented Day 6): one bounded consumer, explicit next-offset commits, idempotent MySQL replay, malformed-to-DLQ, transient-to-retry handoff, cooperative rebalances, and bounded shutdown. Retry re-drive, delay scheduling, outbox, and exactly-once remain planned.
 6. **Lakehouse analytics** (implemented Day 8): append-only Iceberg tables written through a local REST catalog and MinIO, queried through Trino; Paimon is a stretch option, not the baseline.
 7. **Incident correlation and detection** (planned): normalize signals into incident candidates with evidence; the Day 3 incident table/version is the foundation, not the public workflow. Day 7 provides basic event-time anomaly alerts; correlation is still future work.
-8. **AI investigation** (planned): Groq-backed generation with a mandatory offline mock fallback; retrieval and report generation with guarded and fast modes measured separately.
+8. **AI investigation** (partially implemented): the bounded ReAct investigator, retrieval, and the explicit investigation state machine exist as local slices with a mock/offline path; hosted Groq-backed generation is unverified without credentials, and the Java incident API is not yet wired to the workflow.
 9. **Operational hardening** (planned): observability, security boundaries, load tests, failure drills.
 
 ### Project B: Rust remote operations agent
@@ -90,14 +174,22 @@ tenant-bound API authentication with hashed tokens, mTLS, and failed-send
 reconciliation in the transport adapter. R1h added one shared dispatch and
 reconciliation coordinator used by both the control API and transport adapter.
 R2 added a CA-side certificate lifecycle library, a
-typed Unix-domain-socket helper protocol with server-side grant verification and
-a mock backend, and deterministic text/JSON redaction wired into the execution
-core. Still planned or partial: a production identity provider, token rotation, CA
-key custody, external CRL/OCSP enforcement, a distributed queue or
-cross-process job ownership, a deployed executor service, distributed
-job/session ownership, signing-key custody, a MySQL certificate table, a real
-root helper with verified privilege separation, a deployed MCP service, and
-observability/load testing.
+typed Unix-domain-socket helper protocol with server-side grant verification, a
+mock backend, and a durable secret-free audit sink, plus deterministic
+text/JSON redaction wired into the execution core. R2b added durable certificate
+metadata and DER revocation/expiry verification at gRPC Open; R2c bound the
+client certificate to the enrolled tenant/host/agent identity. R3 added an
+allowlisted MCP remote-operation gateway, and R4 added bounded redacted
+telemetry with synthetic-load tests. The agent runner closes the execution loop
+(`serve`: mTLS connect, heartbeats, gate-verified execution, result reporting,
+reconnect backoff, graceful shutdown), the operator console exposes
+pending/plan/job/reconcile, and the playbook registry is enforced on submission
+when configured. Still planned or partial: a production identity provider,
+token rotation/revocation, CA and signing-key custody, external CRL/OCSP
+enforcement, a distributed queue or cross-process job ownership, a deployed
+executor service, distributed job/session ownership, a MySQL certificate table,
+a real root helper with verified privilege separation, a deployed MCP service,
+OpenTelemetry/Langfuse exporters, and production load testing.
 
 The earlier Rust LSM-tree key-value engine is deferred and is not part of the
 remote-operations claims. It is intentionally not mixed into the Java ingestion
@@ -185,40 +277,44 @@ distributed epoch issuer in this repository.
 
 The Day 2 in-memory request path remains documented in [docs/ARCHITECTURE.md#day-02-ingestion](docs/ARCHITECTURE.md#day-02-ingestion).
 
-## Day 13/14/15, R1a, and R1b remote-agent model
+## Remote-agent model (Day 13–15 and R1–R4)
 
 ```text
-node-agent CLI
-  -> OperationRequest
-       -> request-id validation
-       -> closed OperationId lookup
-       -> version check
-       -> empty-argument check
-       -> LocalPolicy (local-r0-v1)
-       -> bounded Diagnostics collector
-       -> operation timeout
-       -> 64 KiB result bound
-  -> OperationResult JSON
+node-agent modes
+  -> one-shot diagnostic
+       -> OperationRequest -> request-id/operation/version/argument checks
+       -> LocalPolicy (R0 allowlist) -> bounded Diagnostics -> timeout
+       -> 64 KiB result bound -> OperationResult JSON
+  -> status --config
+       -> strict versioned AgentConfig -> redacted summary (offline)
 
-agent transport (Day 15)
-  -> mTLS gRPC bidi stream
-  -> AgentHello (single-use enrollment token, requested capabilities)
-  -> EnrollmentAuthority.consume -> tenant/host/environment/agent binding
-  -> ServerHello (session id, granted capabilities, heartbeat interval)
-  -> JobAssignment
-       -> protocol/version/capability/expiry/nonce checks
-       -> canonical empty-parameter hash check
-       -> agent-journal assign (append + flush + sync_data)
-       -> send assignment only after the journal write
-  -> mark_running
-  -> succeeded | failed | unknown_outcome
+  -> serve --config
+       -> AgentRunner over mTLS
+       -> AgentHello (single-use enrollment token, capabilities)
+       -> ServerHello -> heartbeat task at the server cadence
+       -> JobAssignment
+            -> agent-gate: envelope schema, grant signature, issuer,
+               tenant/host/environment/agent binding, operation/version,
+               parameter hash, playbook version, expiry, approval, nonce
+            -> bounded runtime execution (local allowlist still runs)
+            -> JobResult (bounded, redacted payload)
+            -> journal terminal state + durable control-store result
+       -> reconnect with bounded exponential backoff and jitter
+       -> graceful Ctrl-C/SIGTERM
 
-control-plane store (R1a/R1b)
-  -> append-only JSONL + exclusive lock + sync_data
-  -> host / agent registration (tenant scoped)
-  -> enrollment grant (SHA-256 token hash only)
-  -> job intent (created) -> dispatched -> terminal
-  -> replay validates sequence, schema, and transitions
+control-plane (R1/R2)
+  -> agent-control: append-only JSONL + exclusive lock + sync_data
+       hosts, agents, enrollment hashes, sessions, jobs, grants,
+       dispatch records, reconciliation records
+  -> agent-authorization: exact-match policy, bound approval,
+       Ed25519 grant, nonce replay cache
+  -> agent-dispatch: prepare -> mark dispatched -> send -> reconcile
+  -> agent-control-api: control.v1 gRPC (tenant bearer + optional mTLS)
+  -> agent-transport: mTLS assignment stream, certificate binding,
+       revocation/expiry check at Open
+  -> agent-pki: CA lifecycle, durable metadata, DER verification, CRL
+  -> agent-helper: typed Unix socket, peer UID, grant re-verification,
+       durable secret-free audit
 ```
 
 The agent is unprivileged and exposes only R0 read-only diagnostics. It has no
@@ -245,7 +341,8 @@ logged.
 
 The v1 transport is a bidirectional tonic gRPC stream over rustls with a pinned
 CA and required client certificates. Protobuf envelopes carry an explicit
-protocol version and a 1 MiB encode/decode bound. Session state is in memory.
+protocol version and a 1 MiB encode/decode bound. Session records are durable in
+the control store (R1d); the live stream handle is in memory.
 Heartbeats require strictly increasing sequence numbers. Assignment nonces are
 single-use per session and assignment expiry is checked against the control-plane
 clock with a 60-second future-skew allowance. A timeout or explicit unknown
@@ -256,25 +353,26 @@ tenant-scoped hosts, agents, enrollment hashes, and jobs in one append-only JSON
 Lines file with an exclusive lock. Each mutation is appended and `sync_data`d
 before the in-memory projection changes. Replay truncates only a torn tail and
 fails closed on a corrupt complete record or an unsupported schema version. The
-store exposes `pending_jobs(tenant)` as a restart retry set; it is not an outbox
-dispatcher.
+store exposes `pending_jobs(tenant)` as a restart retry set; R1c/R1h later added
+the outbox and shared dispatch coordinator on top of it.
 
 R1b makes the transport's enrollment authority pluggable. `AgentSession` accepts
 any `EnrollmentConsumer`; `TransportService::with_control_store` selects the
 durable store, records the consumed session ID, and persists only the token
-hash. Session state itself is still in memory, and job assignments are still
-journal-only, so there is no session resume or cross-store job consistency
-claim.
+hash. At that point session state was still in memory and assignments were
+journal-only; R1d later added durable session resume, and R1h/R2c later mirrored
+accepted results into the control store and bound certificates to the session
+identity.
 
-The deployed control plane, job-state integration with the control store,
-durable session store, certificate issuance/rotation/revocation, session
-resume/reconnection,
-TLS-1.3-only pinning, central policy, approval binding, signed execution grants,
-an outbox dispatcher, the privileged helper, and the MCP gateway are not
-implemented. The transport is a library with a loopback test; it is not wired
-into the `node-agent` CLI and is not installed as a service. The timeout bounds
-the caller but cannot cancel an already-running blocking thread; future
-operations must use a real cancellation or subprocess-kill path.
+The Rust remote-operations track is implemented as local libraries and a
+loopback-tested service: durable control store and session records,
+certificate metadata with revocation checks, central policy, approvals, signed
+grants, shared dispatch, a versioned authenticated API, an MCP gateway, a
+runner/serve loop, and redacted telemetry. It is not a deployed control plane:
+the services bind only in tests, no root helper is installed, and there is no
+production identity provider or CA/signing-key custody. The timeout bounds the
+caller but cannot cancel an already-running blocking thread; future operations
+must use a real cancellation or subprocess-kill path.
 
 ## Correctness invariants
 
@@ -331,7 +429,7 @@ operations must use a real cancellation or subprocess-kill path.
 | Lakehouse | Iceberg 1.11 + Trino 476, local REST catalog + MinIO | Implemented Day 8 | Append-only alert table, checkpoint-committed snapshots, `$files`/`$snapshots` and historical reads; Paimon not implemented |
 | Retrieval | Qdrant | Implemented Day 11 | Tenant-scoped dense + BM25/RRF runbook evidence; lexical hash embedding by default |
 | AI | Groq + offline mock fallback | Implemented Day 11/12; hosted unverified | RAG/ReAct investigation and read-only Platform MCP; hosted calls require credentials |
-| Rust remote agent | Rust 1.99 + Tokio + tonic/prost + JSONL journal/control store | Implemented Day 13/14/15, R1a, and R1b (R0 + journal + mTLS transport + control store + durable enrollment) | Offline diagnostics, durable job state, a loopback-tested bidi gRPC session, durable host/agent/enrollment/job state, and durable enrollment in the transport; session resume, control-store job wiring, policy, approvals, grants, helper, and outbox dispatcher not implemented |
+| Rust remote agent | Rust 1.99 + Tokio + tonic/prost + JSONL journal/control store | Implemented through R4 (R0 diagnostics, journal, mTLS transport, control store, enrollment, policy, grants, dispatch, API, MCP, runner, telemetry) | Durable job/session state, signed grants verified before execution, certificate-bound sessions, a serve loop, and redacted telemetry; real root helper, KMS custody, and external CRL/OCSP not implemented |
 
 ### The Spring Boot override
 
@@ -415,6 +513,7 @@ This contract is intentionally strict and preserved from Day 2. Schema evolution
 3. Decide the real epoch issuer/lease authority before any multi-node incident writer exists; the current epoch column is enforcement, not issuance.
 4. Add service-level load tests and real metrics for the DB/Redis/Kafka paths, including consumer lag, pause time, and breaker-state transitions under sustained failure.
 5. Connect incident correlation and AI investigation only after the evidence path is trustworthy; add public incident APIs only with their contract.
-6. Continue the control-plane boundary: persist/restore session identity without reusing the enrollment token, choose a single owner for job state and integrate the store with the journal, add central policy, approval binding, signed execution grants, and an outbox dispatcher so no job is dispatched without a durable grant, then add certificate issuance/rotation/revocation.
-7. Add the privileged helper only after local grant validation is designed and tested; never let the unprivileged agent or MCP layer become a root shell.
-8. Keep the earlier Rust LSM project deferred and separate from the remote-operations claims.
+6. Finish the deployed-boundary work that remains: a production identity provider and token revocation, CA/signing-key custody, external CRL/OCSP, and a distributed owner for job and session state.
+7. Install and verify the privileged helper under real systemd privilege separation before adding any privileged operation; never let the unprivileged agent or MCP layer become a root shell.
+8. Add external telemetry exporters (OpenTelemetry/Langfuse) and sustained-load/fault-injection tests.
+9. Keep the earlier Rust LSM project deferred and separate from the remote-operations claims.
