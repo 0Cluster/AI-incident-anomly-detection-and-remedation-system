@@ -21,12 +21,14 @@ mode only permits plan files there. A build agent should mirror it to
 [d] designed/documented only
 ```
 
-## Verified baseline (2026-12-06, commit 6cf2a57)
+## Verified baseline (2026-12-06, this build)
 
 ```text
-Rust    cargo fmt --check + clippy -D warnings PASS   256 tests, 0 failed
-Java    mvn test                                      221 tests, 0 failures, 0 errors (23 opt-in skipped)
-Python  ruff format/check + mypy PASS                 151 passed, 4 deselected
+Rust    cargo fmt --check + clippy -D warnings PASS   341 tests, 0 failed
+Java    mvn test                                      261 tests, 0 failures, 0 errors (25 opt-in skipped)
+Python  ruff check + mypy PASS                        159 passed, 4 skipped (no Qdrant/Redis)
+MySQL   V4 JDBC integration (real 8.0.40 container)   2 tests passed
+Sandbox unprivileged ops-helper sandbox-check         Landlock ABI 10, seccomp, caps dropped
 Host    Arch Linux, Intel i3-10110U, 7.7 GiB RAM, Rust 1.99.0, Java 21, Python 3.14.8
 Deps    crates.io index reachable; PyPI and Maven Central reachable
 ```
