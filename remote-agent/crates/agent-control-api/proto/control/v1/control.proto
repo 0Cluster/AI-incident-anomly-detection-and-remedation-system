@@ -18,6 +18,8 @@ service ControlApi {
   // Returns the current signed CRL as PEM. The caller verifies it against the
   // pinned CA; the server does not vouch for the caller's trust decision.
   rpc GetRevocationList(GetRevocationListRequest) returns (GetRevocationListResponse);
+  rpc ListHosts(ListHostsRequest) returns (ListHostsResponse);
+  rpc GetHost(GetHostRequest) returns (HostResponse);
 }
 
 // The environment is deliberately absent: the server resolves it from the
@@ -282,6 +284,42 @@ message GetServiceRequest {
 message ServiceResponse {
   uint32 api_version = 1;
   ServiceView service = 2;
+}
+
+message AgentView {
+  string agent_id = 1;
+  string host_id = 2;
+  string environment = 3;
+  uint64 registered_at_unix_ms = 4;
+}
+
+message HostView {
+  string tenant_id = 1;
+  string host_id = 2;
+  string environment = 3;
+  uint64 registered_at_unix_ms = 4;
+  repeated AgentView agents = 5;
+}
+
+message ListHostsRequest {
+  uint32 api_version = 1;
+  string tenant_id = 2;
+}
+
+message ListHostsResponse {
+  uint32 api_version = 1;
+  repeated HostView hosts = 2;
+}
+
+message GetHostRequest {
+  uint32 api_version = 1;
+  string tenant_id = 2;
+  string host_id = 3;
+}
+
+message HostResponse {
+  uint32 api_version = 1;
+  HostView host = 2;
 }
 
 message GetRevocationListRequest {

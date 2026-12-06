@@ -41,6 +41,8 @@ pub const TOOLS: &[&str] = &[
     "services.metrics",
     "services.health",
     "services.anomalies",
+    "hosts.list",
+    "hosts.get",
 ];
 
 #[derive(Debug, thiserror::Error)]
@@ -390,6 +392,35 @@ impl McpGateway {
                     .collect();
                 Ok(json!({"outcomes": outcomes}))
             }
+            "hosts.list" => {
+                let response = client
+                    .list_hosts(self.authed(v1::ListHostsRequest {
+                        api_version: 1,
+                        tenant_id: self.tenant.clone(),
+                    }))
+                    .await
+                    .map_err(status_error)?
+                    .into_inner();
+                let hosts: Vec<Value> = response.hosts.iter().map(host_view_json).collect();
+                Ok(json!({"hosts": hosts}))
+            }
+            "hosts.get" => {
+                let host_id =
+                    Self::text(args, "host_id").ok_or(McpError::InvalidArguments("host_id"))?;
+                let response = client
+                    .get_host(self.authed(v1::GetHostRequest {
+                        api_version: 1,
+                        tenant_id: self.tenant.clone(),
+                        host_id,
+                    }))
+                    .await
+                    .map_err(status_error)?
+                    .into_inner();
+                let host = response
+                    .host
+                    .ok_or(McpError::Control("host missing".to_owned()))?;
+                Ok(host_view_json(&host))
+            }
             "services.list" => {
                 let response = client
                     .list_services(self.authed(v1::ListServicesRequest {
@@ -652,6 +683,21 @@ fn health_view_json(check: &v1::ServiceHealthView) -> Value {
     })
 }
 
+fn host_view_json(host: &v1::HostView) -> Value {
+    json!({
+        "tenant_id": host.tenant_id,
+        "host_id": host.host_id,
+        "environment": host.environment,
+        "registered_at_unix_ms": host.registered_at_unix_ms,
+        "agents": host.agents.iter().map(|agent| json!({
+            "agent_id": agent.agent_id,
+            "host_id": agent.host_id,
+            "environment": agent.environment,
+            "registered_at_unix_ms": agent.registered_at_unix_ms
+        })).collect::<Vec<Value>>()
+    })
+}
+
 fn service_view_json(service: &v1::ServiceView) -> Value {
     json!({
         "service_id": service.service_id,
@@ -820,6 +866,8 @@ fn tool_definitions() -> Vec<Value> {
                 "services.metrics" => "Read the bounded metric history for one service.",
                 "services.health" => "Read the latest thresholded health checks for one service.",
                 "services.anomalies" => "Flag robust metric outliers for one service.",
+                "hosts.list" => "List registered hosts and their agents for the tenant.",
+                "hosts.get" => "Read one registered host and its agents.",
                 _ => "Cancel a job before it reaches a terminal state.",
             };
             json!({
@@ -1241,6 +1289,41 @@ mod tests {
             .expect("text");
         assert!(text.contains("unit:worker"));
         assert!(text.contains("inst-1"));
+
+        let listed_hosts: Value = serde_json::from_str(
+            &gateway
+                .handle_line(&tool_call("hosts.list", json!({})))
+                .await,
+        )
+        .expect("hosts");
+        let text = listed_hosts["result"]["content"][0]["text"]
+            .as_str()
+            .expect("text");
+        assert!(text.contains("host-1"));
+        assert!(text.contains("agent-1"));
+
+        let host: Value = serde_json::from_str(
+            &gateway
+                .handle_line(&tool_call("hosts.get", json!({"host_id": "host-1"})))
+                .await,
+        )
+        .expect("host");
+        let text = host["result"]["content"][0]["text"].as_str().expect("text");
+        assert!(text.contains("\"environment\":\"prod\""));
+
+        let missing_host: Value = serde_json::from_str(
+            &gateway
+                .handle_line(&tool_call("hosts.get", json!({"host_id": "missing"})))
+                .await,
+        )
+        .expect("missing host");
+        assert!(
+            missing_host["error"]["data"]
+                .as_str()
+                .unwrap_or("")
+                .contains("host_not_found"),
+            "unexpected error: {missing_host}"
+        );
 
         let inspected: Value = serde_json::from_str(
             &gateway

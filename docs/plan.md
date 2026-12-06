@@ -241,7 +241,8 @@ tests that exist now, not documentation claims.
 - [x] Service tools: `services.list`, `services.get`, `services.inspect`,
       `services.metrics`, `services.health`, `services.anomalies`
 - [ ] `services.logs`, `services.traces`, `services.check_health`
-- [ ] Host inspection tools (`list_managed_hosts`, `inspect_host`, ...)
+- [x] Host inspection tools (`hosts.list`, `hosts.get`) backed by
+      `control.v1 ListHosts`/`GetHost`; deeper host inspection remains
 - [ ] Full MCP framing/resources/prompts; deployed MCP service
 - [ ] Calling-service authentication beyond the tenant bearer token
 - [ ] Audit sink for tool invocation metadata
@@ -266,7 +267,8 @@ tests that exist now, not documentation claims.
 - [x] JDBC repository, one transaction per mutation, unique intent key
 - [~] REST facade: `/api/v1/operations`, `/jobs`, `/approvals`, `/policies`,
       `/playbooks`, `/audit` (in-memory + JDBC variants)
-- [ ] `infrastructure`, `agents`, enrollment, results namespaces
+- [~] Host and agent inventory read RPCs (`ListHosts`/`GetHost`) exist;
+      the `infrastructure`, enrollment, and results namespaces remain
 - [ ] Full entity set in MySQL (tenants, hosts, agents, certificates,
       capabilities, token records, playbooks, job attempts, policy decisions,
       approvals, grants, audit)

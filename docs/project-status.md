@@ -410,6 +410,13 @@ failure, and backs off exponentially within bounds. It does not speak ACME or
 EST and does not install the certificate; a renewal takes effect on the next
 reconnect.
 
+#### Host inventory API and MCP tools
+
+`control.v1` now has tenant-scoped `ListHosts`/`GetHost` returning registered
+hosts with their agents (bounded to 1,000 hosts and 256 agents per host).
+MCP exposes `hosts.list` and `hosts.get`. The durable Rust control store is the
+source; the Java infrastructure namespace is still separate.
+
 #### Detection dedup and evaluation
 
 Alert identity is a pure function of rule, source, event type, and exact

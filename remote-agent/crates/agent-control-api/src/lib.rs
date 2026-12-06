@@ -44,6 +44,9 @@ pub use v1::control_api_server::ControlApiServer as ServerService;
 /// Every request in this crate must carry this version.
 pub const API_VERSION: u32 = 1;
 pub const API_TOKEN_PREFIX: &str = "ctl_";
+/// Response bounds for host inventory reads.
+pub const MAX_HOSTS_PER_RESPONSE: usize = 1_000;
+pub const MAX_AGENTS_PER_HOST: usize = 256;
 pub const MAX_API_TOKEN_CHARS: usize = 128;
 
 /// The tenant a caller authenticated as. Injected into every request by
@@ -324,6 +327,31 @@ fn health_view(check: &ManagedHealthCheck) -> v1::ServiceHealthView {
         latency_ms: check.latency_ms,
         status_code: check.status_code.unwrap_or(0),
         error_code: check.error_code.clone(),
+    }
+}
+
+/// One host with at most [`MAX_AGENTS_PER_HOST`] of its agents.
+fn host_view(
+    host: &agent_control::HostRecord,
+    agents: &[agent_control::AgentRecord],
+) -> v1::HostView {
+    let agents = agents
+        .iter()
+        .filter(|agent| agent.host_id == host.host_id)
+        .take(MAX_AGENTS_PER_HOST)
+        .map(|agent| v1::AgentView {
+            agent_id: agent.agent_id.clone(),
+            host_id: agent.host_id.clone(),
+            environment: agent.environment.clone(),
+            registered_at_unix_ms: agent.registered_at_unix_ms,
+        })
+        .collect();
+    v1::HostView {
+        tenant_id: host.tenant_id.clone(),
+        host_id: host.host_id.clone(),
+        environment: host.environment.clone(),
+        registered_at_unix_ms: host.registered_at_unix_ms,
+        agents,
     }
 }
 
@@ -810,6 +838,47 @@ impl v1::control_api_server::ControlApi for ControlApi {
         }))
     }
 
+    async fn list_hosts(
+        &self,
+        request: Request<v1::ListHostsRequest>,
+    ) -> Result<Response<v1::ListHostsResponse>, Status> {
+        let message = request.get_ref();
+        require_version(message.api_version)?;
+        require_tenant(&request, &message.tenant_id)?;
+        let control = lock(&self.control)?;
+        let store = control.store();
+        let agents = store.agents(&message.tenant_id);
+        let hosts = store
+            .hosts(&message.tenant_id)
+            .iter()
+            .take(MAX_HOSTS_PER_RESPONSE)
+            .map(|host| host_view(host, &agents))
+            .collect();
+        Ok(Response::new(v1::ListHostsResponse {
+            api_version: API_VERSION,
+            hosts,
+        }))
+    }
+
+    async fn get_host(
+        &self,
+        request: Request<v1::GetHostRequest>,
+    ) -> Result<Response<v1::HostResponse>, Status> {
+        let message = request.get_ref();
+        require_version(message.api_version)?;
+        require_tenant(&request, &message.tenant_id)?;
+        let control = lock(&self.control)?;
+        let store = control.store();
+        let host = store
+            .host(&message.tenant_id, &message.host_id)
+            .ok_or_else(|| Status::not_found("host_not_found"))?;
+        let agents = store.agents(&message.tenant_id);
+        Ok(Response::new(v1::HostResponse {
+            api_version: API_VERSION,
+            host: Some(host_view(host, &agents)),
+        }))
+    }
+
     async fn get_revocation_list(
         &self,
         request: Request<v1::GetRevocationListRequest>,
@@ -1010,6 +1079,98 @@ mod tests {
             v1::control_api_client::ControlApiClient::new(channel),
             trusted,
         )
+    }
+
+    #[tokio::test]
+    async fn hosts_and_their_agents_are_listed_per_tenant() {
+        let dir = TempDir::new();
+        let (mut client, _) = start_api(seeded(&dir.store_path()), PolicyEffect::Allow).await;
+
+        let listed = client
+            .list_hosts(authed(
+                v1::ListHostsRequest {
+                    api_version: API_VERSION,
+                    tenant_id: "tenant-a".to_owned(),
+                },
+                TOKEN_A,
+            ))
+            .await
+            .expect("list hosts")
+            .into_inner();
+        assert_eq!(listed.api_version, API_VERSION);
+        assert_eq!(listed.hosts.len(), 1);
+        let host = &listed.hosts[0];
+        assert_eq!(host.host_id, "host-1");
+        assert_eq!(host.environment, "prod");
+        assert_eq!(host.agents.len(), 1);
+        assert_eq!(host.agents[0].agent_id, "agent-1");
+        assert_eq!(host.agents[0].host_id, "host-1");
+        assert!(host.registered_at_unix_ms > 0);
+
+        // Another tenant sees nothing.
+        let other = client
+            .list_hosts(authed(
+                v1::ListHostsRequest {
+                    api_version: API_VERSION,
+                    tenant_id: "tenant-b".to_owned(),
+                },
+                TOKEN_B,
+            ))
+            .await
+            .expect("other tenant")
+            .into_inner();
+        assert!(other.hosts.is_empty());
+
+        let single = client
+            .get_host(authed(
+                v1::GetHostRequest {
+                    api_version: API_VERSION,
+                    tenant_id: "tenant-a".to_owned(),
+                    host_id: "host-1".to_owned(),
+                },
+                TOKEN_A,
+            ))
+            .await
+            .expect("get host")
+            .into_inner();
+        assert_eq!(single.host.expect("host").agents.len(), 1);
+
+        let missing = client
+            .get_host(authed(
+                v1::GetHostRequest {
+                    api_version: API_VERSION,
+                    tenant_id: "tenant-a".to_owned(),
+                    host_id: "missing".to_owned(),
+                },
+                TOKEN_A,
+            ))
+            .await
+            .expect_err("missing host");
+        assert_eq!(missing.code(), tonic::Code::NotFound);
+
+        let mismatch = client
+            .list_hosts(authed(
+                v1::ListHostsRequest {
+                    api_version: API_VERSION,
+                    tenant_id: "tenant-a".to_owned(),
+                },
+                TOKEN_B,
+            ))
+            .await
+            .expect_err("tenant mismatch");
+        assert_eq!(mismatch.code(), tonic::Code::PermissionDenied);
+
+        let version = client
+            .list_hosts(authed(
+                v1::ListHostsRequest {
+                    api_version: API_VERSION + 1,
+                    tenant_id: "tenant-a".to_owned(),
+                },
+                TOKEN_A,
+            ))
+            .await
+            .expect_err("version");
+        assert_eq!(version.code(), tonic::Code::InvalidArgument);
     }
 
     #[tokio::test]

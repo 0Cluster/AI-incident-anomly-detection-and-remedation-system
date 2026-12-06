@@ -639,6 +639,26 @@ impl ControlStore {
         self.next_seq
     }
 
+    /// Every registered host for one tenant, sorted by host id.
+    pub fn hosts(&self, tenant_id: &str) -> Vec<HostRecord> {
+        self.state
+            .hosts
+            .values()
+            .filter(|host| host.tenant_id == tenant_id)
+            .cloned()
+            .collect()
+    }
+
+    /// Every registered agent for one tenant, sorted by (host, agent).
+    pub fn agents(&self, tenant_id: &str) -> Vec<AgentRecord> {
+        self.state
+            .agents
+            .values()
+            .filter(|agent| agent.tenant_id == tenant_id)
+            .cloned()
+            .collect()
+    }
+
     pub fn host(&self, tenant_id: &str, host_id: &str) -> Option<&HostRecord> {
         self.state
             .hosts
