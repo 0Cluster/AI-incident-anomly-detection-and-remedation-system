@@ -140,6 +140,15 @@ fn init_queue_and_show_work_end_to_end() {
     );
     drop(store);
 
+    // Reissuing enrollment keeps the identity but rotates the single-use token.
+    let before = std::fs::read_to_string(agent.join("enrollment.token")).expect("token");
+    let (ok, stdout, stderr) = run(&["enroll", "--dir", root]);
+    assert!(ok, "enroll failed: {stderr}");
+    assert!(stdout.contains("\"enrolled\":\"agent-1\""));
+    let after = std::fs::read_to_string(agent.join("enrollment.token")).expect("token");
+    assert_ne!(before, after);
+    assert_eq!(mode(&agent.join("enrollment.token")), 0o600);
+
     let (ok, stdout, _) = run(&["show", "--dir", root]);
     assert!(ok);
     assert!(stdout.contains("\"tenant_id\": \"tenant-a\""));

@@ -73,6 +73,7 @@ fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().collect();
     let result = match args.get(1).map(String::as_str) {
         Some("init") => init(&args[2..]),
+        Some("enroll") => enroll(&args[2..]),
         Some("queue") => queue(&args[2..]),
         Some("serve") => tokio::runtime::Builder::new_multi_thread()
             .enable_all()
@@ -81,7 +82,7 @@ fn main() -> ExitCode {
             .and_then(|runtime| runtime.block_on(serve(&args[2..]))),
         Some("show") => show(&args[2..]),
         _ => {
-            eprintln!("usage: ops-control <init|queue|serve|show> [options]");
+            eprintln!("usage: ops-control <init|enroll|queue|serve|show> [options]");
             return ExitCode::from(2);
         }
     };
@@ -421,6 +422,50 @@ fn policy(config: &Config, _issuer: &GrantIssuer) -> Result<PolicySet, String> {
         })
         .collect::<Result<Vec<_>, _>>()?;
     PolicySet::new(config.policy_version, rules).map_err(|e| e.to_string())
+}
+
+/// Reissue the single-use enrollment token for the configured agent.
+///
+/// Needed after a token is consumed by an aborted handshake, or when the
+/// one-hour TTL expires. The CA, certificates, and grant key are unchanged.
+/// The server must be stopped: the control store is exclusively locked while
+/// serving.
+fn enroll(args: &[String]) -> Result<(), String> {
+    let map = options(args)?;
+    let dir = directory(&map);
+    let config = load_config(&dir)?;
+    let now = now_unix_ms();
+    let store = ControlStore::open(dir.join("control.jsonl")).map_err(|e| e.to_string())?;
+    let transport = TransportService::with_control_store(
+        store,
+        Journal::open(dir.join("journal.jsonl")).map_err(|e| e.to_string())?,
+    );
+    let enrollment = transport
+        .issue_enrollment(
+            &config.tenant_id,
+            &config.host_id,
+            &config.environment,
+            &config.agent_id,
+            config.operations.iter().cloned().collect(),
+            ENROLLMENT_TTL_MS,
+            now,
+        )
+        .map_err(|e| e.to_string())?;
+    let token_path = dir.join("agent").join("enrollment.token");
+    write_private(
+        &token_path,
+        format!("{}\n", enrollment.expose_secret()).as_bytes(),
+    )?;
+    drop(transport);
+    println!(
+        "{}",
+        serde_json::json!({
+            "enrolled": config.agent_id,
+            "token_file": token_path.display().to_string(),
+            "expires_in_seconds": ENROLLMENT_TTL_MS / 1_000,
+        })
+    );
+    Ok(())
 }
 
 fn queue(args: &[String]) -> Result<(), String> {

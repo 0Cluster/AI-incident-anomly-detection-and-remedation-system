@@ -67,6 +67,14 @@ the agent certificate; the agent verifies the grant independently.
    One job per `queue` command. The grant TTL is 5 minutes and the enrollment
    token is single-use with a 1-hour TTL.
 
+   If the token was consumed (for example by an aborted handshake) or expired,
+   reissue it without rebuilding the identity - with `serve` stopped:
+   ```sh
+   ./target/release/ops-control enroll --dir ~/ops-control
+   scp ~/ops-control/agent/enrollment.token <user>@<kvm>:~/ops-agent/
+   ```
+   Restart the agent afterwards: it reads the token file at startup.
+
 ## Copy the agent material to the KVM instance
 
 ```sh
