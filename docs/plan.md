@@ -22,12 +22,12 @@ mode only permits plan files there. A build agent should mirror it to
 [d] designed/documented only
 ```
 
-## Verified baseline (2026-12-06, this build)
+## Verified baseline (2026-12-07, this build)
 
 ```text
-Rust    cargo fmt --check + clippy -D warnings PASS   346 tests, 0 failed
-Java    mvn test                                      271 tests, 0 failures, 0 errors (25 opt-in skipped)
-Python  ruff check + mypy PASS                        179 passed, 5 skipped (no Qdrant/Redis/live provider)
+Rust    cargo fmt --check + clippy -D warnings PASS   359 tests, 0 failed
+Java    mvn test                                      281 tests, 0 failures, 0 errors (26 opt-in skipped)
+Python  ruff check + mypy PASS                        188 passed, 5 skipped (no Qdrant/Redis/live provider)
 MySQL   V4 JDBC integration (real 8.0.40 container)   2 tests passed
 Sandbox unprivileged ops-helper sandbox-check         Landlock ABI 10, seccomp, caps dropped
 VPS     single KVM guest, split topology              job dispatched and recorded Succeeded
@@ -44,13 +44,13 @@ and Trino were last verified in earlier increments, not in the service increment
 | Batch | State | Evidence |
 |-------|-------|----------|
 | 1 Key custody | [x] local | `agent-keycustody` (file/memory/mock-PKCS#11), custody-backed `GrantIssuer` |
-| 2 Certificate lifecycle | [~] local | client CRL cache, renewal scheduler, ACME and EST clients, `GetRevocationList` RPC, HTTPS CRL fetcher, CRL-enforcing rustls verifier, and a bounded CRL distribution endpoint; a live CA/EST server, OCSP, and live certificate installation remain |
+| 2 Certificate lifecycle | [~] local | client CRL cache, renewal scheduler, ACME and EST clients, OCSP client with local responder fixture, `GetRevocationList` RPC, HTTPS CRL fetcher, CRL-enforcing rustls verifier, and a bounded CRL distribution endpoint; a live CA/EST server and live certificate installation remain |
 | 3 Service data plane | [~] local | full Rust data plane, bounded Prometheus exposition, MySQL V4 metadata, metadata REST routes and retention, Rust MCP stdio bridge, Python AI bridge, and a live two-service acceptance fixture (container + user unit: discovery, metrics, health transitions, restart detection); incident/AI/diagnostic steps remain fixture-backed |
-| 4 Flink job | [x] local | `ServiceAnomalyJob` + Kafka source/sink schemas + keyed state/cooldown + detector-state refactor; incident consumer and runtime rule table remain |
-| 5 OTel/Langfuse | [x] local | Python OTLP/HTTP + Langfuse adapters; Java OTLP exporter + traceparent; Rust OTLP exporter + W3C context; bounded Prometheus/OTel/Grafana Compose profiles (YAML-validated, not run here) |
+| 4 Flink job | [~] local | `ServiceAnomalyJob` + Kafka source/sink schemas + keyed state/cooldown + detector-state refactor; incident consumer and runtime rule table remain |
+| 5 OTel/Langfuse | [~] local | Python OTLP/HTTP + Langfuse adapters; Java OTLP exporter + traceparent; Rust OTLP exporter + W3C context; bounded Prometheus/OTel/Grafana Compose profiles (YAML-validated, not run here) |
 | 6 OIDC/JWT | [~] local | Rust `agent-authn` + `OidcAuth`; Java `OidcAuthenticator`; browser login with PKCE, bounded sessions, and CSRF; a production IdP and refresh/revocation remain |
 | 7 Real helper | [~] local | `ops-helper` binary with peer UID check, grant verification, bounded `/proc` backend, hash-chained audit, and a real Landlock+seccomp+capability-drop sandbox verified unprivileged (ABI 10); host-root installation and root-level verification remain |
-| 8 Fleet harness | [x] local | `agent-fleet-tests`: 3 in-process agents with separate identities/enrollments/channels, denied-enrollment isolation, aborted-agent unknown-outcome reconciliation, no blind retry; frame-level fault proxy and control-plane restart remain |
+| 8 Fleet harness | [~] local | `agent-fleet-tests`: 3 in-process agents with separate identities/enrollments/channels, denied-enrollment isolation, aborted-agent unknown-outcome reconciliation, no blind retry; frame-level fault proxy and control-plane restart remain |
 | 9 Frontend | [~] local | allowlisted console with jobs/approvals/audit/operations plus OIDC login, bounded sessions, and CSRF-aware mutations; richer read APIs remain |
 | 10 Acceptance/docs | [~] local | `docs/ACCEPTANCE.md` records executed suites and the external split; multi-VPS, hosted providers, HSM, and host-root helper proof remain external |
 
@@ -136,7 +136,7 @@ tests that exist now, not documentation claims.
 - [x] Untrusted tool-output marking and prompt-injection filtering
 - [x] Policy/approval/grant/execution/verification ports with separation
 - [x] `POST /v1/operations/investigate` fixture-backed endpoint
-- [ ] LangGraph orchestration (hand-written state machine today)
+- [x] Not required — existing deterministic workflow retained by design. The bounded, typed state machine already models incident → evidence → hypotheses → policy → approval → execution → verification; no LangGraph dependency is added.
 - [x] Persistent investigation state: bounded hash-chained JSONL store with
       idempotent replay by request fingerprint, tenant isolation, and read
       endpoints under /v1/operations/investigations
@@ -209,7 +209,7 @@ tests that exist now, not documentation claims.
 - [x] Server-side revocation at gRPC Open (store-backed), `GetRevocationList`
       RPC, client-side CRL fetch/cache/verification, CRL enforcement in a
       rustls client-certificate verifier after WebPKI validation, and a
-      bounded HTTP CRL distribution endpoint; OCSP remains
+      bounded HTTP CRL distribution endpoint; see the OCSP item below
 - [x] OCSP client: bounded request/response, signature verification against
       the pinned issuer, CertID binding, freshness checks, stale-cache policy,
       and a local responder fixture; public OCSP responders remain external
@@ -356,7 +356,7 @@ tests that exist now, not documentation claims.
 
 ## N. Testing and performance
 
-- [x] Unit/integration tests (Rust 346, Java 271, Python 179)
+- [x] Unit/integration tests (Rust 359, Java 281, Python 188)
 - [x] Loopback mTLS, Unix socket, MySQL, Kafka integration tests
 - [x] Replay/tamper/tenant/revocation/approval/prompt-injection cases
 - [x] Idle and one-shot resource measurements
@@ -385,12 +385,21 @@ tests that exist now, not documentation claims.
 - [~] **E. Flink engine:** EWMA + median/MAD detector plus a keyed Flink job
       and Kafka anomaly sink; baseline/trend/seasonality/correlation, durable
       incident wiring, and runtime rules remain
-- [ ] **F. Time-series storage:** no backend or abstraction
-- [~] **G. AI:** untrusted `ServiceEvidencePort` + fixture endpoint; no live
-      MCP/control-API client, no logs/traces/deployments/dependencies
+- [ ] **F. Time-series storage:** only a bounded in-memory Prometheus exposition view; no replaceable backend or external backend integration
+- [~] **G. AI:** untrusted `ServiceEvidencePort`, a live stdio MCP client
+      bridge, a Java-to-AI boundary, and a durable investigation store exist;
+      logs/traces evidence, deployment dependencies, and live incident wiring
+      remain
 - [x] **H. MCP:** list/get/inspect/metrics/health/anomalies
-- [~] **I. Inventory model:** Rust control-store records plus bounded
-      metrics/health/metadata; no MySQL tables yet
+- [x] **I. Inventory model (metadata):** V4 MySQL `managed_services`,
+      `service_instances`, `service_discovery_events`, `service_health_checks`,
+      `service_anomaly_events`, `detection_rules`, and `service_detector_configs`
+      with a JDBC adapter, tenant-scoped reads, and bounded retention;
+      integration-tested against MySQL 8.0.40.
+- [ ] **I. Inventory model (remaining):** host and agent inventory persistence,
+      enrollment and certificate record persistence, full job attempt/grant/
+      decision/result persistence, and the Rust control-store JSONL → MySQL
+      migration are still open (see §K).
 - [ ] **J. Acceptance:** two services discovered → anomaly → incident → AI →
       remote diagnostics → evidence-backed root cause
 
@@ -418,215 +427,130 @@ reordered only where the dependency column allows it.
 
 ## Batch 1 — Key custody (§3)
 
-**New crate:** `remote-agent/crates/agent-keycustody`
+**State:** [x] implemented. Do not recreate `agent-keycustody`.
 
-- `KeyCustody` trait: `generate`, `load`, `public_key`, `sign`, `verify`,
-  `rotate`, `revoke`, `versions`, `key_id`.
-- `FileKeyCustody`:
-  - directory `0700`, files `0600`, `O_NOFOLLOW` where available;
-  - atomic generation: temp file + `fsync` + `rename` + directory `fsync`;
-  - advisory lock (`flock`) around rotation and concurrent writes;
-  - JSON metadata with key id, algorithm, version, created/rotated timestamps,
-    revocation, public key; private key never serialized into logs/errors;
-  - corruption, truncation, wrong permissions, interrupted write, and replaced
-    key-file handling with typed errors.
-- `Pkcs11KeyCustody` behind an optional feature using an established crate
-  (`cryptoki`/`pkcs11`); include an in-memory mock token for tests. Config can
-  select a real module/PIN without redesigning signing. Never describe the file
-  provider as HSM-backed.
-- Wire `agent-pki` CA key loading and `agent-authorization` grant signing through
-  `KeyCustody`, preserving existing PEM inputs.
-- Tests: atomicity, permissions, corruption, rotation/revocation, concurrent
-  sign, redaction, mock PKCS#11 sign/verify, provider selection errors.
-- Docs: provider config, threat model note, HSM caveat.
+- Implemented: `KeyCustody` trait with file and in-memory providers (`0700`
+  directory, `0600` files, atomic write, `flock` rotation, versioned metadata,
+  revocation), a mock PKCS#11 token, and custody-backed `GrantIssuer`.
+- Remaining: real HSM/PKCS#11 module validation and CA-key migration into
+  custody (external); optional real `cryptoki` backend feature is not yet wired.
 
 ## Batch 2 — Certificate lifecycle and revocation (§4)
 
-- ACME client (RFC 8555): directory, nonce, account (ES256 JWS), order,
-  authorization (HTTP-01 as primary), finalize, certificate download, retry and
-  rate-limit handling. Test against a local stub ACME server.
-- EST client (RFC 7030): `/cacerts`, `/simpleenroll`, `/simplereenroll` over
-  TLS with a local stub CA.
-- Renewal scheduler in the agent: configurable threshold + jitter; renew before
-  expiry; reload certificate without dropping healthy sessions (next reconnect
-  uses the new identity; keep resume token bound to agent, not certificate).
-- CRL: `control.v1` `GetRevocationList` + HTTP distribution endpoint; client
-  cache with TTL, signature verification against the pinned CA, and a
-  configurable `revocation_fail_closed` policy. Server re-checks revocation on
-  session Open and before sensitive grants.
-- OCSP: client-side provider interface + local stub responder; document that a
-  real responder is external.
-- Tests: renewal before expiry, revoked-at-Open, CRL refresh/expiry, stale CRL
-  fail-closed, ACME/EST stub success and failure, interrupted renewal.
-- Explicit documentation: local CA/stub evidence is not a production PKI.
+**State:** [~] implemented. Reuse existing ACME, EST, CRL and OCSP code.
+
+- Implemented: local CA generate/load, leaf issue/rotate/revoke, signed CRL,
+  `GetRevocationList` RPC, bounded HTTP CRL distribution endpoint, client CRL
+  cache with pinned-CA signature verification and stale policy, TLS verifier
+  CRL enforcement, ACME (RFC 8555) and EST (RFC 7030) clients with local stubs,
+  a renewal scheduler with jitter and bounded backoff, and an OCSP client with
+  a local responder fixture.
+- Remaining: live certificate installation on reconnect without dropping
+  sessions; public CA/ACME/EST/OCSP validation (external); host-level trust
+  store integration.
 
 ## Batch 3 — Service observability data plane (§1, §O)
 
-### 3a. Discovery and monitoring (`agent-services`)
+**State:** [~] implemented. Reuse the existing discovery/monitoring data plane.
 
-- systemd via D-Bus (`zbus`): bounded unit iteration, `ActiveState`, `MainPID`,
-  `NRestarts`, `ExecMainStartTimestamp`; graceful fallback when no bus.
-- Container discovery through the Docker/Podman Unix socket API (bounded
-  `/containers/json` + inspect); map container PIDs to existing cgroup grouping.
-- Listening ports from `/proc/net/{tcp,tcp6,udp,udp6}` and socket-inode → PID.
-- cgroup v1 and v2 limits/throttling; PSI from `/proc/pressure/*`; VSZ; disk I/O
-  from `/proc/<pid>/io`.
-- Manual logical registration file (versioned JSON): explicit service/instance
-  overrides merged with discovered data, bounded and validated.
-- `ServiceMonitor`: configurable interval + jitter, bounded concurrency, health
-  checks, change events, graceful shutdown.
-
-### 3b. Contracts and transport
-
-- `ServiceMetricsReport`, `ServiceHealthReport`, `ServiceDiscoveryEvent`
-  messages in `agent.v1`, each bounded and validated.
-- Runner/transport emits periodic reports, not just one inventory snapshot.
-- Control store: bounded per-instance metric/health ring buffers, current state,
-  and discovery events; durable JSONL snapshot remains compatible.
-- Refuse unsupported modes explicitly.
-
-### 3c. MySQL metadata (V4)
-
-- `managed_services`, `service_instances`, `service_discovery_events`,
-  `service_health_checks`, `service_anomaly_events`, `detection_rules`,
-  `service_detector_configs`.
-- Latest-state + bounded history; **no high-frequency raw sample rows**.
-- JDBC repository methods and tenant-scoped queries; retention job with bounds.
-
-### 3d. Metrics backend abstraction
-
-- `ServiceMetricsSink` interface: bounded in-memory window + Prometheus text
-  exposition endpoint; optional remote-write/VictoriaMetrics adapter.
-- Compose profile `observability-metrics` with Prometheus or VictoriaMetrics,
-  optional, resource-capped.
-- No MySQL samples. Document retention and cardinality limits.
-
-### 3e. MCP and AI
-
-- MCP tools: `services.metrics`, `services.health`, `services.anomalies`,
-  `services.check_health`, `services.logs` (bounded journal excerpt),
-  `services.traces` (trace store query, empty when unavailable).
-- AI `ServiceEvidencePort` implemented over the real MCP client; preserve
-  `TOOL_OUTPUT`/untrusted classification, instruction filtering, redaction.
-- Tests: tool bounds, tenant isolation, redaction, untrusted evidence.
-
-### 3f. Acceptance fixture
-
-- Two example services: one rootless Podman container, one user/systemd unit.
-- Discovery, mapping, metrics, health transitions, restart detection, anomaly
-  injection, incident, AI investigation, remote diagnostics, root cause.
-- Reproducible script and bounded runtime (< 5 min on the local host).
+- Implemented (3a): `/proc` discovery, cgroup grouping, bounded systemd unit
+  enumeration, Docker/Podman socket discovery, listening ports, manual
+  registration, `ServiceMonitor` loop with interval/jitter, health probes
+  (TCP/HTTP/HTTPS/DNS), and stable identity tracking.
+- Implemented (3b/3c): bounded `agent.v1` metrics/health reports, durable
+  control-store ring buffers, V4 MySQL metadata tables + JDBC repository with
+  bounded retention (integration-tested).
+- Implemented (3d/3e): bounded Prometheus sink and endpoint, Rust MCP stdio
+  gateway, Python service-evidence bridge, `services.check_health` freshness
+  tool, and a live two-service acceptance fixture.
+- Remaining: network byte counters, DB/app health probes, a real time-series
+  backend, `services.logs`/`services.traces` (no backing store yet), systemd
+  D-Bus properties, and the full anomaly → incident → AI → diagnostics fixture.
 
 ## Batch 4 — Flink anomaly job and incident integration (§1 E, §O E)
 
-- `ServiceAnomalyJob`: Kafka `services.metrics.v1` source → keyBy
-  tenant/host/service/instance/metric → `KeyedProcessFunction` with
-  `ServiceAnomalyDetector` (state TTL, bounded series) → `services.anomalies.v1`.
-- Detector additions: baseline/trend (slope/Mann-Kendall), change detection,
-  cross-metric correlation (CPU+RSS+restarts+latency), optional hour-of-week
-  seasonality, per-series isolation.
-- Versioned anomaly event schema: tenant, host, service, instance, metric,
-  observed, baseline, score, severity, method, window, detector version,
-  evidence, trace/correlation IDs.
-- Dedup and cooldown scope per service/instance/metric; bounded cardinality.
-- Incident creation path with evidence references; idempotent by anomaly id.
-- Runtime rule/config table; safe reload; defaults when absent.
-- Tests: Flink mini-cluster job, serialization round-trip, dedup, correlation,
-  isolation, late events, restart-from-checkpoint, bounded state.
+**State:** [~] implemented. Do not rewrite `ServiceAnomalyJob`.
+
+- Implemented: bounded Kafka `services.metrics.v1` source, keyed EWMA +
+  median/MAD detector with 24 h TTL and cooldown, `services.anomalies.v1`
+  sink, deterministic recorded-metrics replay test, dedup documentation, and a
+  labelled evaluation dataset.
+- Remaining: Kafka → `services.metrics.v1` producer verification/contract,
+  anomaly → incident Java consumer (idempotent, retry/DLQ, lifecycle updates),
+  runtime-persisted rules, cross-metric correlation, trend/seasonality, and
+  replay/restart-from-checkpoint tests.
 
 ## Batch 5 — OTel and Langfuse exporters (§6)
 
-- Python: `opentelemetry-sdk` + OTLP/HTTP exporter; resource attributes
-  (`service.name`, version, tenant, deployment); bounded batch processor;
-  graceful flush on shutdown.
-- Langfuse: batch ingestion client for `/api/public/ingestion` with correct
-  trace/span/event payloads, base64 ids, retry/backoff, bounded queue,
-  per-export timeouts, redaction, failure isolation.
-- Java: OTel SDK + OTLP exporter and instrumentation for HTTP, JDBC, Kafka;
-  W3C `traceparent` extraction/propagation.
-- Rust: OTLP/HTTP exporter and `traceparent` propagation through agent
-  messages, grants, and audit records.
-- Cross-plane correlation: incident id, job id, tool invocation id, trace id.
-- Compose profile `observability`: OTel collector + optional Langfuse,
-  resource-bounded and not required by default.
-- Tests: local OTLP stub, local Langfuse stub, partial failure, full queue,
-  unavailable exporter, shutdown flush, redaction. Audit events must not be
-  silently dropped: fall back to the durable local sink.
+**State:** [~] implemented. Reuse existing OTLP and Langfuse adapters.
+
+- Implemented: bounded OTLP/HTTP JSON exporters in Python, Java and Rust,
+  Langfuse batch ingestion with redaction/retry/bounded queues, W3C
+  `traceparent` propagation in the Java facade, and bounded
+  `observability`/`observability-metrics` Compose profiles (YAML-validated).
+- Remaining: real OTel SDK instrumentation in Java/Rust/Python, unified
+  incident/job/tool/trace correlation, runtime validation of the Compose
+  profiles, and a deployed collector/Langfuse (external).
 
 ## Batch 6 — OIDC/JWT authenticator (§8)
 
-- Rust `Authenticator` trait; `OidcVerifier` using an established JWT/JWK crate.
-- Issuer/audience/exp/nbf validation, configurable leeway, algorithm allowlist
-  (RS256/ES256), JWKS fetch + TTL cache + `kid` rotation, stale-while-error and
-  fail-closed mode.
-- Principal/tenant/roles/scopes mapping; authn/authz audit events.
-- Preserve hashed bearer tokens as an alternative provider.
-- Java operations API OIDC filter for operators (Nimbus JOSE + JWT), session
-  handling, CSRF.
-- Local test issuer + JWKS endpoint fixtures.
-- Tests: malformed, expired, not-yet-valid, wrong signature, wrong issuer,
-  wrong audience, `alg=none`, unknown `kid`, JWKS unavailable, scope denial.
-- Document: local verifier ≠ production IdP.
+**State:** [~] implemented. Reuse `agent-authn`, the Java verifier, browser
+sessions and CSRF.
+
+- Implemented: RS256/ES256 verification with bounded JWKS cache, TTL/rotation,
+  stale-while-error and fail-closed policies, issuer/audience/exp/nbf checks,
+  Java browser login with PKCE, bounded sessions, and CSRF.
+- Remaining: reusable local OIDC/JWKS issuer fixture, scope/role enforcement
+  tests, production IdP, token rotation/revocation, and calling-service
+  identity/tenant delegation for MCP.
 
 ## Batch 7 — Real privileged helper and sandbox (§2)
 
-- New `remote-agent/apps/ops-helper` binary (root, socket-activated or explicit
-  bind), using `agent-helper` protocol.
-- Peer authentication: `SO_PEERCRED` UID/GID/PID, expected agent UID, socket
-  `0660` root:ops-helper.
-- Independent grant verification (existing), exact operation/parameter binding,
-  expiry/nonce/replay (existing), plus local allowlist with per-operation
-  validators.
-- Real backends for allowlisted read-only diagnostics and, if safe, a narrow
-  service restart operation with unit-name validation; no arbitrary shell.
-- Sandbox: seccomp BPF allowlist, Landlock filesystem rules (kernel permitting),
-  capability drop to empty, `NoNewPrivileges`, `Protect*`, restricted
-  `ReadWritePaths`, bounded timeouts/output, process-group cancellation.
-- Durable audit with hash chaining.
-- Tests: `unshare -Ur` user namespace and rootless Podman harness; wrong peer,
-  bad/expired/replayed grant, parameter tamper, timeout, output bound, path
-  traversal and argument-injection attempts, seccomp/Landlock denials.
-- Explicit docs: user-namespace/rootless results are **not** host-root
-  privilege-separation proof. Installation procedure requires operator action;
-  no silent sudo, no host security changes.
+**State:** [~] implemented. Extend the existing `ops-helper`; do not create a
+duplicate binary.
+
+- Implemented: socket-activated/explicit-bind helper with `SO_PEERCRED` peer
+  UID check, independent grant verification, hash-chained audit, and an
+  unprivileged-verified Landlock + seccomp + capability-drop sandbox.
+- Remaining: one narrow mutating `service.restart` operation with exact unit
+  allowlist and post-execution verification; root installation in the KVM
+  guest; real socket ownership/permission and cross-UID verification; runtime
+  systemd sandbox-setting verification; install/upgrade/rollback/uninstall
+  scripts.
 
 ## Batch 8 — Fleet and fault-injection harness (§7)
 
-- New `remote-agent/crates/agent-fleet-tests` (or `tests/fleet`): one in-process
-  control plane + N independent agent tasks with separate identities/journals.
-- Fault proxy: drop/pause/reorder/duplicate frames, delayed responses, reconnect
-  storms, control-plane and store restarts, agent crashes, revocation mid-run,
-  job expiry, cancellation, lost result after execution, concurrent assignments,
-  journal/disk write failures where reproducible.
-- Assert: no blind retry of non-idempotent work; `unknown_outcome` distinct from
-  success/failure; bounded queues; eventual reconciliation.
-- Deterministic seeds, bounded runtime/memory for 8 GB; single-VPS split
-  topology verified via `ops-control` (`docs/remote-agent-vps.md`). Multi-VPS
-  validation is not claimed.
+**State:** [~] implemented. Reuse `agent-fleet-tests` and the three-agent
+foundation.
+
+- Implemented: multiple distinct agent identities, enrollment isolation,
+  aborted-agent unknown-outcome reconciliation, no blind retry, and a verified
+  single-KVM split topology via `ops-control`.
+- Remaining: frame loss/duplication/reordering/delay proxy, agent and control-
+  plane restarts, lost acknowledgements, revocation during execution, lost
+  results, network partition, property-based journal tests, and multi-VPS
+  validation (external).
 
 ## Batch 9 — Operator frontend and Java read APIs (§9)
 
-- Java-served static frontend (no separate build system): login, incidents,
-  hosts/agents, services/health/anomalies, jobs/results, remediation proposals,
-  approvals (approve/deny), playbooks/policies, audit.
-- New Java read APIs backed by existing repositories: incidents list/detail,
-  hosts/agents, services/anomalies proxied from the control API, audit events.
-- AuthN/AuthZ: OIDC session (Batch 6) or hashed token fallback; approval actions
-  require authorized role and preserve separation of duties.
-- Browser security: CSP, `X-Content-Type-Options`, frame denial, referrer
-  policy, output escaping, CSRF token.
-- Tests: endpoint behavior, tenant isolation, approval authorization, CSRF,
-  security headers, escaping.
+**State:** [~] implemented.
+
+- Implemented: allowlisted single-page console with jobs, approvals, audit,
+  operations, OIDC login, bounded sessions, and CSRF-aware mutations; tenant-
+  scoped incident and investigation APIs; bounded service metadata reads.
+- Remaining: host/agent and service health/metric/anomaly views, incident
+  timeline and evidence views, investigation status/findings, job attempts and
+  results, and deployment of the console beyond loopback.
 
 ## Batch 10 — Acceptance, docs, validation (§12)
 
-- End-to-end acceptance script for the two-service scenario.
-- Update `docs/ARCHITECTURE.md`, `docs/project-status.md`, `PROJECT_MODEL.md`,
-  `README.md`, `remote-agent/README.md`, and mirror this plan to `docs/plan.md`.
-- Full validation: `cargo fmt --check`, `cargo clippy -D warnings`,
-  `cargo test --workspace`, `mvn test`, `ruff`/`mypy`/`pytest -m 'not integration'`;
-  opt-in MySQL/Kafka/Qdrant/Flink checks where available.
-- Commit per batch after validation; never push.
+**State:** [~] implemented.
+
+- Implemented: `docs/ACCEPTANCE.md` records executed suites, live dependency
+  runs, and the single-VPS split; service acceptance fixture; staged validation.
+- Remaining: the full closed-loop integrated acceptance scenario, combined
+  memory/CPU measurement of the minimal stack, and external validation listed
+  in Part 3.
 
 ---
 
