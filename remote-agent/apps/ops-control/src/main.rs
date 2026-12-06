@@ -85,6 +85,7 @@ fn main() -> ExitCode {
             .map_err(|error| error.to_string())
             .and_then(|runtime| runtime.block_on(cancel(&args[2..]))),
         Some("jobs") => jobs(&args[2..]),
+        Some("lease") => lease(&args[2..]),
         Some("verify") => verify(&args[2..]),
         Some("reconcile") => reconcile(&args[2..]),
         Some("queue") => queue(&args[2..]),
@@ -546,6 +547,26 @@ fn jobs(args: &[String]) -> Result<(), String> {
         serde_json::to_string_pretty(&serde_json::json!({ "jobs": rows }))
             .map_err(|_| "jobs".to_owned())?
     );
+    Ok(())
+}
+
+/// Show the active lease on one job (if any).
+fn lease(args: &[String]) -> Result<(), String> {
+    let map = options(args)?;
+    let dir = directory(&map);
+    let config = load_config(&dir)?;
+    let job_id = required(&map, "job-id")?;
+    let store = ControlStore::open(dir.join("control.jsonl")).map_err(|e| e.to_string())?;
+    let now = now_unix_ms();
+    let view = store.lease(&config.tenant_id, job_id, now).map(|lease| {
+        serde_json::json!({
+            "holder_id": lease.holder_id,
+            "epoch": lease.epoch,
+            "acquired_at_unix_ms": lease.acquired_at_unix_ms,
+            "expires_at_unix_ms": lease.expires_at_unix_ms,
+        })
+    });
+    println!("{}", serde_json::json!({ "job_id": job_id, "lease": view }));
     Ok(())
 }
 

@@ -25,6 +25,18 @@ fn seeded(path: &std::path::Path) -> ControlStore {
         .register_agent("tenant-a", "host-1", "agent-1", "ab".repeat(32), 1_000)
         .expect("agent");
     store
+        .create_job(
+            "tenant-a",
+            "host-1",
+            "agent-1",
+            "job-1",
+            "host.uptime.inspect",
+            1,
+            &"ab".repeat(32),
+            1_000,
+        )
+        .expect("job");
+    store
         .record_service_inventory(
             "tenant-a",
             "host-1",
@@ -181,14 +193,13 @@ async fn mcp_service_and_host_tools_read_the_running_store() {
     // counters and leaks nothing across tenants.
     let metrics = ops_control::StoreMetrics::new(transport.clone(), "tenant-a").render_prometheus();
     assert!(metrics.contains("agent_sessions_connected"));
-    assert!(metrics.contains("agent_jobs_pending 0"));
+    assert!(metrics.contains("agent_jobs_pending 1"));
     assert!(metrics.contains("service_rss_kib{"));
     assert!(metrics.contains("agent_results_accepted_total 0"));
     assert!(!metrics.contains("tenant-b"));
     let other = ops_control::StoreMetrics::new(transport.clone(), "tenant-b").render_prometheus();
     assert!(!other.contains("service_rss_kib{"));
 
-    // Mutating RPCs are explicitly unavailable on this subset.
     let mut client = v1::control_api_client::ControlApiClient::new(
         Channel::from_shared(format!("http://127.0.0.1:{}", address.port()))
             .expect("endpoint")
@@ -196,6 +207,32 @@ async fn mcp_service_and_host_tools_read_the_running_store() {
             .await
             .expect("connect"),
     );
+
+    // Lease reads are tenant-scoped and caller-supplied-time.
+    transport
+        .with_control_store_mut(|store| {
+            store.acquire_lease("tenant-a", "job-1", "coordinator-1", 1_000, 10_000)
+        })
+        .expect("lease")
+        .expect("lease record");
+    let mut lease_request = tonic::Request::new(v1::GetJobLeaseRequest {
+        api_version: 1,
+        tenant_id: "tenant-a".to_owned(),
+        job_id: "job-1".to_owned(),
+        now_ms: 1_500,
+    });
+    lease_request.metadata_mut().insert(
+        "authorization",
+        format!("Bearer {TOKEN}").parse().expect("metadata"),
+    );
+    let lease = client
+        .get_job_lease(lease_request)
+        .await
+        .expect("get lease")
+        .into_inner();
+    assert_eq!(lease.lease.expect("lease").holder_id, "coordinator-1");
+
+    // Mutating RPCs are explicitly unavailable on this subset.
     let mut request = tonic::Request::new(v1::SubmitRequest {
         api_version: 1,
         job: None,

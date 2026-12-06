@@ -195,6 +195,31 @@ impl ControlJob {
     }
 }
 
+/// A bounded ownership lease for coordinator work on one durable job.
+///
+/// `holder_id` is an opaque coordinator identity, not a secret. The lease is
+/// fenced by `epoch`, which advances on every acquisition; a stale holder can
+/// never renew or release a newer owner's lease.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JobLease {
+    pub tenant_id: String,
+    pub job_id: String,
+    pub holder_id: String,
+    pub epoch: u64,
+    pub acquired_at_unix_ms: u64,
+    pub expires_at_unix_ms: u64,
+}
+
+impl JobLease {
+    pub const MIN_TTL_MS: u64 = 1_000;
+    pub const MAX_TTL_MS: u64 = 5 * 60_000;
+    pub const MAX_HOLDER_CHARS: usize = 128;
+
+    pub fn is_active_at(&self, now_ms: u64) -> bool {
+        now_ms < self.expires_at_unix_ms
+    }
+}
+
 /// A durable authorization for one exact job. The signed grant is stored so a
 /// restart can still prove what was authorized; the approval is stored only
 /// when the grant binds one.
@@ -503,6 +528,12 @@ pub enum ControlError {
     InvalidParameterHash,
     #[error("public key must be lowercase 64-character hex")]
     InvalidPublicKey,
+    #[error("job `{0}` is leased by another owner")]
+    LeaseConflict(String),
+    #[error("job `{0}` has no active lease")]
+    LeaseUnknown(String),
+    #[error("job `{0}` lease expired")]
+    LeaseExpired(String),
 }
 
 impl ControlError {
@@ -537,6 +568,9 @@ impl ControlError {
             Self::InvalidOperationVersion { .. } => "unsupported_version",
             Self::InvalidParameterHash => "invalid_parameter_hash",
             Self::InvalidPublicKey => "invalid_public_key",
+            Self::LeaseConflict(_) => "lease_conflict",
+            Self::LeaseUnknown(_) => "lease_unknown",
+            Self::LeaseExpired(_) => "lease_expired",
         }
     }
 }
@@ -583,6 +617,7 @@ struct State {
     session_tokens: BTreeMap<String, String>,
     reconciliations: BTreeMap<(String, String), Vec<ReconciliationRecord>>,
     verifications: BTreeMap<(String, String), Vec<VerificationRecord>>,
+    leases: BTreeMap<(String, String), JobLease>,
     services: BTreeMap<(String, String), ManagedService>,
     inventory_metadata: BTreeMap<(String, String, String), InventoryMetadata>,
     metrics: BTreeMap<(String, String, String), VecDeque<ManagedMetricSample>>,
@@ -1253,6 +1288,96 @@ impl ControlStore {
         self.transition(tenant_id, job_id, state, code, now_ms)
     }
 
+    /// Acquire or renew a coordinator lease on a non-terminal job.
+    pub fn acquire_lease(
+        &mut self,
+        tenant_id: &str,
+        job_id: &str,
+        holder_id: &str,
+        now_ms: u64,
+        ttl_ms: u64,
+    ) -> Result<JobLease, ControlError> {
+        validate_timestamp(now_ms)?;
+        if !(JobLease::MIN_TTL_MS..=JobLease::MAX_TTL_MS).contains(&ttl_ms) {
+            return Err(ControlError::InvalidField("ttl_ms"));
+        }
+        if holder_id.is_empty()
+            || holder_id.chars().count() > JobLease::MAX_HOLDER_CHARS
+            || holder_id.chars().any(char::is_control)
+        {
+            return Err(ControlError::InvalidField("holder_id"));
+        }
+        let job = self
+            .job(tenant_id, job_id)
+            .ok_or_else(|| ControlError::NotFound {
+                kind: "job",
+                id: job_id.to_owned(),
+            })?
+            .clone();
+        if job.state.is_terminal() {
+            return Err(ControlError::InvalidField("job_state"));
+        }
+        let key = (tenant_id.to_owned(), job_id.to_owned());
+        let existing = self.state.leases.get(&key).cloned();
+        if let Some(current) = &existing
+            && current.holder_id != holder_id
+            && current.is_active_at(now_ms)
+        {
+            return Err(ControlError::LeaseConflict(job_id.to_owned()));
+        }
+        let epoch = existing.map_or(1, |lease| lease.epoch.saturating_add(1));
+        let lease = JobLease {
+            tenant_id: tenant_id.to_owned(),
+            job_id: job_id.to_owned(),
+            holder_id: holder_id.to_owned(),
+            epoch,
+            acquired_at_unix_ms: now_ms,
+            expires_at_unix_ms: now_ms.saturating_add(ttl_ms),
+        };
+        self.append(Event::JobLeased(lease.clone()), now_ms)?;
+        Ok(lease)
+    }
+
+    /// Release a lease. Only the current holder can release it.
+    pub fn release_lease(
+        &mut self,
+        tenant_id: &str,
+        job_id: &str,
+        holder_id: &str,
+        now_ms: u64,
+    ) -> Result<(), ControlError> {
+        validate_timestamp(now_ms)?;
+        let key = (tenant_id.to_owned(), job_id.to_owned());
+        let current = self
+            .state
+            .leases
+            .get(&key)
+            .cloned()
+            .ok_or_else(|| ControlError::LeaseUnknown(job_id.to_owned()))?;
+        if current.holder_id != holder_id || !current.is_active_at(now_ms) {
+            return Err(ControlError::LeaseConflict(job_id.to_owned()));
+        }
+        self.append(
+            Event::LeaseReleased(LeaseRelease {
+                tenant_id: tenant_id.to_owned(),
+                job_id: job_id.to_owned(),
+                holder_id: holder_id.to_owned(),
+                epoch: current.epoch,
+                released_at_unix_ms: now_ms,
+            }),
+            now_ms,
+        )?;
+        Ok(())
+    }
+
+    /// Current active lease for one job, if any.
+    pub fn lease(&self, tenant_id: &str, job_id: &str, now_ms: u64) -> Option<&JobLease> {
+        self.state
+            .leases
+            .get(&(tenant_id.to_owned(), job_id.to_owned()))
+            .filter(|lease| lease.is_active_at(now_ms))
+    }
+
     /// Resolve a verified job from `verifying` to a terminal state.
     ///
     /// Evidence is a bounded reference, never the raw output. A job that has
@@ -1799,6 +1924,8 @@ enum Event {
     JobStateChanged(JobTransition),
     JobReconciled(ReconciliationRecord),
     JobVerified(VerificationRecord),
+    JobLeased(JobLease),
+    LeaseReleased(LeaseRelease),
     ServiceInventoryReported(Box<ServiceInventorySnapshot>),
     ServiceMetricsReported(Box<ServiceMetricsSnapshot>),
     ServiceHealthReported(Box<ServiceHealthSnapshot>),
@@ -1843,6 +1970,16 @@ struct JobTransition {
     state: ControlJobState,
     finished_at_unix_ms: u64,
     error_code: Option<String>,
+}
+
+/// Release record for one job lease.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LeaseRelease {
+    pub tenant_id: String,
+    pub job_id: String,
+    pub holder_id: String,
+    pub epoch: u64,
+    pub released_at_unix_ms: u64,
 }
 
 /// Result of one bounded post-execution verification.
@@ -2248,6 +2385,43 @@ impl State {
                 validate_terminal_code(transition.state, transition.error_code.as_deref())?;
                 Ok(())
             }
+            Event::JobLeased(lease) => {
+                validate_timestamp(lease.acquired_at_unix_ms)?;
+                validate_timestamp(lease.expires_at_unix_ms)?;
+                if lease.holder_id.is_empty()
+                    || lease.holder_id.chars().count() > JobLease::MAX_HOLDER_CHARS
+                    || lease.holder_id.chars().any(char::is_control)
+                {
+                    return Err(ControlError::InvalidField("holder_id"));
+                }
+                if lease.epoch == 0
+                    || lease.expires_at_unix_ms <= lease.acquired_at_unix_ms
+                    || lease.expires_at_unix_ms - lease.acquired_at_unix_ms > JobLease::MAX_TTL_MS
+                {
+                    return Err(ControlError::InvalidField("lease_window"));
+                }
+                let job = self
+                    .jobs
+                    .get(&(lease.tenant_id.clone(), lease.job_id.clone()))
+                    .ok_or_else(|| ControlError::NotFound {
+                        kind: "job",
+                        id: lease.job_id.clone(),
+                    })?;
+                if job.state.is_terminal() {
+                    return Err(ControlError::InvalidField("job_state"));
+                }
+                Ok(())
+            }
+            Event::LeaseReleased(release) => {
+                validate_timestamp(release.released_at_unix_ms)?;
+                if release.holder_id.is_empty()
+                    || release.holder_id.chars().count() > JobLease::MAX_HOLDER_CHARS
+                    || release.epoch == 0
+                {
+                    return Err(ControlError::InvalidField("release"));
+                }
+                Ok(())
+            }
             Event::JobVerified(record) => {
                 validate_timestamp(record.verified_at_unix_ms)?;
                 if record.evidence_ref.is_empty()
@@ -2641,6 +2815,16 @@ impl State {
                 job.state = transition.state;
                 job.finished_at_unix_ms = Some(transition.finished_at_unix_ms);
                 job.error_code = transition.error_code.clone();
+            }
+            Event::JobLeased(lease) => {
+                self.leases.insert(
+                    (lease.tenant_id.clone(), lease.job_id.clone()),
+                    lease.clone(),
+                );
+            }
+            Event::LeaseReleased(release) => {
+                self.leases
+                    .remove(&(release.tenant_id.clone(), release.job_id.clone()));
             }
             Event::JobVerified(record) => {
                 self.verifications
@@ -5094,5 +5278,76 @@ mod tests {
 
         std::fs::write(&path, original).expect("restore");
         assert!(ControlStore::open(&path).is_ok());
+    }
+
+    #[test]
+    fn job_leases_are_fenced_bounded_and_durable() {
+        let dir = TempDir::new();
+        let path = dir.store_path();
+        {
+            let mut store = ControlStore::open(&path).expect("open");
+            seed(&mut store);
+            create_job(&mut store, "tenant-a", "job-1");
+
+            let first = store
+                .acquire_lease("tenant-a", "job-1", "controller-1", NOW, 10_000)
+                .expect("lease");
+            assert_eq!(first.epoch, 1);
+            assert_eq!(
+                store
+                    .lease("tenant-a", "job-1", NOW)
+                    .map(|l| l.holder_id.as_str()),
+                Some("controller-1")
+            );
+
+            // Same holder renews and advances the epoch; a different holder is
+            // fenced out for the whole active window.
+            let renewed = store
+                .acquire_lease("tenant-a", "job-1", "controller-1", NOW + 1_000, 10_000)
+                .expect("renew");
+            assert_eq!(renewed.epoch, 2);
+            assert!(matches!(
+                store.acquire_lease("tenant-a", "job-1", "controller-2", NOW + 1_000, 10_000),
+                Err(ControlError::LeaseConflict(_))
+            ));
+
+            let bad = store.acquire_lease(
+                "tenant-a",
+                "job-1",
+                "controller-1",
+                NOW + 2_000,
+                JobLease::MAX_TTL_MS + 1,
+            );
+            assert!(matches!(bad, Err(ControlError::InvalidField("ttl_ms"))));
+
+            store
+                .release_lease("tenant-a", "job-1", "controller-1", NOW + 2_000)
+                .expect("release");
+            assert!(store.lease("tenant-a", "job-1", NOW + 2_000).is_none());
+            assert!(matches!(
+                store.release_lease("tenant-a", "job-1", "controller-2", NOW + 2_000),
+                Err(ControlError::LeaseUnknown(_)) | Err(ControlError::LeaseConflict(_))
+            ));
+        }
+
+        // Replay restores the released (empty) lease state without a corrupt
+        // record, then a new owner can acquire it.
+        let mut reopened = ControlStore::open(&path).expect("reopen");
+        let taken = reopened
+            .acquire_lease("tenant-a", "job-1", "controller-3", NOW + 3_000, 10_000)
+            .expect("acquire after reopen");
+        assert_eq!(taken.holder_id, "controller-3");
+        drop(reopened);
+
+        // An expired lease no longer blocks another owner.
+        let mut store = ControlStore::open(&path).expect("reopen again");
+        let expired = store
+            .lease("tenant-a", "job-1", NOW + 20_000)
+            .map(|lease| lease.holder_id.clone());
+        assert_eq!(expired, None);
+        let next = store
+            .acquire_lease("tenant-a", "job-1", "controller-4", NOW + 20_000, 10_000)
+            .expect("after expiry");
+        assert_eq!(next.holder_id, "controller-4");
     }
 }

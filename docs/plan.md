@@ -281,7 +281,9 @@ tests that exist now, not documentation claims.
 - [x] Post-execution verification is a first-class `verifying` state: a
       successful agent result enters it, and a bounded `Verify` RPC/CLI
       records evidence and resolves success, failure, or unknown outcome
-- [ ] Distributed ownership/lease for job state
+- [x] Distributed ownership leases: bounded, fenced, replay-safe leases on
+      non-terminal jobs with acquire/renew/release, expiry, a tenant-scoped
+      `GetJobLease` RPC, and an `ops-control lease` read command
 
 ## K. Database and APIs
 

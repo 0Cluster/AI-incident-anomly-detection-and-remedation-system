@@ -440,6 +440,14 @@ test) for the Python suite, and a single-node Kafka 3.9.0 KRaft broker gave
 2 passed for the Java outbox publisher and consumer tests. The containers were
 removed afterwards.
 
+#### Job leases
+
+The durable store supports bounded coordinator leases on non-terminal jobs.
+Acquisition and renewal advance an epoch so a stale owner cannot act after a
+new owner takes over; only the current holder can release. TTL is 1 s-5 min,
+time is caller-supplied, records are replayed as part of the hash chain, and
+`GetJobLease`/`ops-control lease` expose active leases without raw secrets.
+
 #### Post-execution verification
 
 A successful agent result no longer jumps straight to `succeeded`: the job

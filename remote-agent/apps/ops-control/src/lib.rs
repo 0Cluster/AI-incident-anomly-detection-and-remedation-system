@@ -111,6 +111,15 @@ impl TenantMessage for v1::GetRevocationListRequest {
     }
 }
 
+impl TenantMessage for v1::GetJobLeaseRequest {
+    fn api_version(&self) -> u32 {
+        self.api_version
+    }
+    fn tenant_id_value(&self) -> &str {
+        &self.tenant_id
+    }
+}
+
 impl TenantMessage for v1::VerifyRequest {
     fn api_version(&self) -> u32 {
         self.api_version
@@ -173,6 +182,30 @@ impl v1::control_api_server::ControlApi for StoreControlApi {
         Ok(tonic::Response::new(v1::HostResponse {
             api_version: 1,
             host,
+        }))
+    }
+
+    async fn get_job_lease(
+        &self,
+        request: tonic::Request<v1::GetJobLeaseRequest>,
+    ) -> Result<tonic::Response<v1::JobLeaseResponse>, tonic::Status> {
+        let tenant = Self::tenant(&request)?;
+        let message = request.get_ref();
+        let lease = self.store_value(|store| {
+            store
+                .lease(&tenant, &message.job_id, message.now_ms)
+                .cloned()
+        })?;
+        Ok(tonic::Response::new(v1::JobLeaseResponse {
+            api_version: 1,
+            lease: lease.map(|lease| v1::JobLeaseView {
+                tenant_id: lease.tenant_id,
+                job_id: lease.job_id,
+                holder_id: lease.holder_id,
+                epoch: lease.epoch,
+                acquired_at_unix_ms: lease.acquired_at_unix_ms,
+                expires_at_unix_ms: lease.expires_at_unix_ms,
+            }),
         }))
     }
 

@@ -13,6 +13,7 @@ service ControlApi {
   rpc Reconcile(ReconcileRequest) returns (ReconcileResponse);
   rpc RecordResult(RecordResultRequest) returns (JobResponse);
   rpc Verify(VerifyRequest) returns (JobResponse);
+  rpc GetJobLease(GetJobLeaseRequest) returns (JobLeaseResponse);
   rpc Cancel(CancelRequest) returns (JobResponse);
   rpc ListServices(ListServicesRequest) returns (ListServicesResponse);
   rpc GetService(GetServiceRequest) returns (ServiceResponse);
@@ -332,6 +333,27 @@ message GetRevocationListResponse {
   uint32 api_version = 1;
   // PEM-encoded signed CRL, empty when no certificate authority is configured.
   string crl_pem = 2;
+}
+
+message JobLeaseView {
+  string tenant_id = 1;
+  string job_id = 2;
+  string holder_id = 3;
+  uint64 epoch = 4;
+  uint64 acquired_at_unix_ms = 5;
+  uint64 expires_at_unix_ms = 6;
+}
+
+message GetJobLeaseRequest {
+  uint32 api_version = 1;
+  string tenant_id = 2;
+  string job_id = 3;
+  uint64 now_ms = 4;
+}
+
+message JobLeaseResponse {
+  uint32 api_version = 1;
+  JobLeaseView lease = 2;
 }
 
 message VerifyRequest {

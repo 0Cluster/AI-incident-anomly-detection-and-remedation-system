@@ -849,6 +849,30 @@ impl v1::control_api_server::ControlApi for ControlApi {
         }))
     }
 
+    async fn get_job_lease(
+        &self,
+        request: Request<v1::GetJobLeaseRequest>,
+    ) -> Result<Response<v1::JobLeaseResponse>, Status> {
+        let message = request.get_ref();
+        require_version(message.api_version)?;
+        require_tenant(&request, &message.tenant_id)?;
+        let lease = lock(&self.control)?
+            .store()
+            .lease(&message.tenant_id, &message.job_id, message.now_ms)
+            .cloned();
+        Ok(Response::new(v1::JobLeaseResponse {
+            api_version: API_VERSION,
+            lease: lease.map(|lease| v1::JobLeaseView {
+                tenant_id: lease.tenant_id,
+                job_id: lease.job_id,
+                holder_id: lease.holder_id,
+                epoch: lease.epoch,
+                acquired_at_unix_ms: lease.acquired_at_unix_ms,
+                expires_at_unix_ms: lease.expires_at_unix_ms,
+            }),
+        }))
+    }
+
     async fn verify(
         &self,
         request: Request<v1::VerifyRequest>,
