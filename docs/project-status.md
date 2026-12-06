@@ -367,6 +367,15 @@ against an in-process stub that verifies every JWS, enforces the protected
 `url`, consumes nonces, parses the CSR, and issues a real certificate. No public
 or production CA is contacted, and EST is not implemented.
 
+`agent-certlifecycle::est` adds a bounded EST (RFC 7030) client for `/cacerts`,
+`/simpleenroll`, and `/simplereenroll`. Certificates are extracted from a
+PKCS#7 certs-only response by a small DER reader that follows only the fixed
+ContentInfo/SignedData shape, rejects indefinite lengths and trailing data,
+caps the response at 1 MiB and the certificate count at 16, and validates each
+certificate with `x509-parser`. mTLS is the transport's responsibility. Tests
+cover real PKCS#7 fixtures, malformed structures, bounds, and transport
+failures; no live EST server exists.
+
 `agent-certlifecycle` adds a caller-driven renewal scheduler: it parses the
 leaf serial and expiry, computes a jittered renewal time, validates that a
 replacement has a new serial and a later expiry, keeps the old identity on

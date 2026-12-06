@@ -11,6 +11,7 @@
 //! to the agent identity, not to the certificate.
 
 pub mod acme;
+pub mod est;
 
 use std::fmt;
 

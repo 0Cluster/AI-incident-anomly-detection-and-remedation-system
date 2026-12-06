@@ -31,6 +31,7 @@ dependencies = [
 name = "agent-certlifecycle"
 version = "0.1.0"
 dependencies = [
+ "agent-pki",
  "base64 0.22.1",
  "pem",
  "rcgen",

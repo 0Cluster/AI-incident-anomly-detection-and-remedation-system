@@ -40,7 +40,7 @@ and Trino were last verified in earlier increments, not in the service increment
 | Batch | State | Evidence |
 |-------|-------|----------|
 | 1 Key custody | [x] local | `agent-keycustody` (file/memory/mock-PKCS#11), custody-backed `GrantIssuer` |
-| 2 Certificate lifecycle | [~] local | client CRL cache, jittered renewal scheduler, ACME client, `GetRevocationList` RPC, HTTPS CRL fetcher, and a CRL-enforcing rustls client-cert verifier; EST, a CRL distribution server, and certificate installation remain |
+| 2 Certificate lifecycle | [~] local | client CRL cache, renewal scheduler, ACME and EST clients, `GetRevocationList` RPC, HTTPS CRL fetcher, CRL-enforcing rustls verifier; a CRL distribution server, live CA/EST server, OCSP, and certificate installation remain |
 | 3 Service data plane | [~] local | full Rust data plane, bounded Prometheus exposition, MySQL V4 metadata with JDBC adapter (verified against real MySQL), metadata REST routes and retention; live AI bridge and acceptance fixture remain |
 | 4 Flink job | [x] local | `ServiceAnomalyJob` + Kafka source/sink schemas + keyed state/cooldown + detector-state refactor; incident consumer and runtime rule table remain |
 | 5 OTel/Langfuse | [x] local | Python OTLP/HTTP + Langfuse adapters; Java OTLP exporter + traceparent; Rust OTLP exporter + W3C context; bounded Prometheus/OTel/Grafana Compose profiles (YAML-validated, not run here) |
@@ -191,9 +191,10 @@ tests that exist now, not documentation claims.
       live certificate installation remain
 - [~] CA private-key custody: file/memory providers and a mock PKCS#11 token;
       real HSM and CA-key migration remain external
-- [~] ACME client (`agent-certlifecycle::acme`): directory, account, order,
-      HTTP-01, finalize, bounded polling, certificate download against a
-      JWS-verifying stub; EST, live CA directory, and production CA remain
+- [~] ACME client (`agent-certlifecycle::acme`) and EST client
+      (`agent-certlifecycle::est`) with a bounded PKCS#7 certificates-only
+      parser, tested against local stubs; a live CA/EST server and production
+      CA remain
 - [~] OIDC/JWT bearer verification in the Rust control API (`agent-authn`) and
       Java operations facade: RS256/ES256, bounded JWKS cache with
       TTL/rotation/stale-while-error, issuer/audience/exp/nbf validation;

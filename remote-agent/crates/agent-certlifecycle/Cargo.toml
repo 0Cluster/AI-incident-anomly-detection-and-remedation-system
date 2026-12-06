@@ -16,4 +16,5 @@ thiserror.workspace = true
 x509-parser = "=0.18.1"
 
 [dev-dependencies]
+agent-pki.workspace = true
 time.workspace = true
