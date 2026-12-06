@@ -230,8 +230,7 @@ mod tests {
             content.push_str(&format!("line-{index:04}\n"));
         }
         std::fs::write(&path, &content).expect("write");
-        let (text, truncated) =
-            read_bounded(path.to_str().expect("utf8"), 64).expect("read");
+        let (text, truncated) = read_bounded(path.to_str().expect("utf8"), 64).expect("read");
         let _ = std::fs::remove_file(&path);
         assert!(truncated);
         assert!(text.len() <= 64);

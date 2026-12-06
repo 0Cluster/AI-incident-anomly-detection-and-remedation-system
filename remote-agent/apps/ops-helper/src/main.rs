@@ -25,9 +25,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use agent_authorization::{GrantVerifier, TrustedKey};
-use agent_helper::{
-    FileAuditSink, HelperServer, host_backend::HostDiagnosticsBackend, sandbox,
-};
+use agent_helper::{FileAuditSink, HelperServer, host_backend::HostDiagnosticsBackend, sandbox};
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().collect();
@@ -67,7 +65,9 @@ fn options(args: &[String]) -> Result<BTreeMap<String, String>, String> {
 }
 
 fn required<'a>(map: &'a BTreeMap<String, String>, key: &str) -> Result<&'a str, String> {
-    map.get(key).map(String::as_str).ok_or_else(|| key.to_owned())
+    map.get(key)
+        .map(String::as_str)
+        .ok_or_else(|| key.to_owned())
 }
 
 fn serve(args: &[String]) -> Result<(), String> {
@@ -125,13 +125,12 @@ fn serve(args: &[String]) -> Result<(), String> {
         allowed_uid,
         GrantVerifier::new(trusted),
     )
-        .with_audit_sink(Box::new(sink))
-        .with_prepare_hook(Box::new(|| {
-            let config = sandbox::SandboxConfig::new(
-                host_backend_read_paths().into_iter().map(PathBuf::from),
-            )?;
-            Ok(sandbox::apply(&config)?)
-        }));
+    .with_audit_sink(Box::new(sink))
+    .with_prepare_hook(Box::new(|| {
+        let config =
+            sandbox::SandboxConfig::new(host_backend_read_paths().into_iter().map(PathBuf::from))?;
+        Ok(sandbox::apply(&config)?)
+    }));
 
     // The agent connects to this socket; only its group may. Socket-activated
     // deployments get these permissions from the socket unit instead.
@@ -164,9 +163,9 @@ fn serve(args: &[String]) -> Result<(), String> {
 fn uid_of_user(user: &str) -> Result<u32, String> {
     if user.is_empty()
         || user.len() > 64
-        || !user
-            .chars()
-            .all(|character| character.is_ascii_alphanumeric() || matches!(character, '_' | '-' | '.'))
+        || !user.chars().all(|character| {
+            character.is_ascii_alphanumeric() || matches!(character, '_' | '-' | '.')
+        })
     {
         return Err("allowed_user".to_owned());
     }
@@ -201,7 +200,8 @@ fn sandbox_check(args: &[String]) -> Result<(), String> {
 
     let mut read_paths = vec![directory.clone()];
     read_paths.extend(host_backend_read_paths().into_iter().map(PathBuf::from));
-    let config = sandbox::SandboxConfig::new(read_paths).map_err(|error| error.code().to_owned())?;
+    let config =
+        sandbox::SandboxConfig::new(read_paths).map_err(|error| error.code().to_owned())?;
     let report = sandbox::apply(&config).map_err(|error| error.code().to_owned())?;
 
     let mut results = BTreeMap::new();
@@ -214,18 +214,11 @@ fn sandbox_check(args: &[String]) -> Result<(), String> {
         "write_denied",
         std::fs::write(directory.join("written.txt"), b"x").is_err(),
     );
-    results.insert(
-        "proc_read",
-        std::fs::read_to_string("/proc/uptime").is_ok(),
-    );
+    results.insert("proc_read", std::fs::read_to_string("/proc/uptime").is_ok());
     // SAFETY: these raw calls either fail (expected) or, for execve, never
     // return. No Rust destructor runs after a successful exec.
     let exec_denied = unsafe {
-        libc::execve(
-            c"/bin/true".as_ptr(),
-            std::ptr::null(),
-            std::ptr::null(),
-        ) == -1
+        libc::execve(c"/bin/true".as_ptr(), std::ptr::null(), std::ptr::null()) == -1
             && std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
     };
     results.insert("exec_denied", exec_denied);

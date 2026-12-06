@@ -135,8 +135,7 @@ pub trait HelperAuditSink {
 
 const AUDIT_SCHEMA_VERSION: u32 = 2;
 const MAX_AUDIT_RECORDS: u64 = 1_000_000;
-const GENESIS_HASH: &str =
-    "0000000000000000000000000000000000000000000000000000000000000000";
+const GENESIS_HASH: &str = "0000000000000000000000000000000000000000000000000000000000000000";
 
 /// One audit record with a SHA-256 hash chain. `hash` covers the schema, seq,
 /// timestamp, previous hash, and the audit summary, so removing, reordering,
@@ -1047,7 +1046,12 @@ mod tests {
             "helper_invalid_field"
         );
         std::fs::write(&audit_path, original).expect("restore");
-        assert_eq!(FileAuditSink::open(&audit_path).expect("restored").record_count(), 3);
+        assert_eq!(
+            FileAuditSink::open(&audit_path)
+                .expect("restored")
+                .record_count(),
+            3
+        );
     }
 
     #[test]

@@ -127,7 +127,10 @@ impl JwksFetcher for UreqJwksFetcher {
             .timeout_connect(Duration::from_secs(3))
             .timeout_read(Duration::from_secs(5))
             .build();
-        let response = agent.get(uri).call().map_err(|_| AuthError::JwksUnavailable)?;
+        let response = agent
+            .get(uri)
+            .call()
+            .map_err(|_| AuthError::JwksUnavailable)?;
         let mut bytes = Vec::new();
         response
             .into_reader()
@@ -384,7 +387,8 @@ impl OidcVerifier {
                 // A rotation may have introduced a new key id. Refresh at most
                 // once per minimum interval, then fail closed.
                 self.refresh(true)?;
-                self.lookup_key(kid, algorithm).ok_or(AuthError::UnknownKey)?
+                self.lookup_key(kid, algorithm)
+                    .ok_or(AuthError::UnknownKey)?
             }
         };
 
@@ -560,7 +564,11 @@ fn parse_jwks(bytes: &[u8]) -> Result<Vec<Jwk>, AuthError> {
         let Some(object) = entry.as_object() else {
             continue;
         };
-        if object.get("use").and_then(|value| value.as_str()).is_some_and(|use_| use_ != "sig") {
+        if object
+            .get("use")
+            .and_then(|value| value.as_str())
+            .is_some_and(|use_| use_ != "sig")
+        {
             continue;
         }
         let algorithm = match object.get("alg").and_then(|value| value.as_str()) {
@@ -686,7 +694,9 @@ fn validate_tenant(value: &str) -> Result<(), AuthError> {
 }
 
 fn validate_text(value: &str) -> Result<(), AuthError> {
-    if value.is_empty() || value.chars().count() > MAX_CLAIM_CHARS || value.chars().any(char::is_control)
+    if value.is_empty()
+        || value.chars().count() > MAX_CLAIM_CHARS
+        || value.chars().any(char::is_control)
     {
         return Err(AuthError::InvalidClaim);
     }

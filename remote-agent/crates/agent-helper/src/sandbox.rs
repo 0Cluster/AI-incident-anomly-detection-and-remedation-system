@@ -125,13 +125,8 @@ fn drop_capabilities() -> Result<(), SandboxError> {
         },
     ];
     // SAFETY: both pointers refer to initialized, correctly sized structs.
-    let result = unsafe {
-        libc::syscall(
-            libc::SYS_capset,
-            std::ptr::from_ref(&header),
-            data.as_ptr(),
-        )
-    };
+    let result =
+        unsafe { libc::syscall(libc::SYS_capset, std::ptr::from_ref(&header), data.as_ptr()) };
     if result != 0 {
         return Err(SandboxError::Syscall("capset", errno()));
     }
@@ -228,9 +223,7 @@ fn apply_landlock(config: &SandboxConfig) -> Result<u32, SandboxError> {
             return Err(SandboxError::InvalidConfig("read_path"));
         };
         // SAFETY: c_path is NUL-terminated and the flags are valid.
-        let path_fd = unsafe {
-            libc::open(c_path.as_ptr(), libc::O_PATH | libc::O_CLOEXEC)
-        };
+        let path_fd = unsafe { libc::open(c_path.as_ptr(), libc::O_PATH | libc::O_CLOEXEC) };
         if path_fd < 0 {
             // SAFETY: closing an owned descriptor.
             unsafe { libc::close(ruleset_fd) };
@@ -273,7 +266,9 @@ fn apply_landlock(config: &SandboxConfig) -> Result<u32, SandboxError> {
 }
 
 fn install_seccomp() -> Result<(), SandboxError> {
-    use libc::{BPF_JUMP, BPF_STMT, SECCOMP_RET_ALLOW, SECCOMP_RET_ERRNO, SECCOMP_RET_KILL_PROCESS};
+    use libc::{
+        BPF_JUMP, BPF_STMT, SECCOMP_RET_ALLOW, SECCOMP_RET_ERRNO, SECCOMP_RET_KILL_PROCESS,
+    };
 
     // Deny by default. The allowlist covers only what the helper needs after
     // installation: bounded file reads, memory, the already-open socket, and

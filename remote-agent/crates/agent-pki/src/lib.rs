@@ -836,7 +836,10 @@ impl fmt::Debug for CrlCache {
             .field("ttl_ms", &self.ttl_ms)
             .field("max_stale_ms", &self.max_stale_ms)
             .field("policy", &self.policy)
-            .field("cached_entries", &self.cached.as_ref().map(|crl| crl.revoked.len()))
+            .field(
+                "cached_entries",
+                &self.cached.as_ref().map(|crl| crl.revoked.len()),
+            )
             .field("ca", &"<pinned>")
             .finish()
     }
@@ -887,7 +890,10 @@ impl CrlCache {
 
     /// Number of revoked entries in the cache (diagnostics).
     pub fn crl_entries(&self) -> usize {
-        self.cached.as_ref().map(|crl| crl.revoked.len()).unwrap_or(0)
+        self.cached
+            .as_ref()
+            .map(|crl| crl.revoked.len())
+            .unwrap_or(0)
     }
 
     fn ensure_fresh(&mut self, now_ms: u64) -> Result<(), PkiError> {
@@ -957,7 +963,9 @@ impl CrlCache {
             if revoked.len() >= MAX_CRL_ENTRIES {
                 return Err(PkiError::InvalidRevocationList("entries".to_owned()));
             }
-            revoked.insert(canonical_serial(&entry.raw_serial_as_string().replace(':', ""))?);
+            revoked.insert(canonical_serial(
+                &entry.raw_serial_as_string().replace(':', ""),
+            )?);
         }
         Ok(CachedCrl {
             revoked,
@@ -1113,13 +1121,15 @@ impl rustls::server::danger::ClientCertVerifier for CrlCheckingClientVerifier {
         intermediates: &[rustls::pki_types::CertificateDer<'_>],
         now: rustls::pki_types::UnixTime,
     ) -> Result<rustls::server::danger::ClientCertVerified, rustls::Error> {
-        let verified = self.inner.verify_client_cert(end_entity, intermediates, now)?;
-        let (_, certificate) = X509Certificate::from_der(end_entity.as_ref())
-            .map_err(|_| rustls::Error::InvalidCertificate(
-                rustls::CertificateError::BadEncoding))?;
-        let serial = canonical_serial_bytes(certificate.raw_serial())
-            .map_err(|_| rustls::Error::InvalidCertificate(
-                rustls::CertificateError::BadEncoding))?;
+        let verified = self
+            .inner
+            .verify_client_cert(end_entity, intermediates, now)?;
+        let (_, certificate) = X509Certificate::from_der(end_entity.as_ref()).map_err(|_| {
+            rustls::Error::InvalidCertificate(rustls::CertificateError::BadEncoding)
+        })?;
+        let serial = canonical_serial_bytes(certificate.raw_serial()).map_err(|_| {
+            rustls::Error::InvalidCertificate(rustls::CertificateError::BadEncoding)
+        })?;
         let now_ms = now.as_secs().saturating_mul(1_000);
         let outcome = match self.cache.lock() {
             Ok(cache) => cache.check_cached(&serial, now_ms),
@@ -1128,10 +1138,12 @@ impl rustls::server::danger::ClientCertVerifier for CrlCheckingClientVerifier {
         match outcome {
             Ok(RevocationStatus::Good) => Ok(verified),
             Ok(RevocationStatus::Revoked) => Err(rustls::Error::InvalidCertificate(
-                rustls::CertificateError::Revoked)),
+                rustls::CertificateError::Revoked,
+            )),
             Err(_) => match self.enforcement {
                 RevocationEnforcement::FailClosed => Err(rustls::Error::InvalidCertificate(
-                    rustls::CertificateError::UnknownRevocationStatus)),
+                    rustls::CertificateError::UnknownRevocationStatus,
+                )),
                 RevocationEnforcement::BestEffort => Ok(verified),
             },
         }
@@ -1186,11 +1198,7 @@ pub fn tls13_server_config_with_crl(
     let inner = rustls::server::WebPkiClientVerifier::builder(std::sync::Arc::new(roots))
         .build()
         .map_err(|error| PkiError::Tls(error.to_string()))?;
-    let verifier = std::sync::Arc::new(CrlCheckingClientVerifier::new(
-        inner,
-        cache,
-        enforcement,
-    ));
+    let verifier = std::sync::Arc::new(CrlCheckingClientVerifier::new(inner, cache, enforcement));
     rustls::ServerConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
         .with_client_cert_verifier(verifier)
         .with_single_cert(vec![certificate], private_key)
@@ -1210,7 +1218,10 @@ fn canonical_serial(serial_hex: &str) -> Result<String, PkiError> {
 }
 
 fn canonical_serial_bytes(bytes: &[u8]) -> Result<String, PkiError> {
-    let first = bytes.iter().position(|byte| *byte != 0).unwrap_or(bytes.len());
+    let first = bytes
+        .iter()
+        .position(|byte| *byte != 0)
+        .unwrap_or(bytes.len());
     let canonical = hex(&bytes[first..]);
     if canonical.is_empty() {
         return Err(PkiError::InvalidField("serial_hex"));
@@ -1484,7 +1495,15 @@ mod tests {
     fn revocation_is_explicit_and_crl_lists_the_serial() {
         let mut authority = authority();
         let issued = authority
-            .issue("tenant-a", "host-1", "agent-1", "agent-1", CertificateUse::Client, TTL * 2, NOW)
+            .issue(
+                "tenant-a",
+                "host-1",
+                "agent-1",
+                "agent-1",
+                CertificateUse::Client,
+                TTL * 2,
+                NOW,
+            )
             .expect("issue");
         authority
             .revoke(
@@ -1749,14 +1768,23 @@ mod tests {
             .expect("revoke");
         let crl = authority.revocation_list(NOW + 4_000).expect("crl");
         let fetcher = FetchStub::serving([FetchResponse::Ok(crl.into_bytes())]);
-        let mut cache = crl_cache(&authority, fetcher.clone(), CrlStalenessPolicy::FailClosed, 0);
+        let mut cache = crl_cache(
+            &authority,
+            fetcher.clone(),
+            CrlStalenessPolicy::FailClosed,
+            0,
+        );
 
         assert_eq!(
-            cache.check(&revoked.record.serial_hex, NOW + 5_000).expect("check"),
+            cache
+                .check(&revoked.record.serial_hex, NOW + 5_000)
+                .expect("check"),
             RevocationStatus::Revoked
         );
         assert_eq!(
-            cache.check(&good.record.serial_hex, NOW + 5_000).expect("check"),
+            cache
+                .check(&good.record.serial_hex, NOW + 5_000)
+                .expect("check"),
             RevocationStatus::Good
         );
         assert_eq!(fetcher.calls(), 1);
@@ -1769,7 +1797,15 @@ mod tests {
     fn expired_tampered_and_wrong_ca_crls_are_rejected() {
         let mut authority = authority();
         let issued = authority
-            .issue("tenant-a", "host-1", "agent-1", "agent-1", CertificateUse::Client, TTL * 2, NOW)
+            .issue(
+                "tenant-a",
+                "host-1",
+                "agent-1",
+                "agent-1",
+                CertificateUse::Client,
+                TTL * 2,
+                NOW,
+            )
             .expect("issue");
         authority
             .revoke(
@@ -1783,10 +1819,7 @@ mod tests {
         let fetcher = FetchStub::serving([FetchResponse::Ok(crl_pem.clone().into_bytes())]);
         let mut cache = crl_cache(&authority, fetcher, CrlStalenessPolicy::FailClosed, 0);
         assert!(matches!(
-            cache.check(
-                &issued.record.serial_hex,
-                NOW + 4_000 + CRL_VALIDITY_MS
-            ),
+            cache.check(&issued.record.serial_hex, NOW + 4_000 + CRL_VALIDITY_MS),
             Err(PkiError::InvalidRevocationList(_))
         ));
 
@@ -1813,7 +1846,15 @@ mod tests {
     fn stale_crl_policy_is_explicit_and_bounded() {
         let mut authority = authority();
         let issued = authority
-            .issue("tenant-a", "host-1", "agent-1", "agent-1", CertificateUse::Client, TTL * 2, NOW)
+            .issue(
+                "tenant-a",
+                "host-1",
+                "agent-1",
+                "agent-1",
+                CertificateUse::Client,
+                TTL * 2,
+                NOW,
+            )
             .expect("issue");
         authority
             .revoke(
@@ -1829,14 +1870,23 @@ mod tests {
             FetchResponse::Fail,
             FetchResponse::Fail,
         ]);
-        let mut closed = crl_cache(&authority, fetcher.clone(), CrlStalenessPolicy::FailClosed, 0);
+        let mut closed = crl_cache(
+            &authority,
+            fetcher.clone(),
+            CrlStalenessPolicy::FailClosed,
+            0,
+        );
         assert_eq!(
-            closed.check(&issued.record.serial_hex, NOW + 5_000).expect("check"),
+            closed
+                .check(&issued.record.serial_hex, NOW + 5_000)
+                .expect("check"),
             RevocationStatus::Revoked
         );
-        assert!(closed
-            .check(&issued.record.serial_hex, NOW + 70_000)
-            .is_err());
+        assert!(
+            closed
+                .check(&issued.record.serial_hex, NOW + 70_000)
+                .is_err()
+        );
 
         let fetcher = FetchStub::serving([
             FetchResponse::Ok(crl.clone().into_bytes()),
@@ -1849,31 +1899,40 @@ mod tests {
             60_000,
         );
         assert_eq!(
-            stale.check(&issued.record.serial_hex, NOW + 5_000).expect("check"),
+            stale
+                .check(&issued.record.serial_hex, NOW + 5_000)
+                .expect("check"),
             RevocationStatus::Revoked
         );
         assert_eq!(
-            stale.check(&issued.record.serial_hex, NOW + 70_000).expect("check"),
+            stale
+                .check(&issued.record.serial_hex, NOW + 70_000)
+                .expect("check"),
             RevocationStatus::Revoked
         );
 
         // Beyond next_update + max_stale the cached document is refused.
-        let fetcher = FetchStub::serving([
-            FetchResponse::Ok(crl.into_bytes()),
-            FetchResponse::Fail,
-        ]);
+        let fetcher =
+            FetchStub::serving([FetchResponse::Ok(crl.into_bytes()), FetchResponse::Fail]);
         let mut expired = crl_cache(
             &authority,
             fetcher,
             CrlStalenessPolicy::UseStaleWithinLimit,
             60_000,
         );
-        assert!(expired
-            .check(&issued.record.serial_hex, NOW + 5_000)
-            .is_ok());
-        assert!(expired
-            .check(&issued.record.serial_hex, NOW + 4_000 + CRL_VALIDITY_MS + 61_000)
-            .is_err());
+        assert!(
+            expired
+                .check(&issued.record.serial_hex, NOW + 5_000)
+                .is_ok()
+        );
+        assert!(
+            expired
+                .check(
+                    &issued.record.serial_hex,
+                    NOW + 4_000 + CRL_VALIDITY_MS + 61_000
+                )
+                .is_err()
+        );
     }
 
     #[test]
@@ -1896,7 +1955,15 @@ mod tests {
         let _ = rustls::crypto::ring::default_provider().install_default();
         let mut authority = authority();
         let issued = authority
-            .issue("tenant-a", "host-1", "agent-1", "agent-1", CertificateUse::Client, TTL * 2, NOW)
+            .issue(
+                "tenant-a",
+                "host-1",
+                "agent-1",
+                "agent-1",
+                CertificateUse::Client,
+                TTL * 2,
+                NOW,
+            )
             .expect("issue");
         authority
             .revoke(
@@ -1929,11 +1996,8 @@ mod tests {
         assert_eq!(fetcher.calls(), 1);
 
         let cache = Arc::new(std::sync::Mutex::new(cache));
-        let verifier = CrlCheckingClientVerifier::new(
-            inner,
-            cache.clone(),
-            RevocationEnforcement::FailClosed,
-        );
+        let verifier =
+            CrlCheckingClientVerifier::new(inner, cache.clone(), RevocationEnforcement::FailClosed);
         let leaf = rustls::pki_types::CertificateDer::from(parse_der(issued.certificate_pem()));
         let now = rustls::pki_types::UnixTime::since_unix_epoch(std::time::Duration::from_millis(
             NOW + 5_000,
@@ -1970,7 +2034,15 @@ mod tests {
         let _ = rustls::crypto::ring::default_provider().install_default();
         let mut authority = authority();
         let issued = authority
-            .issue("tenant-a", "host-1", "agent-1", "agent-1", CertificateUse::Client, TTL * 2, NOW)
+            .issue(
+                "tenant-a",
+                "host-1",
+                "agent-1",
+                "agent-1",
+                CertificateUse::Client,
+                TTL * 2,
+                NOW,
+            )
             .expect("issue");
         let crl = authority.revocation_list(NOW + 4_000).expect("crl");
         let mut roots = rustls::RootCertStore::empty();
@@ -1983,12 +2055,7 @@ mod tests {
             .build()
             .expect("inner verifier");
         let fetcher = FetchStub::serving([FetchResponse::Ok(crl.into_bytes())]);
-        let mut cache = crl_cache(
-            &authority,
-            fetcher,
-            CrlStalenessPolicy::FailClosed,
-            0,
-        );
+        let mut cache = crl_cache(&authority, fetcher, CrlStalenessPolicy::FailClosed, 0);
         cache
             .check(&issued.record.serial_hex, NOW + 5_000)
             .expect("warm");
@@ -2009,11 +2076,8 @@ mod tests {
             NOW + 4_000 + CRL_VALIDITY_MS + 1_000,
         ));
         assert!(strict.verify_client_cert(&leaf, &[], late).is_err());
-        let lenient = CrlCheckingClientVerifier::new(
-            inner,
-            cache,
-            RevocationEnforcement::BestEffort,
-        );
+        let lenient =
+            CrlCheckingClientVerifier::new(inner, cache, RevocationEnforcement::BestEffort);
         assert!(lenient.verify_client_cert(&leaf, &[], late).is_ok());
     }
 

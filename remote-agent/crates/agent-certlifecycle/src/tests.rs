@@ -16,8 +16,7 @@ fn identity(serial_byte: u8, not_after_ms: u64) -> CertificateIdentity {
     params.serial_number = Some(SerialNumber::from_slice(&[0x01, serial_byte]));
     params.not_after =
         OffsetDateTime::from_unix_timestamp((not_after_ms / 1_000) as i64).expect("time");
-    params.not_before =
-        OffsetDateTime::from_unix_timestamp((NOW / 1_000) as i64).expect("time");
+    params.not_before = OffsetDateTime::from_unix_timestamp((NOW / 1_000) as i64).expect("time");
     let certificate = params.self_signed(&key).expect("cert");
     CertificateIdentity::parse(certificate.pem(), key.serialize_pem()).expect("identity")
 }
@@ -96,7 +95,10 @@ fn jitter_is_deterministic_and_bounded() {
     let policy = RenewalPolicy::new(DAY, 10, 1_000, 60_000).expect("policy");
     let first = scheduler(policy, current.clone(), ScriptedClient::serving([]));
     let second = scheduler(policy, current, ScriptedClient::serving([]));
-    assert_eq!(first.due_at_ms(&first.current().unwrap()), second.due_at_ms(&second.current().unwrap()));
+    assert_eq!(
+        first.due_at_ms(&first.current().unwrap()),
+        second.due_at_ms(&second.current().unwrap())
+    );
 
     let due = first.due_at_ms(&first.current().unwrap());
     let base = first.current().unwrap().not_after_unix_ms() - DAY;
@@ -108,7 +110,11 @@ fn jitter_is_deterministic_and_bounded() {
 fn renewal_is_due_only_after_the_threshold() {
     let current = identity(1, NOW + 2 * DAY);
     let policy = RenewalPolicy::new(DAY, 0, 1_000, 60_000).expect("policy");
-    let mut scheduler = scheduler(policy, current, ScriptedClient::serving([Ok(identity(2, NOW + 30 * DAY))]));
+    let mut scheduler = scheduler(
+        policy,
+        current,
+        ScriptedClient::serving([Ok(identity(2, NOW + 30 * DAY))]),
+    );
 
     assert!(!scheduler.should_renew(NOW).unwrap());
     assert!(scheduler.renew_if_due(NOW).unwrap().is_none());
@@ -143,13 +149,21 @@ fn failed_renewal_keeps_the_current_identity_and_backs_off() {
     );
 
     assert!(scheduler.renew_if_due(NOW + DAY).is_err());
-    assert_eq!(scheduler.current().unwrap().serial_hex(), current.serial_hex());
+    assert_eq!(
+        scheduler.current().unwrap().serial_hex(),
+        current.serial_hex()
+    );
     assert_eq!(scheduler.retry_delay_ms(), 2_000);
     assert!(!scheduler.should_renew(NOW + DAY + 500).unwrap());
 
     assert!(scheduler.renew_if_due(NOW + DAY + 1_000).is_err());
     assert_eq!(scheduler.retry_delay_ms(), 4_000);
-    assert!(scheduler.renew_if_due(NOW + DAY + 1_000 + 4_000).unwrap().is_some());
+    assert!(
+        scheduler
+            .renew_if_due(NOW + DAY + 1_000 + 4_000)
+            .unwrap()
+            .is_some()
+    );
     assert_eq!(scheduler.retry_delay_ms(), 1_000);
 }
 
@@ -164,14 +178,21 @@ fn invalid_renewals_are_rejected_without_replacing_the_identity() {
         (identity(2, NOW + 2 * DAY - 1_000), "expiry_not_extended"),
         (identity(3, NOW - 1), "not_yet_valid"),
     ] {
-        let mut scheduler = scheduler(policy, current.clone(), ScriptedClient::serving([Ok(candidate)]));
+        let mut scheduler = scheduler(
+            policy,
+            current.clone(),
+            ScriptedClient::serving([Ok(candidate)]),
+        );
         let error = scheduler.renew_if_due(now).expect_err("rejected");
         assert_eq!(error.code(), "certificate_renewal_rejected");
         assert!(
             format!("{error:?}").contains(code) || format!("{error}").contains(code),
             "expected {code}, got {error:?}"
         );
-        assert_eq!(scheduler.current().unwrap().serial_hex(), current.serial_hex());
+        assert_eq!(
+            scheduler.current().unwrap().serial_hex(),
+            current.serial_hex()
+        );
     }
 }
 

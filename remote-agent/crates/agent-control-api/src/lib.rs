@@ -1070,8 +1070,7 @@ mod tests {
         // Without a transport the API refuses explicitly instead of
         // pretending an empty CRL is authoritative.
         let plain_dir = TempDir::new();
-        let (mut plain, _) =
-            start_api(seeded(&plain_dir.store_path()), PolicyEffect::Allow).await;
+        let (mut plain, _) = start_api(seeded(&plain_dir.store_path()), PolicyEffect::Allow).await;
         let unavailable = plain
             .get_revocation_list(authed(
                 v1::GetRevocationListRequest {
@@ -1765,10 +1764,7 @@ mod tests {
             "https://issuer.test/.well-known/jwks.json",
         )
         .expect("config");
-        let verifier = Arc::new(agent_authn::OidcVerifier::new(
-            config,
-            Arc::new(NoFetch),
-        ));
+        let verifier = Arc::new(agent_authn::OidcVerifier::new(config, Arc::new(NoFetch)));
         let mut auth = OidcAuth::new(verifier);
 
         let error = auth.call(Request::new(())).expect_err("missing token");

@@ -322,7 +322,11 @@ impl OtlpHttpExporter {
                 .map(|(key, value)| {
                     let text: String = match value {
                         Value::String(text) => text.chars().take(MAX_ATTRIBUTE_CHARS).collect(),
-                        other => other.to_string().chars().take(MAX_ATTRIBUTE_CHARS).collect(),
+                        other => other
+                            .to_string()
+                            .chars()
+                            .take(MAX_ATTRIBUTE_CHARS)
+                            .collect(),
                     };
                     json!({"key": key.chars().take(128).collect::<String>(),
                            "value": {"stringValue": text}})
@@ -364,9 +368,18 @@ mod tests {
         let child = root.child();
         assert_eq!(child.trace_id(), root.trace_id());
         assert_ne!(child.span_id(), root.span_id());
-        assert_eq!(TraceContext::parse(&child.traceparent()), Some(child.clone()));
-        assert_eq!(TraceContext::parse("00-00000000000000000000000000000000-00f067aa0ba902b7-01"), None);
-        assert_eq!(TraceContext::parse("01-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"), None);
+        assert_eq!(
+            TraceContext::parse(&child.traceparent()),
+            Some(child.clone())
+        );
+        assert_eq!(
+            TraceContext::parse("00-00000000000000000000000000000000-00f067aa0ba902b7-01"),
+            None
+        );
+        assert_eq!(
+            TraceContext::parse("01-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"),
+            None
+        );
         assert_eq!(TraceContext::parse("not-a-traceparent"), None);
     }
 
@@ -454,7 +467,9 @@ mod tests {
                                             .find_map(|line| {
                                                 line.to_ascii_lowercase()
                                                     .strip_prefix("content-length:")
-                                                    .and_then(|value| value.trim().parse::<usize>().ok())
+                                                    .and_then(|value| {
+                                                        value.trim().parse::<usize>().ok()
+                                                    })
                                             })
                                             .unwrap_or(0);
                                         if buffer.len() >= end + 4 + length {
@@ -521,7 +536,11 @@ mod tests {
         .expect("exporter");
         let mut attributes = BTreeMap::new();
         attributes.insert("authorization".to_owned(), "Bearer super-secret".to_owned());
-        let spans = vec![span("one", attributes.clone()), span("two", attributes), span("three", BTreeMap::new())];
+        let spans = vec![
+            span("one", attributes.clone()),
+            span("two", attributes),
+            span("three", BTreeMap::new()),
+        ];
         assert_eq!(exporter.export(&spans), 2);
         assert_eq!(exporter.stats().exported_spans, 2);
         assert_eq!(exporter.stats().dropped_spans, 0);

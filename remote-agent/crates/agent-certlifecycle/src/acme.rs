@@ -48,7 +48,9 @@ pub struct AcmeResponse {
 
 impl AcmeResponse {
     pub fn header(&self, name: &str) -> Option<&str> {
-        self.headers.get(&name.to_ascii_lowercase()).map(String::as_str)
+        self.headers
+            .get(&name.to_ascii_lowercase())
+            .map(String::as_str)
     }
 
     pub fn json(&self) -> Result<Value, AcmeError> {
@@ -216,9 +218,8 @@ impl AcmeAccountKey {
     /// Generate a fresh key and return it with its PKCS#8 encoding for custody.
     pub fn generate() -> Result<(Self, Vec<u8>), AcmeError> {
         let rng = SystemRandom::new();
-        let document =
-            EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &rng)
-                .map_err(|_| AcmeError::Crypto)?;
+        let document = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &rng)
+            .map_err(|_| AcmeError::Crypto)?;
         let bytes = document.as_ref().to_vec();
         Ok((Self::from_pkcs8(&bytes)?, bytes))
     }
@@ -320,7 +321,9 @@ impl<T: AcmeTransport> AcmeClient<T> {
 
     /// Fetch and validate the directory.
     pub fn discover(&mut self) -> Result<AcmeDirectory, AcmeError> {
-        let response = self.transport.request("GET", &self.directory_url, &[], &[])?;
+        let response = self
+            .transport
+            .request("GET", &self.directory_url, &[], &[])?;
         check_status(&response)?;
         if response.body.len() > MAX_DIRECTORY_BYTES {
             return Err(AcmeError::Bounded("directory"));
@@ -386,7 +389,11 @@ impl<T: AcmeTransport> AcmeClient<T> {
             })
             .collect();
         let directory = self.ensure_directory()?;
-        let response = self.post(&directory.new_order, Some(&json!({ "identifiers": entries })), false)?;
+        let response = self.post(
+            &directory.new_order,
+            Some(&json!({ "identifiers": entries })),
+            false,
+        )?;
         check_status(&response)?;
         let url = response
             .header("location")
@@ -638,12 +645,11 @@ impl<T: AcmeTransport> AcmeClient<T> {
                     "kid": self.kid,
                 })
             };
-            let protected =
-                URL_SAFE_NO_PAD.encode(serde_json::to_vec(&protected).map_err(|_| AcmeError::Crypto)?);
+            let protected = URL_SAFE_NO_PAD
+                .encode(serde_json::to_vec(&protected).map_err(|_| AcmeError::Crypto)?);
             let body = match payload {
-                Some(value) => URL_SAFE_NO_PAD.encode(
-                    serde_json::to_vec(value).map_err(|_| AcmeError::Crypto)?,
-                ),
+                Some(value) => URL_SAFE_NO_PAD
+                    .encode(serde_json::to_vec(value).map_err(|_| AcmeError::Crypto)?),
                 None => String::new(),
             };
             let signing_input = format!("{protected}.{body}");
@@ -653,8 +659,7 @@ impl<T: AcmeTransport> AcmeClient<T> {
                 "payload": body,
                 "signature": URL_SAFE_NO_PAD.encode(signature),
             });
-            let request_body =
-                serde_json::to_vec(&jws).map_err(|_| AcmeError::Crypto)?;
+            let request_body = serde_json::to_vec(&jws).map_err(|_| AcmeError::Crypto)?;
             let response = self.transport.request(
                 "POST",
                 url,
@@ -686,7 +691,9 @@ impl<T: AcmeTransport> AcmeClient<T> {
             return Ok(nonce);
         }
         let directory = self.ensure_directory()?;
-        let response = self.transport.request("HEAD", &directory.new_nonce, &[], &[])?;
+        let response = self
+            .transport
+            .request("HEAD", &directory.new_nonce, &[], &[])?;
         let nonce = response
             .header("replay-nonce")
             .ok_or(AcmeError::Protocol("nonce missing"))?;
@@ -700,10 +707,7 @@ impl<T: AcmeTransport> AcmeClient<T> {
 }
 
 fn bound_nonce(nonce: &str) -> Result<String, AcmeError> {
-    if nonce.is_empty()
-        || nonce.len() > 512
-        || !nonce.bytes().all(|byte| byte.is_ascii_graphic())
-    {
+    if nonce.is_empty() || nonce.len() > 512 || !nonce.bytes().all(|byte| byte.is_ascii_graphic()) {
         return Err(AcmeError::Protocol("nonce invalid"));
     }
     Ok(nonce.to_owned())
@@ -716,7 +720,12 @@ fn error_for(response: &AcmeResponse) -> Option<AcmeError> {
     let problem = response
         .json()
         .ok()
-        .and_then(|document| document.get("type").and_then(Value::as_str).map(str::to_owned))
+        .and_then(|document| {
+            document
+                .get("type")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        })
         .unwrap_or_else(|| "unknown problem".to_owned());
     Some(AcmeError::Http {
         status: response.status,

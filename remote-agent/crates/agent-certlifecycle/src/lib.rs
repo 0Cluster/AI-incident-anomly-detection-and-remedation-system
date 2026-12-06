@@ -229,8 +229,8 @@ impl<S: CertificateSource, C: RenewalClient> RenewalScheduler<S, C> {
 
     /// Time at which this identity becomes due, including deterministic jitter.
     pub fn due_at_ms(&self, identity: &CertificateIdentity) -> u64 {
-        let jitter_window =
-            (self.policy.renew_before_ms / 100).saturating_mul(u64::from(self.policy.jitter_percent));
+        let jitter_window = (self.policy.renew_before_ms / 100)
+            .saturating_mul(u64::from(self.policy.jitter_percent));
         let jitter = if jitter_window == 0 {
             0
         } else {

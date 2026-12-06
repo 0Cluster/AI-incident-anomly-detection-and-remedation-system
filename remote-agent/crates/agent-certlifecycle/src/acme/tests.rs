@@ -72,12 +72,15 @@ impl Stub {
         let path = url.strip_prefix("https://acme.test").unwrap_or(url);
         let mut headers = BTreeMap::new();
         let (status, payload) = match (method, path) {
-            ("GET", "/directory") => (200, json!({
-                "newNonce": "https://acme.test/new-nonce",
-                "newAccount": "https://acme.test/new-account",
-                "newOrder": "https://acme.test/new-order",
-                "revokeCert": "https://acme.test/revoke",
-            })),
+            ("GET", "/directory") => (
+                200,
+                json!({
+                    "newNonce": "https://acme.test/new-nonce",
+                    "newAccount": "https://acme.test/new-account",
+                    "newOrder": "https://acme.test/new-order",
+                    "revokeCert": "https://acme.test/revoke",
+                }),
+            ),
             ("HEAD", "/new-nonce") => (200, Value::Null),
             ("POST", _) => self.post(path, body),
             _ => (404, json!({"type": "urn:ietf:params:acme:error:malformed"})),
@@ -87,7 +90,10 @@ impl Stub {
             headers.insert("location".to_owned(), "https://acme.test/acct/1".to_owned());
         }
         if path == "/new-order" && status == 201 {
-            headers.insert("location".to_owned(), "https://acme.test/order/1".to_owned());
+            headers.insert(
+                "location".to_owned(),
+                "https://acme.test/order/1".to_owned(),
+            );
         }
         // The certificate endpoint returns raw PEM, not JSON.
         let body = if path == "/cert/1" {
@@ -95,7 +101,11 @@ impl Stub {
         } else {
             serde_json::to_vec(&payload).unwrap_or_default()
         };
-        AcmeResponse { status, headers, body }
+        AcmeResponse {
+            status,
+            headers,
+            body,
+        }
     }
 
     fn post(&self, path: &str, body: &[u8]) -> (u16, Value) {
@@ -117,31 +127,54 @@ impl Stub {
             return (400, json!({"type": "urn:ietf:params:acme:error:malformed"}));
         };
         if header.get("alg").and_then(Value::as_str) != Some("ES256") {
-            return (400, json!({"type": "urn:ietf:params:acme:error:badSignatureAlgorithm"}));
+            return (
+                400,
+                json!({"type": "urn:ietf:params:acme:error:badSignatureAlgorithm"}),
+            );
         }
         if header.get("url").and_then(Value::as_str) != Some(&format!("https://acme.test{path}")) {
-            return (400, json!({"type": "urn:ietf:params:acme:error:unauthorized"}));
+            return (
+                400,
+                json!({"type": "urn:ietf:params:acme:error:unauthorized"}),
+            );
         }
         let mut state = self.state.lock().unwrap();
-        let nonce = header.get("nonce").and_then(Value::as_str).unwrap_or_default();
+        let nonce = header
+            .get("nonce")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
         if !state.nonces.remove(nonce) {
-            return (400, json!({
-                "type": "urn:ietf:params:acme:error:badNonce",
-                "detail": "nonce was not issued or was reused",
-            }));
+            return (
+                400,
+                json!({
+                    "type": "urn:ietf:params:acme:error:badNonce",
+                    "detail": "nonce was not issued or was reused",
+                }),
+            );
         }
         if state.reject_first_post_with_bad_nonce && !state.bad_nonce_sent {
             state.bad_nonce_sent = true;
-            return (400, json!({
-                "type": "urn:ietf:params:acme:error:badNonce",
-                "detail": "injected",
-            }));
+            return (
+                400,
+                json!({
+                    "type": "urn:ietf:params:acme:error:badNonce",
+                    "detail": "injected",
+                }),
+            );
         }
         let jwk = match header.get("jwk") {
             Some(jwk) => {
                 let parsed = StubJwk {
-                    x: jwk.get("x").and_then(Value::as_str).unwrap_or_default().to_owned(),
-                    y: jwk.get("y").and_then(Value::as_str).unwrap_or_default().to_owned(),
+                    x: jwk
+                        .get("x")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned(),
+                    y: jwk
+                        .get("y")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned(),
                 };
                 if path == "/new-account" {
                     state.account = Some(parsed.clone());
@@ -150,14 +183,20 @@ impl Stub {
             }
             None => {
                 if header.get("kid").and_then(Value::as_str) != Some("https://acme.test/acct/1") {
-                    return (403, json!({"type": "urn:ietf:params:acme:error:accountDoesNotExist"}));
+                    return (
+                        403,
+                        json!({"type": "urn:ietf:params:acme:error:accountDoesNotExist"}),
+                    );
                 }
                 match state.account.clone() {
                     Some(account) => account,
                     None => {
-                        return (403, json!({
-                            "type": "urn:ietf:params:acme:error:accountDoesNotExist"
-                        }));
+                        return (
+                            403,
+                            json!({
+                                "type": "urn:ietf:params:acme:error:accountDoesNotExist"
+                            }),
+                        );
                     }
                 }
             }
@@ -171,23 +210,29 @@ impl Stub {
         let mut state = self.state.lock().unwrap();
         match path {
             "/new-account" => (201, json!({"status": "valid"})),
-            "/new-order" => (201, json!({
-                "status": "pending",
-                "authorizations": ["https://acme.test/authz/1"],
-                "finalize": "https://acme.test/finalize/1",
-            })),
+            "/new-order" => (
+                201,
+                json!({
+                    "status": "pending",
+                    "authorizations": ["https://acme.test/authz/1"],
+                    "finalize": "https://acme.test/finalize/1",
+                }),
+            ),
             "/authz/1" => {
                 if payload.is_empty() {
-                    (200, json!({
-                        "status": state.authz_status,
-                        "identifier": {"type": "dns", "value": "agent.example.test"},
-                        "challenges": [{
-                            "type": "http-01",
-                            "url": "https://acme.test/challenge/1",
-                            "token": "token-abc",
-                            "status": "pending",
-                        }],
-                    }))
+                    (
+                        200,
+                        json!({
+                            "status": state.authz_status,
+                            "identifier": {"type": "dns", "value": "agent.example.test"},
+                            "challenges": [{
+                                "type": "http-01",
+                                "url": "https://acme.test/challenge/1",
+                                "token": "token-abc",
+                                "status": "pending",
+                            }],
+                        }),
+                    )
                 } else {
                     (400, json!({"type": "urn:ietf:params:acme:error:malformed"}))
                 }
@@ -219,11 +264,14 @@ impl Stub {
                         Ok(certificate) => {
                             state.order_status = "valid".to_owned();
                             state.certificate = Some(certificate.pem());
-                            (200, json!({
-                                "status": "processing",
-                                "authorizations": ["https://acme.test/authz/1"],
-                                "finalize": "https://acme.test/finalize/1",
-                            }))
+                            (
+                                200,
+                                json!({
+                                    "status": "processing",
+                                    "authorizations": ["https://acme.test/authz/1"],
+                                    "finalize": "https://acme.test/finalize/1",
+                                }),
+                            )
                         }
                         Err(_) => (400, json!({"type": "urn:ietf:params:acme:error:badCSR"})),
                     },
@@ -245,7 +293,10 @@ impl Stub {
                 }
                 (200, document)
             }
-            "/cert/1" => (200, Value::String(state.certificate.clone().unwrap_or_default())),
+            "/cert/1" => (
+                200,
+                Value::String(state.certificate.clone().unwrap_or_default()),
+            ),
             _ => (404, json!({"type": "urn:ietf:params:acme:error:malformed"})),
         }
     }
@@ -267,12 +318,9 @@ fn verify_jws(jwk: &StubJwk, message: &[u8], signature: &str) -> bool {
     point.push(0x04);
     point.extend_from_slice(&x);
     point.extend_from_slice(&y);
-    ring::signature::UnparsedPublicKey::new(
-        &ring::signature::ECDSA_P256_SHA256_FIXED,
-        &point,
-    )
-    .verify(message, &signature)
-    .is_ok()
+    ring::signature::UnparsedPublicKey::new(&ring::signature::ECDSA_P256_SHA256_FIXED, &point)
+        .verify(message, &signature)
+        .is_ok()
 }
 
 struct StubTransport(Arc<Stub>);
@@ -303,7 +351,10 @@ fn client(stub: &Arc<Stub>) -> AcmeClient<StubTransport> {
 fn csr(identifiers: &[&str]) -> Vec<u8> {
     let key = KeyPair::generate().expect("key");
     let params = CertificateParams::new(
-        identifiers.iter().map(|value| (*value).to_owned()).collect::<Vec<_>>(),
+        identifiers
+            .iter()
+            .map(|value| (*value).to_owned())
+            .collect::<Vec<_>>(),
     )
     .expect("params");
     params.serialize_request(&key).expect("csr").der().to_vec()
@@ -314,7 +365,9 @@ fn http01_flow_registers_orders_and_downloads_a_certificate() {
     let stub = Stub::new();
     let mut client = client(&stub);
     client.discover().expect("directory");
-    client.register_account(&["mailto:ops@example.test".to_owned()]).expect("account");
+    client
+        .register_account(&["mailto:ops@example.test".to_owned()])
+        .expect("account");
     assert_eq!(client.kid(), Some("https://acme.test/acct/1"));
 
     let certificates = csr(&["agent.example.test"]);
@@ -355,8 +408,12 @@ fn invalid_authorization_is_reported_and_polling_is_bounded() {
     let mut client = client(&stub);
     client.discover().expect("directory");
     client.register_account(&[]).expect("account");
-    let order = client.new_order(&["agent.example.test".to_owned()]).expect("order");
-    let authorization = client.authorization(&order.authorizations[0]).expect("authz");
+    let order = client
+        .new_order(&["agent.example.test".to_owned()])
+        .expect("order");
+    let authorization = client
+        .authorization(&order.authorizations[0])
+        .expect("authz");
     assert_eq!(authorization.status, "invalid");
     assert!(matches!(
         client.wait_authorization(&order.authorizations[0]),
@@ -456,7 +513,10 @@ fn directory_and_response_bounds_are_enforced() {
         AcmeConfig::default(),
     )
     .expect("client");
-    assert!(matches!(client.discover(), Err(AcmeError::Bounded("directory"))));
+    assert!(matches!(
+        client.discover(),
+        Err(AcmeError::Bounded("directory"))
+    ));
 
     struct Failed;
 
@@ -473,9 +533,13 @@ fn directory_and_response_bounds_are_enforced() {
     }
 
     let (key, _) = AcmeAccountKey::generate().expect("key");
-    let mut client =
-        AcmeClient::new(Failed, key, "https://acme.test/directory", AcmeConfig::default())
-            .expect("client");
+    let mut client = AcmeClient::new(
+        Failed,
+        key,
+        "https://acme.test/directory",
+        AcmeConfig::default(),
+    )
+    .expect("client");
     let error = client.discover().expect_err("transport failure");
     assert_eq!(error.code(), "acme_transport_failed");
 }

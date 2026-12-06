@@ -9,8 +9,8 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -192,9 +192,8 @@ impl BoundedMetricSink {
             return;
         }
         let before = self.series.len();
-        self.series.retain(|_, sample| {
-            now_ms.saturating_sub(sample.point.at_unix_ms) <= self.max_age_ms
-        });
+        self.series
+            .retain(|_, sample| now_ms.saturating_sub(sample.point.at_unix_ms) <= self.max_age_ms);
         self.pruned = self
             .pruned
             .saturating_add((before - self.series.len()) as u64);
@@ -265,10 +264,9 @@ fn validate_name(name: &str) -> Result<(), MetricsError> {
         || !name
             .chars()
             .all(|character| character.is_ascii_alphanumeric() || matches!(character, '_' | ':'))
-        || !name
-            .chars()
-            .next()
-            .is_some_and(|character| character.is_ascii_alphabetic() || matches!(character, '_' | ':'))
+        || !name.chars().next().is_some_and(|character| {
+            character.is_ascii_alphabetic() || matches!(character, '_' | ':')
+        })
     {
         return Err(MetricsError::InvalidName);
     }
@@ -284,10 +282,7 @@ pub struct MetricsHttpServer {
 
 impl MetricsHttpServer {
     /// Bind and serve on a background thread. Port `0` selects an ephemeral port.
-    pub fn start(
-        address: SocketAddr,
-        source: Arc<dyn MetricsSource>,
-    ) -> std::io::Result<Self> {
+    pub fn start(address: SocketAddr, source: Arc<dyn MetricsSource>) -> std::io::Result<Self> {
         let listener = TcpListener::bind(address)?;
         listener.set_nonblocking(true)?;
         let local = listener.local_addr()?;
@@ -340,7 +335,12 @@ fn handle(mut stream: TcpStream, source: &dyn MetricsSource) {
     let request = match read_request(&mut stream) {
         Ok(request) => request,
         Err(status) => {
-            let _ = respond(&mut stream, status, "text/plain; charset=utf-8", b"bad request\n");
+            let _ = respond(
+                &mut stream,
+                status,
+                "text/plain; charset=utf-8",
+                b"bad request\n",
+            );
             return;
         }
     };
@@ -375,7 +375,12 @@ fn handle(mut stream: TcpStream, source: &dyn MetricsSource) {
             let _ = respond(&mut stream, 200, "text/plain; charset=utf-8", b"ok\n");
         }
         _ => {
-            let _ = respond(&mut stream, 404, "text/plain; charset=utf-8", b"not found\n");
+            let _ = respond(
+                &mut stream,
+                404,
+                "text/plain; charset=utf-8",
+                b"not found\n",
+            );
         }
     }
 }

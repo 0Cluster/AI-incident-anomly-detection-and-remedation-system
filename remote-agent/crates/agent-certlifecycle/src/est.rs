@@ -189,7 +189,9 @@ fn tlv(bytes: &[u8]) -> Option<(u8, &[u8], &[u8])> {
     }
     let mut length = 0usize;
     for index in 0..count {
-        length = length.checked_mul(256)?.checked_add(*bytes.get(2 + index)? as usize)?;
+        length = length
+            .checked_mul(256)?
+            .checked_add(*bytes.get(2 + index)? as usize)?;
     }
     let start = 2 + count;
     let end = start.checked_add(length)?;
@@ -197,8 +199,7 @@ fn tlv(bytes: &[u8]) -> Option<(u8, &[u8], &[u8])> {
 }
 
 fn expect(bytes: &[u8], tag: u8) -> Result<(&[u8], &[u8]), EstError> {
-    let (actual, content, rest) =
-        tlv(bytes).ok_or(EstError::InvalidResponse("der_shape"))?;
+    let (actual, content, rest) = tlv(bytes).ok_or(EstError::InvalidResponse("der_shape"))?;
     if actual != tag {
         return Err(EstError::InvalidResponse("der_tag"));
     }

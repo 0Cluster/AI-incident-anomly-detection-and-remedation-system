@@ -1,8 +1,8 @@
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
-use ring::signature::KeyPair as _;
 use ring::rand::SystemRandom;
+use ring::signature::KeyPair as _;
 use ring::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair};
 use serde_json::json;
 
@@ -45,7 +45,12 @@ struct Fetcher {
 impl Fetcher {
     fn serving(documents: impl IntoIterator<Item = String>) -> Arc<Self> {
         Arc::new(Self {
-            responses: Mutex::new(documents.into_iter().map(|doc| Ok(doc.into_bytes())).collect()),
+            responses: Mutex::new(
+                documents
+                    .into_iter()
+                    .map(|doc| Ok(doc.into_bytes()))
+                    .collect(),
+            ),
             calls: AtomicUsize::new(0),
         })
     }
@@ -69,7 +74,10 @@ impl JwksFetcher for Fetcher {
         if responses.len() > 1 {
             responses.remove(0)
         } else {
-            responses.first().cloned().unwrap_or(Err(AuthError::JwksUnavailable))
+            responses
+                .first()
+                .cloned()
+                .unwrap_or(Err(AuthError::JwksUnavailable))
         }
     }
 }
@@ -90,12 +98,8 @@ struct Es256 {
 fn es256() -> Es256 {
     let rng = SystemRandom::new();
     let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &rng).unwrap();
-    let pair = EcdsaKeyPair::from_pkcs8(
-        &ECDSA_P256_SHA256_FIXED_SIGNING,
-        pkcs8.as_ref(),
-        &rng,
-    )
-    .unwrap();
+    let pair =
+        EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, pkcs8.as_ref(), &rng).unwrap();
     let public = pair.public_key().as_ref().to_vec();
     Es256 { pair, public }
 }
@@ -114,7 +118,11 @@ fn es256_jwks(keys: &[(&str, &[u8])]) -> String {
 }
 
 fn es256_token(pair: &EcdsaKeyPair, kid: &str, claims: serde_json::Value) -> String {
-    es256_token_with_header(pair, json!({ "alg": "ES256", "kid": kid, "typ": "JWT" }), claims)
+    es256_token_with_header(
+        pair,
+        json!({ "alg": "ES256", "kid": kid, "typ": "JWT" }),
+        claims,
+    )
 }
 
 fn es256_token_with_header(
@@ -125,7 +133,9 @@ fn es256_token_with_header(
     let header = b64(&serde_json::to_vec(&header).unwrap());
     let payload = b64(&serde_json::to_vec(&claims).unwrap());
     let signing_input = format!("{header}.{payload}");
-    let signature = pair.sign(&SystemRandom::new(), signing_input.as_bytes()).unwrap();
+    let signature = pair
+        .sign(&SystemRandom::new(), signing_input.as_bytes())
+        .unwrap();
     format!("{signing_input}.{}", b64(signature.as_ref()))
 }
 
@@ -194,7 +204,9 @@ fn expiry_not_before_issuer_and_audience_are_enforced() {
     expired["exp"] = json!(1_699_999_000);
     let token = es256_token(&fixture.pair, "ec-1", expired);
     assert_eq!(
-        verifier.authenticate(bearer(&token).as_deref()).unwrap_err(),
+        verifier
+            .authenticate(bearer(&token).as_deref())
+            .unwrap_err(),
         AuthError::Expired
     );
 
@@ -202,7 +214,9 @@ fn expiry_not_before_issuer_and_audience_are_enforced() {
     future["nbf"] = json!(1_700_001_000);
     let token = es256_token(&fixture.pair, "ec-1", future);
     assert_eq!(
-        verifier.authenticate(bearer(&token).as_deref()).unwrap_err(),
+        verifier
+            .authenticate(bearer(&token).as_deref())
+            .unwrap_err(),
         AuthError::NotYetValid
     );
 
@@ -210,7 +224,9 @@ fn expiry_not_before_issuer_and_audience_are_enforced() {
     wrong_issuer["iss"] = json!("https://evil.test");
     let token = es256_token(&fixture.pair, "ec-1", wrong_issuer);
     assert_eq!(
-        verifier.authenticate(bearer(&token).as_deref()).unwrap_err(),
+        verifier
+            .authenticate(bearer(&token).as_deref())
+            .unwrap_err(),
         AuthError::WrongIssuer
     );
 
@@ -218,7 +234,9 @@ fn expiry_not_before_issuer_and_audience_are_enforced() {
     wrong_audience["aud"] = json!(["other", "service"]);
     let token = es256_token(&fixture.pair, "ec-1", wrong_audience);
     assert_eq!(
-        verifier.authenticate(bearer(&token).as_deref()).unwrap_err(),
+        verifier
+            .authenticate(bearer(&token).as_deref())
+            .unwrap_err(),
         AuthError::WrongAudience
     );
 
@@ -248,7 +266,9 @@ fn malformed_unsupported_and_oversized_tokens_are_rejected() {
     );
     let oversized = "x".repeat(MAX_TOKEN_CHARS + 1);
     assert_eq!(
-        verifier.authenticate(bearer(&oversized).as_deref()).unwrap_err(),
+        verifier
+            .authenticate(bearer(&oversized).as_deref())
+            .unwrap_err(),
         AuthError::TooLarge
     );
 
@@ -256,7 +276,9 @@ fn malformed_unsupported_and_oversized_tokens_are_rejected() {
     let payload = b64(br#"{"iss":"https://issuer.test"}"#);
     let token = format!("{header}.{payload}.");
     assert_eq!(
-        verifier.authenticate(bearer(&token).as_deref()).unwrap_err(),
+        verifier
+            .authenticate(bearer(&token).as_deref())
+            .unwrap_err(),
         AuthError::UnsupportedAlgorithm
     );
 }
@@ -276,7 +298,9 @@ fn tampered_payload_fails_signature_verification() {
     parts[1] = &tampered;
     let tampered = parts.join(".");
     assert_eq!(
-        verifier.authenticate(bearer(&tampered).as_deref()).unwrap_err(),
+        verifier
+            .authenticate(bearer(&tampered).as_deref())
+            .unwrap_err(),
         AuthError::BadSignature
     );
 }
@@ -294,21 +318,27 @@ fn unknown_key_refreshes_cache_for_rotation() {
 
     // Prime the cache with the old key.
     let old_token = es256_token(&first.pair, "old", claims(1_700_000_000));
-    verifier.authenticate(bearer(&old_token).as_deref()).unwrap();
+    verifier
+        .authenticate(bearer(&old_token).as_deref())
+        .unwrap();
     assert_eq!(fetcher.calls(), 1);
 
     // A new key id triggers one refresh (after the minimum interval), then
     // verifies.
     clock.set(1_700_000_010);
     let new_token = es256_token(&second.pair, "new", claims(1_700_000_000));
-    let principal = verifier.authenticate(bearer(&new_token).as_deref()).unwrap();
+    let principal = verifier
+        .authenticate(bearer(&new_token).as_deref())
+        .unwrap();
     assert_eq!(principal.tenant_id, "tenant-a");
     assert_eq!(fetcher.calls(), 2);
 
     // The same unknown key id within the minimum interval does not refetch.
     let again = es256_token(&second.pair, "missing", claims(1_700_000_000));
     assert_eq!(
-        verifier.authenticate(bearer(&again).as_deref()).unwrap_err(),
+        verifier
+            .authenticate(bearer(&again).as_deref())
+            .unwrap_err(),
         AuthError::UnknownKey
     );
     assert_eq!(fetcher.calls(), 2);
@@ -347,7 +377,10 @@ fn cache_ttl_controls_refresh_and_stale_while_error_fails_closed_by_default() {
 
     // With stale-while-error the cached key remains usable.
     let stale = OidcVerifier::new(
-        config().with_cache_ttl_seconds(60).unwrap().with_stale_while_error(true),
+        config()
+            .with_cache_ttl_seconds(60)
+            .unwrap()
+            .with_stale_while_error(true),
         failing.clone(),
     )
     .with_clock(clock.clone());
@@ -369,7 +402,10 @@ fn stale_while_error_uses_existing_cache_when_refresh_fails() {
         calls: AtomicUsize::new(0),
     });
     let verifier = OidcVerifier::new(
-        config().with_cache_ttl_seconds(60).unwrap().with_stale_while_error(true),
+        config()
+            .with_cache_ttl_seconds(60)
+            .unwrap()
+            .with_stale_while_error(true),
         fetcher.clone(),
     )
     .with_clock(clock.clone());
@@ -381,7 +417,9 @@ fn stale_while_error_uses_existing_cache_when_refresh_fails() {
     // the existing key id.
     let unknown = es256_token(&fixture.pair, "other", claims(1_700_000_120));
     assert_eq!(
-        verifier.authenticate(bearer(&unknown).as_deref()).unwrap_err(),
+        verifier
+            .authenticate(bearer(&unknown).as_deref())
+            .unwrap_err(),
         AuthError::UnknownKey
     );
     verifier.authenticate(bearer(&token).as_deref()).unwrap();
@@ -398,7 +436,9 @@ fn invalid_tenant_claim_roles_and_jwks_are_rejected() {
     invalid_tenant["tenant_id"] = json!("tenant with spaces");
     let token = es256_token(&fixture.pair, "ec-1", invalid_tenant);
     assert_eq!(
-        verifier.authenticate(bearer(&token).as_deref()).unwrap_err(),
+        verifier
+            .authenticate(bearer(&token).as_deref())
+            .unwrap_err(),
         AuthError::InvalidClaim
     );
 
@@ -406,7 +446,9 @@ fn invalid_tenant_claim_roles_and_jwks_are_rejected() {
     invalid_roles["roles"] = json!([1, 2]);
     let token = es256_token(&fixture.pair, "ec-1", invalid_roles);
     assert_eq!(
-        verifier.authenticate(bearer(&token).as_deref()).unwrap_err(),
+        verifier
+            .authenticate(bearer(&token).as_deref())
+            .unwrap_err(),
         AuthError::InvalidClaim
     );
 
@@ -414,7 +456,9 @@ fn invalid_tenant_claim_roles_and_jwks_are_rejected() {
     let verifier = build(config(), empty, &clock);
     let token = es256_token(&fixture.pair, "ec-1", claims(1_700_000_000));
     assert_eq!(
-        verifier.authenticate(bearer(&token).as_deref()).unwrap_err(),
+        verifier
+            .authenticate(bearer(&token).as_deref())
+            .unwrap_err(),
         AuthError::JwksInvalid
     );
 }
@@ -439,7 +483,11 @@ fn debug_output_redacts_keys_and_tokens() {
 fn configuration_is_validated_and_algorithms_can_be_restricted() {
     assert!(OidcConfig::new("not-a-url", AUDIENCE, JWKS_URI).is_err());
     assert!(OidcConfig::new(ISSUER, "", JWKS_URI).is_err());
-    assert!(config().with_leeway_seconds(MAX_LEEWAY_SECONDS + 1).is_err());
+    assert!(
+        config()
+            .with_leeway_seconds(MAX_LEEWAY_SECONDS + 1)
+            .is_err()
+    );
     assert!(config().with_cache_ttl_seconds(0).is_err());
     assert!(config().with_claims("bad claim", "sub", "roles").is_err());
 
@@ -453,7 +501,9 @@ fn configuration_is_validated_and_algorithms_can_be_restricted() {
     );
     let token = es256_token(&fixture.pair, "ec-1", claims(1_700_000_000));
     assert_eq!(
-        verifier.authenticate(bearer(&token).as_deref()).unwrap_err(),
+        verifier
+            .authenticate(bearer(&token).as_deref())
+            .unwrap_err(),
         AuthError::UnsupportedAlgorithm
     );
 }

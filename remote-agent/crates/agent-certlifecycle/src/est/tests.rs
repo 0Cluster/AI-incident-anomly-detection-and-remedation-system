@@ -29,17 +29,20 @@ fn oid_signed_data() -> Vec<u8> {
 }
 
 fn oid_data() -> Vec<u8> {
-    der(0x06, &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x07, 0x01])
+    der(
+        0x06,
+        &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x07, 0x01],
+    )
 }
 
 /// Build a structurally valid certs-only PKCS#7 ContentInfo.
 fn pkcs7(certificates: &[Vec<u8>]) -> Vec<u8> {
     let signed_data = sequence(&[
-        der(0x02, &[0x03]),                       // version
-        der(0x31, &[]),                          // digestAlgorithms
-        sequence(&[oid_data()]),                 // encapContentInfo
-        der(0xa0, &certificates.concat()),       // certificates [0] IMPLICIT
-        der(0x31, &[]),                          // signerInfos
+        der(0x02, &[0x03]),                // version
+        der(0x31, &[]),                    // digestAlgorithms
+        sequence(&[oid_data()]),           // encapContentInfo
+        der(0xa0, &certificates.concat()), // certificates [0] IMPLICIT
+        der(0x31, &[]),                    // signerInfos
     ]);
     sequence(&[oid_signed_data(), der(0xa0, &signed_data)])
 }
@@ -106,10 +109,17 @@ fn cacerts_and_enroll_extract_certificates() {
     assert_eq!(certificates, vec![ca_der]);
 
     let request = csr();
-    let stub = Stub::serving(document, "application/pkcs7-mime; smime-type=certs-only", 200);
+    let stub = Stub::serving(
+        document,
+        "application/pkcs7-mime; smime-type=certs-only",
+        200,
+    );
     let client = EstClient::new(stub);
     let issued = client
-        .enroll("https://est.example.test/.well-known/est/simpleenroll", &request)
+        .enroll(
+            "https://est.example.test/.well-known/est/simpleenroll",
+            &request,
+        )
         .expect("enroll");
     assert_eq!(issued.len(), 1);
     // The CSR body is base64 of the DER, not PEM.
@@ -125,10 +135,7 @@ fn malformed_and_unbounded_responses_are_rejected() {
     let ca_der = certificate_der(&authority);
 
     // Wrong ContentInfo OID.
-    let wrong_oid = sequence(&[
-        oid_data(),
-        der(0xa0, &sequence(&[der(0xa0, &ca_der)])),
-    ]);
+    let wrong_oid = sequence(&[oid_data(), der(0xa0, &sequence(&[der(0xa0, &ca_der)]))]);
     let client = EstClient::new(Stub::serving(wrong_oid, "application/pkcs7-mime", 200));
     assert!(matches!(
         client.ca_certificates("https://est.example.test/cacerts"),
@@ -140,7 +147,11 @@ fn malformed_and_unbounded_responses_are_rejected() {
         oid_signed_data(),
         der(0xa0, &sequence(&[der(0x02, &[0x03]), der(0x31, &[])])),
     ]);
-    let client = EstClient::new(Stub::serving(no_certificates, "application/pkcs7-mime", 200));
+    let client = EstClient::new(Stub::serving(
+        no_certificates,
+        "application/pkcs7-mime",
+        200,
+    ));
     assert!(matches!(
         client.ca_certificates("https://est.example.test/cacerts"),
         Err(EstError::InvalidResponse("no_certificates"))
@@ -155,7 +166,11 @@ fn malformed_and_unbounded_responses_are_rejected() {
     ));
 
     // Wrong content type.
-    let client = EstClient::new(Stub::serving(pkcs7(std::slice::from_ref(&ca_der)), "text/plain", 200));
+    let client = EstClient::new(Stub::serving(
+        pkcs7(std::slice::from_ref(&ca_der)),
+        "text/plain",
+        200,
+    ));
     assert!(matches!(
         client.ca_certificates("https://est.example.test/cacerts"),
         Err(EstError::InvalidResponse("content_type"))
@@ -169,7 +184,11 @@ fn malformed_and_unbounded_responses_are_rejected() {
     ));
 
     // Oversized body.
-    let client = EstClient::new(Stub::serving(vec![0u8; MAX_EST_RESPONSE_BYTES + 1], "application/pkcs7-mime", 200));
+    let client = EstClient::new(Stub::serving(
+        vec![0u8; MAX_EST_RESPONSE_BYTES + 1],
+        "application/pkcs7-mime",
+        200,
+    ));
     assert!(matches!(
         client.ca_certificates("https://est.example.test/cacerts"),
         Err(EstError::Bounded)
@@ -203,7 +222,10 @@ fn csr_and_url_bounds_are_enforced() {
         Err(EstError::InvalidConfig("csr"))
     ));
     assert!(matches!(
-        client.enroll("http://est.example.test/simpleenroll", &vec![0u8; MAX_EST_CSR_BYTES + 1]),
+        client.enroll(
+            "http://est.example.test/simpleenroll",
+            &vec![0u8; MAX_EST_CSR_BYTES + 1]
+        ),
         Err(EstError::Bounded)
     ));
     assert!(matches!(
@@ -244,7 +266,9 @@ fn transport_failure_is_propagated_and_client_is_redacted() {
 fn certificate_count_is_bounded() {
     let authority = CertificateAuthority::generate("est-test-ca").expect("ca");
     let ca_der = certificate_der(&authority);
-    let many: Vec<Vec<u8>> = (0..MAX_EST_CERTIFICATES + 1).map(|_| ca_der.clone()).collect();
+    let many: Vec<Vec<u8>> = (0..MAX_EST_CERTIFICATES + 1)
+        .map(|_| ca_der.clone())
+        .collect();
     let client = EstClient::new(Stub::serving(pkcs7(&many), "application/pkcs7-mime", 200));
     assert!(matches!(
         client.ca_certificates("https://est.example.test/cacerts"),

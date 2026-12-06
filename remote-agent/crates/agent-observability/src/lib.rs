@@ -12,7 +12,7 @@
 mod otlp;
 
 pub use otlp::{
-    ExportError, ExportStats, MAX_ATTRIBUTES, MAX_ATTRIBUTE_CHARS, MAX_ENDPOINT_CHARS,
+    ExportError, ExportStats, MAX_ATTRIBUTE_CHARS, MAX_ATTRIBUTES, MAX_ENDPOINT_CHARS,
     MAX_NAME_CHARS, MAX_SPANS_PER_BATCH, OtlpHttpExporter, SpanRecord, SpanStatus, TraceContext,
 };
 

@@ -27,9 +27,7 @@ use agent_runner::{AgentRunner, RunnerConfig, RunnerError, RunnerSummary};
 use agent_transport::{
     TransportService, client_tls_config, now_unix_ms, server, server_tls_config,
 };
-use rcgen::{
-    BasicConstraints, CertificateParams, DnType, IsCa, Issuer, KeyPair, KeyUsagePurpose,
-};
+use rcgen::{BasicConstraints, CertificateParams, DnType, IsCa, Issuer, KeyPair, KeyUsagePurpose};
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
@@ -136,8 +134,7 @@ async fn fleet(agents: usize) -> Fleet {
     let policy = PolicySet::new(
         7,
         vec![
-            PolicyRule::new(TENANT, ENVIRONMENT, OPERATION, 1, PolicyEffect::Allow)
-                .expect("rule"),
+            PolicyRule::new(TENANT, ENVIRONMENT, OPERATION, 1, PolicyEffect::Allow).expect("rule"),
         ],
     )
     .expect("policy");
@@ -295,7 +292,9 @@ impl Fleet {
                         self.now,
                     )
                     .expect("job");
-                store.authorize_job(grant, None, self.now).expect("authorize");
+                store
+                    .authorize_job(grant, None, self.now)
+                    .expect("authorize");
             })
             .expect("store");
     }
@@ -399,7 +398,10 @@ async fn denied_enrollment_does_not_affect_other_agents() {
         .expect("denied runner finished")
         .expect("join")
         .expect_err("bad enrollment must be denied");
-    assert!(matches!(error, RunnerError::Denied(_)), "unexpected {error:?}");
+    assert!(
+        matches!(error, RunnerError::Denied(_)),
+        "unexpected {error:?}"
+    );
     assert!(
         fleet
             .service

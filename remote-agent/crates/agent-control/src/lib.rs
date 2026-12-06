@@ -26,13 +26,13 @@ use std::io::{self, BufRead, BufReader, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use agent_authorization::{Approval, ExecutionGrant};
-use agent_metrics::{BoundedMetricSink, MetricPoint};
 use agent_contracts::{ResultStatus, validate_capabilities, validate_error_code, validate_id};
 use agent_enrollment::{
     EnrollmentBinding, EnrollmentConsumer, EnrollmentError, EnrollmentIdentity, MAX_TTL_MS,
     MIN_TTL_MS, SessionResumeError, SessionResumeIdentity, SessionResumer, TOKEN_CHARS,
     TOKEN_PREFIX, hash_session_token, session_token_is_well_formed,
 };
+use agent_metrics::{BoundedMetricSink, MetricPoint};
 use agent_protocol::OperationId;
 use getrandom::fill;
 use serde::{Deserialize, Serialize};
@@ -1419,17 +1419,32 @@ impl ControlStore {
                 ("service_rss_kib", sample.rss_kib.map(|value| value as f64)),
                 ("service_threads", sample.threads.map(f64::from)),
                 ("service_fd_count", sample.fd_count.map(f64::from)),
-                ("service_uptime_ms", sample.uptime_ms.map(|value| value as f64)),
+                (
+                    "service_uptime_ms",
+                    sample.uptime_ms.map(|value| value as f64),
+                ),
                 ("service_vsz_kib", sample.vsz_kib.map(|value| value as f64)),
-                ("service_io_read_bytes", sample.io_read_bytes.map(|value| value as f64)),
-                ("service_io_write_bytes", sample.io_write_bytes.map(|value| value as f64)),
+                (
+                    "service_io_read_bytes",
+                    sample.io_read_bytes.map(|value| value as f64),
+                ),
+                (
+                    "service_io_write_bytes",
+                    sample.io_write_bytes.map(|value| value as f64),
+                ),
                 (
                     "service_pressure_cpu_some_avg10",
-                    sample.pressure.as_ref().and_then(|pressure| pressure.cpu_some_avg10),
+                    sample
+                        .pressure
+                        .as_ref()
+                        .and_then(|pressure| pressure.cpu_some_avg10),
                 ),
                 (
                     "service_pressure_memory_some_avg10",
-                    sample.pressure.as_ref().and_then(|pressure| pressure.memory_some_avg10),
+                    sample
+                        .pressure
+                        .as_ref()
+                        .and_then(|pressure| pressure.memory_some_avg10),
                 ),
             ];
             for (name, value) in gauges {
