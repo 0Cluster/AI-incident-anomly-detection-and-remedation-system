@@ -298,6 +298,15 @@ endpoint).
 
 Details: [docs/ARCHITECTURE.md#ai-investigation-workflow](ARCHITECTURE.md#ai-investigation-workflow).
 
+#### Java trace export
+
+The operations facade has a W3C trace-context parser and a minimal OTLP/HTTP
+JSON trace exporter: bounded batch size, bounded in-process queue, retries for
+retryable statuses, attribute redaction, and failure isolation. Inbound
+`traceparent` is honored and the server span's context is returned in the
+response header. It is opt-in via `OPS_OTLP_ENDPOINT`; no collector is
+deployed, and there is no OpenTelemetry SDK auto-instrumentation.
+
 #### Service metrics exposition
 
 `agent-metrics` adds a bounded latest-value sink (series, labels, age) and a

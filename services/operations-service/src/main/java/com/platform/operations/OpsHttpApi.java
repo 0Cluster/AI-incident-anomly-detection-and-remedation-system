@@ -5,6 +5,8 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.platform.operations.Model.ApprovalRequest;
 import com.platform.operations.Model.Job;
 import com.platform.operations.Model.JobRequest;
+import com.platform.operations.trace.TraceContext;
+import com.platform.operations.trace.Tracing;
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
 import org.slf4j.Logger;
@@ -34,15 +36,22 @@ public final class OpsHttpApi {
     private final ObjectMapper mapper;
     private final OpsService service;
     private final OidcAuthenticator oidc;
+    private final Tracing tracing;
 
     public OpsHttpApi(ObjectMapper mapper, OpsService service) {
-        this(mapper, service, null);
+        this(mapper, service, null, null);
     }
 
     public OpsHttpApi(ObjectMapper mapper, OpsService service, OidcAuthenticator oidc) {
+        this(mapper, service, oidc, null);
+    }
+
+    public OpsHttpApi(
+            ObjectMapper mapper, OpsService service, OidcAuthenticator oidc, Tracing tracing) {
         this.mapper = mapper;
         this.service = service;
         this.oidc = oidc;
+        this.tracing = tracing;
     }
 
     public HttpServer createServer(int port) throws IOException {
@@ -54,6 +63,15 @@ public final class OpsHttpApi {
     }
 
     public void handle(HttpExchange exchange) throws IOException {
+        Tracing.Span span = tracing == null
+                ? null
+                : tracing.start(
+                        TraceContext.parse(exchange.getRequestHeaders().getFirst("traceparent")),
+                        "HTTP " + exchange.getRequestMethod(),
+                        Map.of("http.method", exchange.getRequestMethod()));
+        if (span != null) {
+            exchange.getResponseHeaders().add("traceparent", span.context().traceparent());
+        }
         try {
             String path = exchange.getRequestURI().getPath();
             String method = exchange.getRequestMethod();
@@ -120,6 +138,11 @@ public final class OpsHttpApi {
         } catch (Exception error) {
             LOG.error("operations request failed", error);
             fail(exchange, 500, "internal_error");
+        } finally {
+            if (span != null) {
+                Object status = exchange.getAttribute("ops.http.status");
+                span.finish(status instanceof Integer value ? value : 500);
+            }
         }
     }
 
@@ -278,6 +301,7 @@ public final class OpsHttpApi {
     }
 
     private static void send(HttpExchange exchange, int status, byte[] body) throws IOException {
+        exchange.setAttribute("ops.http.status", status);
         exchange.getResponseHeaders().add("Content-Type", "application/json; charset=utf-8");
         exchange.sendResponseHeaders(status, body.length);
         try (var output = exchange.getResponseBody()) {
