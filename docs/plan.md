@@ -6,7 +6,8 @@ increment instead of asking for a status report.
 
 **Repository:** `/home/cluster/Documents/project/capstone`
 **HEAD at audit:** `6cf2a57 feat(services): bounded service discovery, monitoring, and MCP evidence`
-**Last updated:** 2026-12-06 (Batch 1 and Batch 3 partial)
+**HEAD at this update:** `cf2a8da feat(ai): provider-independent hosted LLM gateway`
+**Last updated:** 2026-12-06 (after the LLM gateway increment)
 **Mode note:** this file lives in `/home/cluster/.opencode/plan` because Plan
 mode only permits plan files there. A build agent should mirror it to
 `docs/plan.md` when implementation starts.
@@ -24,11 +25,12 @@ mode only permits plan files there. A build agent should mirror it to
 ## Verified baseline (2026-12-06, this build)
 
 ```text
-Rust    cargo fmt --check + clippy -D warnings PASS   341 tests, 0 failed
-Java    mvn test                                      261 tests, 0 failures, 0 errors (25 opt-in skipped)
-Python  ruff check + mypy PASS                        159 passed, 4 skipped (no Qdrant/Redis)
+Rust    cargo fmt --check + clippy -D warnings PASS   346 tests, 0 failed
+Java    mvn test                                      271 tests, 0 failures, 0 errors (25 opt-in skipped)
+Python  ruff check + mypy PASS                        179 passed, 5 skipped (no Qdrant/Redis/live provider)
 MySQL   V4 JDBC integration (real 8.0.40 container)   2 tests passed
 Sandbox unprivileged ops-helper sandbox-check         Landlock ABI 10, seccomp, caps dropped
+VPS     single KVM guest, split topology              job dispatched and recorded Succeeded
 Host    Arch Linux, Intel i3-10110U, 7.7 GiB RAM, Rust 1.99.0, Java 21, Python 3.14.8
 Deps    crates.io index reachable; PyPI and Maven Central reachable
 ```
@@ -50,7 +52,7 @@ and Trino were last verified in earlier increments, not in the service increment
 | 7 Real helper | [~] local | `ops-helper` binary with peer UID check, grant verification, bounded `/proc` backend, hash-chained audit, and a real Landlock+seccomp+capability-drop sandbox verified unprivileged (ABI 10); host-root installation and root-level verification remain |
 | 8 Fleet harness | [x] local | `agent-fleet-tests`: 3 in-process agents with separate identities/enrollments/channels, denied-enrollment isolation, aborted-agent unknown-outcome reconciliation, no blind retry; frame-level fault proxy and control-plane restart remain |
 | 9 Frontend | [~] local | allowlisted console with jobs/approvals/audit/operations plus OIDC login, bounded sessions, and CSRF-aware mutations; richer read APIs remain |
-| 10 Acceptance/docs | [ ] | |
+| 10 Acceptance/docs | [~] local | `docs/ACCEPTANCE.md` records executed suites and the external split; multi-VPS, hosted providers, HSM, and host-root helper proof remain external |
 
 ## Hard constraints (unchanged)
 
@@ -179,7 +181,8 @@ tests that exist now, not documentation claims.
       configurable interval + jitter and periodic agent reporting. Network
       byte counters remain future work
 - [ ] Logs, configuration, database, Kafka operations
-- [ ] OTel application telemetry (JVM/Python/HTTP/Rust)
+- [~] OTel-shaped telemetry: OTLP exporters in Rust, Java, and Python exist,
+      but no OpenTelemetry SDK/instrumentation is integrated
 - [x] Health checks: TCP, plain HTTP, verified HTTPS, DNS with thresholds and
       periodic reporting into the control plane. Database/app probes remain
 - [x] Privileged helper binary (`ops-helper`) with peer-UID check, grant
@@ -213,8 +216,8 @@ tests that exist now, not documentation claims.
 - [~] OIDC/JWT bearer verification in the Rust control API (`agent-authn`) and
       Java operations facade: RS256/ES256, bounded JWKS cache with
       TTL/rotation/stale-while-error, issuer/audience/exp/nbf validation;
-      a local issuer fixture, sessions/CSRF, and a production identity provider
-      remain
+      browser sessions with PKCE and CSRF are implemented, while a reusable
+      local issuer fixture and a production identity provider remain
 - [ ] Production identity provider and token rotation/revocation
 
 ## H. Policy, approval, and execution authorization
@@ -300,9 +303,11 @@ tests that exist now, not documentation claims.
 - [~] Real helper implemented and sandbox-tested unprivileged; host-root
       privilege separation is not verified in this environment
 - [!] Runtime verification of every systemd sandbox setting
-- [!] seccomp/Landlock profile for the helper
+- [x] seccomp/Landlock profile for the helper (applied and tested
+      unprivileged; host-root verification remains external)
 - [ ] Production deployment (containers, TLS provisioning, operator auth)
-- [ ] Tamper-evident audit chain
+- [~] Hash-chained helper audit is tamper-evident on reopen; the control
+      store audit is not chained
 
 ## M. Platform observability
 
@@ -325,7 +330,7 @@ tests that exist now, not documentation claims.
 
 ## N. Testing and performance
 
-- [x] Unit/integration tests (Rust 256, Java 221, Python 151)
+- [x] Unit/integration tests (Rust 346, Java 271, Python 179)
 - [x] Loopback mTLS, Unix socket, MySQL, Kafka integration tests
 - [x] Replay/tamper/tenant/revocation/approval/prompt-injection cases
 - [x] Idle and one-shot resource measurements
