@@ -415,8 +415,11 @@ config secrets are redacted from `Debug`. The hashed static-token `ApiAuth`
 remains available. The Java operations facade has an equivalent `OidcAuthenticator`
 (RS256/ES256, bounded JWKS cache, fail-closed default) and derives tenant and
 operator identity from verified claims when `OPS_OIDC_ISSUER` is configured;
-otherwise its header test seam remains. A local issuer fixture, sessions/CSRF, a
-production identity provider, and token revocation are not implemented.
+otherwise its header test seam remains. Browser sessions add an OIDC
+authorization-code login with PKCE, single-use bounded login states, bounded
+in-memory sessions with absolute and idle expiry, and double-submit CSRF tokens
+required for mutations. A production identity provider, refresh tokens, and
+token revocation are not implemented.
 
 #### Service observability foundation
 

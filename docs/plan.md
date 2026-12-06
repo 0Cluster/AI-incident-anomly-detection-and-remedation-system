@@ -44,10 +44,10 @@ and Trino were last verified in earlier increments, not in the service increment
 | 3 Service data plane | [~] local | full Rust data plane, bounded Prometheus exposition, MySQL V4 metadata with JDBC adapter (verified against real MySQL), metadata REST routes and retention; live AI bridge and acceptance fixture remain |
 | 4 Flink job | [x] local | `ServiceAnomalyJob` + Kafka source/sink schemas + keyed state/cooldown + detector-state refactor; incident consumer and runtime rule table remain |
 | 5 OTel/Langfuse | [x] local | Python OTLP/HTTP + Langfuse adapters; Java OTLP exporter + traceparent; Rust OTLP exporter + W3C context; bounded Prometheus/OTel/Grafana Compose profiles (YAML-validated, not run here) |
-| 6 OIDC/JWT | [~] local | Rust `agent-authn` + control-API `OidcAuth`; Java operations `OidcAuthenticator` (RS256/ES256, bounded JWKS cache, stale-while-error); local issuer fixture and production IdP/session/CSRF remain |
+| 6 OIDC/JWT | [~] local | Rust `agent-authn` + `OidcAuth`; Java `OidcAuthenticator`; browser login with PKCE, bounded sessions, and CSRF; a production IdP and refresh/revocation remain |
 | 7 Real helper | [~] local | `ops-helper` binary with peer UID check, grant verification, bounded `/proc` backend, hash-chained audit, and a real Landlock+seccomp+capability-drop sandbox verified unprivileged (ABI 10); host-root installation and root-level verification remain |
 | 8 Fleet harness | [x] local | `agent-fleet-tests`: 3 in-process agents with separate identities/enrollments/channels, denied-enrollment isolation, aborted-agent unknown-outcome reconciliation, no blind retry; frame-level fault proxy and control-plane restart remain |
-| 9 Frontend | [~] local | allowlisted single-page operator console served by the operations facade (jobs/approvals/audit/operations, no external assets); OIDC login/session/CSRF and richer read APIs remain |
+| 9 Frontend | [~] local | allowlisted console with jobs/approvals/audit/operations plus OIDC login, bounded sessions, and CSRF-aware mutations; richer read APIs remain |
 | 10 Acceptance/docs | [ ] | |
 
 ## Hard constraints (unchanged)

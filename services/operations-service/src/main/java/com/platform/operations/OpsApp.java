@@ -11,6 +11,7 @@ import com.zaxxer.hikari.HikariDataSource;
 import org.flywaydb.core.Flyway;
 
 import javax.sql.DataSource;
+import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.Map;
@@ -37,11 +38,37 @@ public final class OpsApp {
         }
         ServiceMetadataRepository metadata = metadataRepository(dataSource);
         startRetention(metadata);
-        HttpServer server = new OpsHttpApi(mapper, service, oidc, tracing, metadata)
-                .createServer(port);
+        OperatorSession sessions = sessions(mapper);
+        HttpServer server =
+                new OpsHttpApi(mapper, service, oidc, tracing, metadata, sessions)
+                        .createServer(port);
         server.start();
         System.out.println("operations-service listening on 127.0.0.1:" + port
                 + " otlp_configured=" + (tracing != null));
+    }
+
+    /**
+     * Browser login is opt-in and needs its own id-token audience (the OIDC
+     * client id), so it builds a second verifier from the same issuer/JWKS.
+     */
+    private static OperatorSession sessions(ObjectMapper mapper) {
+        if (System.getenv("OPS_OIDC_AUTHORIZATION_URL") == null) {
+            return null;
+        }
+        String issuer = System.getenv("OPS_OIDC_ISSUER");
+        String jwks = System.getenv("OPS_OIDC_JWKS_URL");
+        String clientId = System.getenv("OPS_OIDC_CLIENT_ID");
+        if (issuer == null || jwks == null || clientId == null) {
+            throw new IllegalArgumentException(
+                    "OIDC login requires OPS_OIDC_ISSUER, OPS_OIDC_JWKS_URL, and OPS_OIDC_CLIENT_ID");
+        }
+        OidcAuthenticator idTokens = new OidcAuthenticator(
+                new OidcAuthenticator.Config(
+                        issuer.trim(), clientId.trim(), jwks.trim(), "tenant_id", 30, 300, false),
+                mapper,
+                new OidcAuthenticator.HttpJwksTransport(),
+                Clock.systemUTC());
+        return OperatorSession.fromEnvironment(mapper, idTokens).orElse(null);
     }
 
     /**

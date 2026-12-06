@@ -9,6 +9,7 @@ const state = {
   token: "",
   view: "jobs",
   timer: null,
+  csrf: "",
 };
 
 const $ = (id) => document.getElementById(id);
@@ -18,6 +19,7 @@ function headers(extra) {
   if (state.tenant) result["X-Tenant-Id"] = state.tenant;
   if (state.operator) result["X-Operator-Id"] = state.operator;
   if (state.token) result["Authorization"] = "Bearer " + state.token;
+  if (state.csrf) result["X-CSRF-Token"] = state.csrf;
   return result;
 }
 
@@ -219,7 +221,11 @@ async function refresh() {
     if (state.view === "operations") await loadOperations();
     setStatus(status, "Updated " + new Date().toLocaleTimeString(), "ok");
   } catch (error) {
-    setStatus(status, error.message + (error.status ? " (" + error.status + ")" : ""), "error");
+    if (error.status === 401 && !state.token) {
+      setStatus(status, "Session expired. Open /login to sign in.", "error");
+    } else {
+      setStatus(status, error.message + (error.status ? " (" + error.status + ")" : ""), "error");
+    }
   }
 }
 
@@ -234,10 +240,24 @@ function show(view) {
   refresh();
 }
 
-function connect() {
+async function connect() {
   state.tenant = $("tenant").value.trim();
   state.operator = $("operator").value.trim();
   state.token = $("token").value.trim();
+  state.csrf = "";
+  // A browser session (OIDC login) also provides a CSRF token. Absent a
+  // session, the header/token fields above are used.
+  try {
+    const info = await api("/session");
+    state.csrf = info.csrf_token || "";
+    if (info.tenant_id) state.tenant = info.tenant_id;
+    if (info.subject) state.operator = info.subject;
+    setStatus($("status"), "Signed in as " + info.subject, "ok");
+  } catch (error) {
+    if (error.status === 401) {
+      setStatus($("status"), "Not signed in. Open /login to sign in, or use a bearer token.", "");
+    }
+  }
   refresh();
 }
 

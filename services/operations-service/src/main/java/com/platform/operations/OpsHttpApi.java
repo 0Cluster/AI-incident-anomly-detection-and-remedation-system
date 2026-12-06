@@ -38,18 +38,19 @@ public final class OpsHttpApi {
     private final OidcAuthenticator oidc;
     private final Tracing tracing;
     private final ServiceMetadataApi metadata;
+    private final OperatorSession sessions;
 
     public OpsHttpApi(ObjectMapper mapper, OpsService service) {
-        this(mapper, service, null, null, null);
+        this(mapper, service, null, null, null, null);
     }
 
     public OpsHttpApi(ObjectMapper mapper, OpsService service, OidcAuthenticator oidc) {
-        this(mapper, service, oidc, null, null);
+        this(mapper, service, oidc, null, null, null);
     }
 
     public OpsHttpApi(
             ObjectMapper mapper, OpsService service, OidcAuthenticator oidc, Tracing tracing) {
-        this(mapper, service, oidc, tracing, null);
+        this(mapper, service, oidc, tracing, null, null);
     }
 
     public OpsHttpApi(
@@ -58,10 +59,21 @@ public final class OpsHttpApi {
             OidcAuthenticator oidc,
             Tracing tracing,
             ServiceMetadataRepository metadataRepository) {
+        this(mapper, service, oidc, tracing, metadataRepository, null);
+    }
+
+    public OpsHttpApi(
+            ObjectMapper mapper,
+            OpsService service,
+            OidcAuthenticator oidc,
+            Tracing tracing,
+            ServiceMetadataRepository metadataRepository,
+            OperatorSession sessions) {
         this.mapper = mapper;
         this.service = service;
         this.oidc = oidc;
         this.tracing = tracing;
+        this.sessions = sessions;
         this.metadata = metadataRepository == null
                 ? null
                 : new ServiceMetadataApi(mapper, metadataRepository);
@@ -70,6 +82,10 @@ public final class OpsHttpApi {
     public HttpServer createServer(int port) throws IOException {
         HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", port), 0);
         server.createContext("/api/v1/", this::handle);
+        if (sessions != null) {
+            server.createContext("/login", this::handle);
+            server.createContext("/oidc/", this::handle);
+        }
         server.createContext("/", this::staticAsset);
         server.setExecutor(null);
         return server;
@@ -88,18 +104,44 @@ public final class OpsHttpApi {
         try {
             String path = exchange.getRequestURI().getPath();
             String method = exchange.getRequestMethod();
+            if (sessions != null && loginRoute(exchange, path, method)) {
+                return;
+            }
+            String authorization = exchange.getRequestHeaders().getFirst("Authorization");
             String tenant;
             String operator = null;
-            if (oidc != null) {
+            OperatorSession.Identity identity = null;
+            if (oidc != null && authorization != null) {
                 try {
-                    OidcAuthenticator.Principal principal = oidc.authenticate(
-                            exchange.getRequestHeaders().getFirst("Authorization"));
+                    OidcAuthenticator.Principal principal = oidc.authenticate(authorization);
                     tenant = principal.tenantId();
                     operator = principal.subject();
                 } catch (OidcAuthenticator.OidcException error) {
                     fail(exchange, 401, error.code());
                     return;
                 }
+            } else if (sessions != null) {
+                java.util.Optional<OperatorSession.Identity> resolved =
+                        sessions.lookup(exchange.getRequestHeaders().getFirst("Cookie"));
+                if (resolved.isEmpty()) {
+                    fail(exchange, 401, "session_required");
+                    return;
+                }
+                identity = resolved.get();
+                tenant = identity.tenantId();
+                operator = identity.subject();
+                boolean mutation = !method.equals("GET") && !method.equals("HEAD");
+                if (mutation && !path.equals("/api/v1/logout")
+                        && !OperatorSession.csrfMatches(
+                                identity,
+                                exchange.getRequestHeaders().getFirst(
+                                        OperatorSession.CSRF_HEADER))) {
+                    fail(exchange, 403, "csrf_invalid");
+                    return;
+                }
+            } else if (oidc != null) {
+                fail(exchange, 401, "token_required");
+                return;
             } else {
                 tenant = exchange.getRequestHeaders().getFirst("X-Tenant-Id");
                 operator = exchange.getRequestHeaders().getFirst("X-Operator-Id");
@@ -107,6 +149,21 @@ public final class OpsHttpApi {
                     fail(exchange, 400, "tenant_header_required");
                     return;
                 }
+            }
+            if (path.equals("/api/v1/session") && identity != null) {
+                requireMethod(exchange, method, "GET");
+                send(exchange, 200, mapper.writeValueAsBytes(Map.of(
+                        "tenant_id", identity.tenantId(),
+                        "subject", identity.subject(),
+                        "csrf_token", identity.csrfToken())));
+                return;
+            }
+            if (path.equals("/api/v1/logout") && sessions != null) {
+                requireMethod(exchange, method, "POST");
+                sessions.logout(exchange.getRequestHeaders().getFirst("Cookie"));
+                exchange.getResponseHeaders().add("Set-Cookie", sessions.clearCookie());
+                send(exchange, 200, mapper.writeValueAsBytes(Map.of("status", "logged_out")));
+                return;
             }
             switch (path) {
                 case "/api/v1/operations" -> {
@@ -250,6 +307,59 @@ public final class OpsHttpApi {
                 output.write(body);
             }
         }
+    }
+
+    /**
+     * Login routes run before tenant resolution. They are same-origin browser
+     * endpoints, not part of the versioned API.
+     */
+    private boolean loginRoute(HttpExchange exchange, String path, String method)
+            throws IOException {
+        switch (path) {
+            case "/login" -> {
+                requireMethod(exchange, method, "GET");
+                OperatorSession.LoginStart start = sessions.beginLogin();
+                redirect(exchange, start.location());
+                return true;
+            }
+            case "/oidc/callback" -> {
+                requireMethod(exchange, method, "GET");
+                String query = exchange.getRequestURI().getRawQuery();
+                String code = queryParam(query, "code");
+                String state = queryParam(query, "state");
+                try {
+                    OperatorSession.LoginResult result = sessions.completeLogin(code, state);
+                    exchange.getResponseHeaders().add("Set-Cookie", result.setCookie());
+                    redirect(exchange, "/");
+                } catch (OperatorSession.LoginException error) {
+                    fail(exchange, 401, error.code());
+                }
+                return true;
+            }
+            default -> {
+                return false;
+            }
+        }
+    }
+
+    private static String queryParam(String query, String name) {
+        if (query == null) {
+            return null;
+        }
+        for (String pair : query.split("&")) {
+            String[] entry = pair.split("=", 2);
+            if (entry.length == 2 && entry[0].equals(name)) {
+                return java.net.URLDecoder.decode(entry[1], StandardCharsets.UTF_8);
+            }
+        }
+        return null;
+    }
+
+    private static void redirect(HttpExchange exchange, String location) throws IOException {
+        exchange.getResponseHeaders().add("Location", location);
+        exchange.getResponseHeaders().add("Cache-Control", "no-store");
+        exchange.sendResponseHeaders(302, -1);
+        exchange.close();
     }
 
     private void submit(HttpExchange exchange, String tenant) throws IOException {
