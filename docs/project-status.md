@@ -307,6 +307,17 @@ collector) and `observability-metrics` (Prometheus + Grafana) profiles with
 memory/CPU caps and 256 MB Prometheus retention. The profiles are YAML-validated
 only; the container images were not run in this environment.
 
+#### Control-plane server
+
+`apps/ops-control` is the control-plane server for a split topology: `init`
+bootstraps the CA, server/agent certificates, grant key, enrollment token, and
+an agent config directory; `queue` creates and authorizes one job while the
+server is stopped; `serve` accepts mTLS agent sessions and dispatches authorized
+jobs to the matching session. The full round trip (agent executes, result is
+durable, both processes exit cleanly) was verified locally over loopback for
+both `localhost` and IP SANs. Procedure: [docs/remote-agent-vps.md](remote-agent-vps.md).
+It has no Control API listener, database, or HA.
+
 #### Privileged helper
 
 `apps/ops-helper` is a real one-connection-per-process helper (explicit bind or

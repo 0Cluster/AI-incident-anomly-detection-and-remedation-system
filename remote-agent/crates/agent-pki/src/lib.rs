@@ -468,6 +468,7 @@ fn validate_record(record: &CertificateRecord) -> Result<(), PkiError> {
 pub struct CertificateAuthority {
     issuer: Issuer<'static, KeyPair>,
     ca_certificate_pem: String,
+    ca_private_key_pem: Option<String>,
     ca_fingerprint_sha256: String,
     records: BTreeMap<String, CertificateRecord>,
     crl_number: u64,
@@ -506,11 +507,13 @@ impl CertificateAuthority {
             .self_signed(&key)
             .map_err(|error| PkiError::Authority(error.to_string()))?;
         let ca_certificate_pem = certificate.pem();
+        let ca_private_key_pem = key.serialize_pem();
         let ca_fingerprint_sha256 = sha256_hex(certificate.der());
         let issuer = Issuer::new(params, key);
         Ok(Self {
             issuer,
             ca_certificate_pem,
+            ca_private_key_pem: Some(ca_private_key_pem),
             ca_fingerprint_sha256,
             records: BTreeMap::new(),
             crl_number: 1,
@@ -530,6 +533,7 @@ impl CertificateAuthority {
         Ok(Self {
             issuer,
             ca_certificate_pem: ca_certificate_pem.to_owned(),
+            ca_private_key_pem: Some(ca_private_key_pem.to_owned()),
             ca_fingerprint_sha256,
             records: BTreeMap::new(),
             crl_number: 1,
@@ -539,6 +543,11 @@ impl CertificateAuthority {
 
     pub fn ca_certificate_pem(&self) -> &str {
         &self.ca_certificate_pem
+    }
+
+    /// The CA private key PEM, for custody by a key store. Never log this.
+    pub fn ca_private_key_pem(&self) -> Option<&str> {
+        self.ca_private_key_pem.as_deref()
     }
 
     pub fn ca_fingerprint_sha256(&self) -> &str {

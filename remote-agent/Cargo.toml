@@ -34,6 +34,7 @@ members = [
   "apps/node-agent",
   "apps/ops-console",
   "apps/ops-helper",
+  "apps/ops-control",
 ]
 
 [workspace.package]

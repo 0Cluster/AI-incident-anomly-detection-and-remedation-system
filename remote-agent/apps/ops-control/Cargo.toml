@@ -1,0 +1,22 @@
+[package]
+name = "ops-control"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "Control-plane server for agent mTLS sessions, job dispatch, and local PKI bootstrap"
+
+[dependencies]
+agent-authorization.workspace = true
+agent-control.workspace = true
+agent-dispatch.workspace = true
+agent-journal.workspace = true
+agent-pki.workspace = true
+agent-session.workspace = true
+agent-transport.workspace = true
+getrandom.workspace = true
+serde = { workspace = true }
+serde_json.workspace = true
+tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+tokio-stream.workspace = true
+tonic.workspace = true

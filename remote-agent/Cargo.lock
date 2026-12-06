@@ -1264,6 +1264,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "ops-control"
+version = "0.1.0"
+dependencies = [
+ "agent-authorization",
+ "agent-control",
+ "agent-dispatch",
+ "agent-journal",
+ "agent-pki",
+ "agent-session",
+ "agent-transport",
+ "getrandom 0.4.3",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-stream",
+ "tonic",
+]
+
+[[package]]
 name = "ops-helper"
 version = "0.1.0"
 dependencies = [

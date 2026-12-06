@@ -308,7 +308,9 @@ tests that exist now, not documentation claims.
 - [~] In-process fleet/fault harness (3 agents, denied enrollment, aborted
       agent, unknown-outcome reconciliation, no blind retry); frame-level fault
       proxy, network partition, control-plane restart, soak, and load remain
-- [ ] Remote VPS measurement; per-process network measurement
+- [~] Split agent/control-plane topology is supported by the `ops-control`
+      server binary and documented in `docs/remote-agent-vps.md`; the KVM run
+      itself is pending, and per-process network measurement remains
 - [ ] Property-based tests for protocol/journal state machines
 - [ ] RAG quality beyond the deterministic gate
 
