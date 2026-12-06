@@ -33,14 +33,21 @@ public final class OpsService {
 
     private final ObjectMapper mapper;
     private final OperationsRepository repository;
+    private final ApprovalThresholds thresholds;
 
     public OpsService(ObjectMapper mapper) {
         this(mapper, new InMemoryOperationsRepository());
     }
 
     public OpsService(ObjectMapper mapper, OperationsRepository repository) {
+        this(mapper, repository, ApprovalThresholds.fromEnvironment());
+    }
+
+    public OpsService(
+            ObjectMapper mapper, OperationsRepository repository, ApprovalThresholds thresholds) {
         this.mapper = mapper;
         this.repository = repository;
+        this.thresholds = thresholds;
         register(new OperationDefinition("host.cpu.inspect", 1, "R0", "r0_diagnostics", false));
         register(new OperationDefinition("host.memory.inspect", 1, "R0", "r0_diagnostics", false));
         register(new OperationDefinition("host.disk.inspect", 1, "R0", "r0_diagnostics", false));
@@ -143,9 +150,31 @@ public final class OpsService {
                 || !request.expectedDigest().equals(IntentDigest.of(job.request()))) {
             throw new IllegalArgumentException("approval_digest_mismatch");
         }
+        String riskClass = operations().stream()
+                .filter(operation -> operation.operationId().equals(job.request().operationId()))
+                .map(OperationDefinition::riskClass)
+                .findFirst()
+                .orElse("R1");
+        int required = thresholds.required(riskClass);
+        List<Approval> prior = repository.approvals(tenantId).stream()
+                .filter(entry -> entry.jobId().equals(jobId) && !entry.revoked())
+                .toList();
+        if (prior.stream().anyMatch(entry -> entry.approver().equals(approver))) {
+            throw new IllegalArgumentException("duplicate_approver");
+        }
+        long approvedCount = prior.stream().filter(Approval::approved).count()
+                + (request.approved() ? 1 : 0);
         String approvalId = "appr-" + UUID.randomUUID();
-        String state = request.approved() ? "AUTHORIZED" : "DENIED";
-        String grantId = request.approved() ? "grant-" + UUID.randomUUID() : null;
+        String state;
+        if (!request.approved()) {
+            // Any rejection is a veto.
+            state = "DENIED";
+        } else if (approvedCount >= required) {
+            state = "AUTHORIZED";
+        } else {
+            state = "AWAITING_APPROVAL";
+        }
+        String grantId = state.equals("AUTHORIZED") ? "grant-" + UUID.randomUUID() : null;
         Job updated = new Job(
                 job.jobId(), job.request(), state, job.policyVersion(), job.decisionId(),
                 approvalId, grantId, job.createdAt());
@@ -155,7 +184,9 @@ public final class OpsService {
                 null, null, null);
         List<PendingAudit> pending = new ArrayList<>();
         pending.add(new PendingAudit(
-                "approval_decision", jobId, (request.approved() ? "approved" : "rejected") + ":" + approver));
+                "approval_decision", jobId,
+                (request.approved() ? "approved" : "rejected") + ":" + approver
+                        + ":" + approvedCount + "/" + required));
         if (grantId != null) {
             pending.add(new PendingAudit("grant_issued", jobId, grantId));
         }

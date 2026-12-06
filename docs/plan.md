@@ -220,7 +220,10 @@ tests that exist now, not documentation claims.
 - [ ] Full structured decision contract (decision ID, restrictions, window)
 - [x] `REQUIRE_ADDITIONAL_EVIDENCE` in the Rust policy/authorization API: a
       distinct typed error, no grant, and an approval does not satisfy it
-- [ ] Multi-party approval and durable immutable approval history in MySQL
+- [x] Multi-party approval: configurable per-risk thresholds
+      (`OPS_APPROVALS_R1..R3`, default 1), distinct approvers, rejection as a
+      veto, and each decision durable in MySQL; approval history is the
+      immutable audit trail
 - [~] Approval revocation before execution is implemented in the operations
       facade (job cancelled, grant cleared, immutable audit); OPA integration
       remains

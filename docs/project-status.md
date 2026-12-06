@@ -418,6 +418,14 @@ The Rust authorizer now models a fourth policy effect,
 grant. An approval does not satisfy it; the caller must gather the evidence and
 resubmit. No automated evidence collection is attached to it yet.
 
+#### Multi-party approval
+
+`ApprovalThresholds` (defaults 1/1/1; `OPS_APPROVALS_R1..R3`, max 5) makes an
+R3 job stay `AWAITING_APPROVAL` until the configured number of distinct
+approvers have approved. The same approver cannot count twice, any rejection is
+an immediate veto, and the grant is issued only when the threshold is reached.
+Each decision is a separate durable approval row plus audit entry.
+
 #### Approval revocation
 
 An approved approval can be revoked before execution through
