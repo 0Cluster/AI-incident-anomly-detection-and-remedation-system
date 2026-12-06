@@ -218,7 +218,8 @@ tests that exist now, not documentation claims.
 - [x] Immutable signed playbook registry, capability/hash selection
 - [x] Helper independently re-verifies grant, binding, parameters, nonce
 - [ ] Full structured decision contract (decision ID, restrictions, window)
-- [ ] `REQUIRE_ADDITIONAL_EVIDENCE` in Rust policy/API
+- [x] `REQUIRE_ADDITIONAL_EVIDENCE` in the Rust policy/authorization API: a
+      distinct typed error, no grant, and an approval does not satisfy it
 - [ ] Multi-party approval and durable immutable approval history in MySQL
 - [~] Approval revocation before execution is implemented in the operations
       facade (job cancelled, grant cleared, immutable audit); OPA integration

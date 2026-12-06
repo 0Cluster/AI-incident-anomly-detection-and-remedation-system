@@ -410,6 +410,14 @@ failure, and backs off exponentially within bounds. It does not speak ACME or
 EST and does not install the certificate; a renewal takes effect on the next
 reconnect.
 
+#### Additional-evidence policy effect
+
+The Rust authorizer now models a fourth policy effect,
+`RequireAdditionalEvidence`: it returns a typed
+`AuthorizationError::AdditionalEvidenceRequired(reason)` and never issues a
+grant. An approval does not satisfy it; the caller must gather the evidence and
+resubmit. No automated evidence collection is attached to it yet.
+
 #### Approval revocation
 
 An approved approval can be revoked before execution through

@@ -50,6 +50,9 @@ pub enum PolicyEffect {
     Allow,
     Deny,
     RequireApproval,
+    /// The request may proceed only after the caller gathers the additional
+    /// evidence named by the policy's reason code. No grant is issued.
+    RequireAdditionalEvidence,
 }
 
 impl PolicyEffect {
@@ -58,6 +61,7 @@ impl PolicyEffect {
             Self::Allow => "allow",
             Self::Deny => "deny",
             Self::RequireApproval => "require_approval",
+            Self::RequireAdditionalEvidence => "require_additional_evidence",
         }
     }
 }
@@ -178,6 +182,7 @@ impl PolicySet {
             PolicyEffect::Allow => "policy_allow",
             PolicyEffect::Deny => "policy_deny",
             PolicyEffect::RequireApproval => "policy_require_approval",
+            PolicyEffect::RequireAdditionalEvidence => "policy_require_additional_evidence",
         };
         Ok(PolicyDecision {
             policy_version: self.version,
@@ -877,6 +882,11 @@ impl Authorizer {
                     return Err(AuthorizationError::UnexpectedApproval);
                 }
             }
+            PolicyEffect::RequireAdditionalEvidence => {
+                return Err(AuthorizationError::AdditionalEvidenceRequired(
+                    decision.reason_code.to_owned(),
+                ));
+            }
             PolicyEffect::RequireApproval => {
                 let approval = approval.ok_or(AuthorizationError::ApprovalRequired)?;
                 approval.validate()?;
@@ -932,6 +942,8 @@ pub enum AuthorizationError {
     PolicyDenied(&'static str),
     #[error("policy requires an approval")]
     ApprovalRequired,
+    #[error("policy requires additional evidence: {0}")]
+    AdditionalEvidenceRequired(String),
     #[error("an approval was supplied but the policy or grant did not bind one")]
     UnexpectedApproval,
     #[error("approval does not match the request or grant")]
@@ -975,6 +987,7 @@ impl AuthorizationError {
             Self::DuplicateRule(_) => "authorization_policy_duplicate_rule",
             Self::PolicyDenied(_) => "authorization_policy_denied",
             Self::ApprovalRequired => "authorization_approval_required",
+            Self::AdditionalEvidenceRequired(_) => "authorization_additional_evidence_required",
             Self::UnexpectedApproval => "authorization_unexpected_approval",
             Self::ApprovalMismatch => "authorization_approval_mismatch",
             Self::ApprovalExpired => "authorization_approval_expired",
@@ -1399,6 +1412,33 @@ mod tests {
         verifier
             .verify(&grant, &request, Some(&approval), NOW + 1_000)
             .expect("verify with approval");
+    }
+
+    #[test]
+    fn additional_evidence_policy_never_issues_a_grant() {
+        let request = request();
+        let issuer = issuer();
+        let authorizer = Authorizer::new(policy(PolicyEffect::RequireAdditionalEvidence), issuer);
+
+        let error = authorizer
+            .authorize(&request, None, NOW, 60_000)
+            .expect_err("evidence required");
+        match error {
+            AuthorizationError::AdditionalEvidenceRequired(reason) => {
+                assert_eq!(reason, "policy_require_additional_evidence");
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        assert_eq!(
+            AuthorizationError::AdditionalEvidenceRequired("x".to_owned()).code(),
+            "authorization_additional_evidence_required"
+        );
+        // An approval does not satisfy an evidence requirement.
+        let approval = approval(&request, 1);
+        assert!(matches!(
+            authorizer.authorize(&request, Some(&approval), NOW, 60_000),
+            Err(AuthorizationError::AdditionalEvidenceRequired(_))
+        ));
     }
 
     #[test]
