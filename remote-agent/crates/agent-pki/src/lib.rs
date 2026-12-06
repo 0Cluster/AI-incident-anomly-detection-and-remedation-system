@@ -20,10 +20,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs::{File, OpenOptions};
-use std::io::{BufRead, BufReader, Seek, SeekFrom, Write};
+use std::io::{BufRead, BufReader, Read as _, Seek, SeekFrom, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use getrandom::fill;
 use rcgen::{
@@ -1063,6 +1065,192 @@ impl CrlFetcher for HttpCrlFetcher {
         }
         Ok(bytes)
     }
+}
+
+/// Supplies a CRL to the distribution endpoint. Implementations must bound
+/// their work; the server bounds the response size.
+pub trait CrlSource: Send + Sync {
+    fn crl(&self, now_ms: u64) -> Result<Vec<u8>, PkiError>;
+}
+
+/// Bounded HTTP endpoint that distributes a signed CRL.
+///
+/// It serves only `GET /crl.pem`, `GET /crl.der`, and `GET /healthz`; the
+/// request is capped at [`CRL_MAX_REQUEST_BYTES`], responses at
+/// [`MAX_CRL_BYTES`], and each connection has a read/write timeout. It is a
+/// local component: deployments must put it behind their own TLS terminator
+/// if the CRL must be confidential (a CRL is normally public).
+pub struct CrlHttpServer {
+    address: SocketAddr,
+    shutdown: Arc<AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+const CRL_MAX_REQUEST_BYTES: usize = 8 * 1024;
+const CRL_SOCKET_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
+impl CrlHttpServer {
+    /// Bind and serve on a background thread. Port `0` selects an ephemeral port.
+    pub fn start(address: SocketAddr, source: Arc<dyn CrlSource>) -> std::io::Result<Self> {
+        let listener = TcpListener::bind(address)?;
+        listener.set_nonblocking(true)?;
+        let local = listener.local_addr()?;
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let flag = shutdown.clone();
+        let thread = std::thread::Builder::new()
+            .name("crl-endpoint".to_owned())
+            .spawn(move || crl_serve(listener, source, flag))?;
+        Ok(Self {
+            address: local,
+            shutdown,
+            thread: Some(thread),
+        })
+    }
+
+    pub fn local_addr(&self) -> SocketAddr {
+        self.address
+    }
+
+    /// Stop accepting connections and join the worker.
+    pub fn stop(mut self) {
+        self.shutdown.store(true, Ordering::SeqCst);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+impl Drop for CrlHttpServer {
+    fn drop(&mut self) {
+        self.shutdown.store(true, Ordering::SeqCst);
+    }
+}
+
+fn crl_serve(listener: TcpListener, source: Arc<dyn CrlSource>, shutdown: Arc<AtomicBool>) {
+    while !shutdown.load(Ordering::SeqCst) {
+        match listener.accept() {
+            Ok((stream, _)) => crl_handle(stream, source.as_ref()),
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Err(_) => break,
+        }
+    }
+}
+
+fn crl_handle(mut stream: TcpStream, source: &dyn CrlSource) {
+    let _ = stream.set_read_timeout(Some(CRL_SOCKET_TIMEOUT));
+    let _ = stream.set_write_timeout(Some(CRL_SOCKET_TIMEOUT));
+    let mut buffer = Vec::with_capacity(1_024);
+    let mut chunk = [0u8; 1_024];
+    loop {
+        let read = match stream.read(&mut chunk) {
+            Ok(read) => read,
+            Err(_) => return,
+        };
+        if read == 0 {
+            break;
+        }
+        buffer.extend_from_slice(&chunk[..read]);
+        if buffer.len() > CRL_MAX_REQUEST_BYTES {
+            let _ = crl_respond(
+                &mut stream,
+                413,
+                "Payload Too Large",
+                "text/plain",
+                b"too large\n",
+            );
+            return;
+        }
+        if buffer.windows(4).any(|window| window == b"\r\n\r\n") {
+            break;
+        }
+    }
+    let request = String::from_utf8_lossy(&buffer);
+    let mut parts = request.split_whitespace();
+    let method = parts.next().unwrap_or("");
+    let path = parts.next().unwrap_or("");
+    if method != "GET" {
+        let _ = crl_respond(
+            &mut stream,
+            405,
+            "Method Not Allowed",
+            "text/plain",
+            b"method not allowed\n",
+        );
+        return;
+    }
+    match path {
+        "/crl.pem" | "/crl.der" => {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_millis() as u64)
+                .unwrap_or(0);
+            let document = match source.crl(now) {
+                Ok(document) if !document.is_empty() && document.len() <= MAX_CRL_BYTES => document,
+                _ => {
+                    let _ = crl_respond(
+                        &mut stream,
+                        503,
+                        "Service Unavailable",
+                        "text/plain",
+                        b"crl unavailable\n",
+                    );
+                    return;
+                }
+            };
+            let (bytes, content_type) = if path == "/crl.der" {
+                match to_der(&document) {
+                    Some(der) => (der, "application/pkix-crl"),
+                    None => {
+                        let _ = crl_respond(
+                            &mut stream,
+                            503,
+                            "Service Unavailable",
+                            "text/plain",
+                            b"crl unavailable\n",
+                        );
+                        return;
+                    }
+                }
+            } else {
+                (document, "application/x-pem-file")
+            };
+            let _ = crl_respond(&mut stream, 200, "OK", content_type, &bytes);
+        }
+        "/healthz" => {
+            let _ = crl_respond(&mut stream, 200, "OK", "text/plain", b"ok\n");
+        }
+        _ => {
+            let _ = crl_respond(&mut stream, 404, "Not Found", "text/plain", b"not found\n");
+        }
+    }
+}
+
+fn to_der(document: &[u8]) -> Option<Vec<u8>> {
+    if document.starts_with(b"-----BEGIN") {
+        pem::parse(document)
+            .ok()
+            .map(|parsed| parsed.into_contents())
+    } else {
+        Some(document.to_vec())
+    }
+}
+
+fn crl_respond(
+    stream: &mut TcpStream,
+    status: u16,
+    reason: &str,
+    content_type: &str,
+    body: &[u8],
+) -> std::io::Result<()> {
+    let header = format!(
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    stream.write_all(header.as_bytes())?;
+    stream.write_all(body)?;
+    stream.flush()
 }
 
 /// How the TLS verifier treats an unavailable or stale CRL.
@@ -2134,5 +2322,79 @@ mod tests {
             .expect("fetcher")
             .with_timeout(std::time::Duration::from_millis(200));
         assert!(unreachable.fetch().is_err());
+    }
+
+    struct AuthoritySource(std::sync::Mutex<CertificateAuthority>);
+
+    impl CrlSource for AuthoritySource {
+        fn crl(&self, now_ms: u64) -> Result<Vec<u8>, PkiError> {
+            let mut authority = self.0.lock().expect("authority");
+            authority
+                .revocation_list(now_ms)
+                .map(|pem| pem.into_bytes())
+        }
+    }
+
+    fn http_get(address: std::net::SocketAddr, path: &str) -> Vec<u8> {
+        use std::io::{Read, Write};
+        let mut stream = std::net::TcpStream::connect(address).expect("connect");
+        stream
+            .set_read_timeout(Some(std::time::Duration::from_secs(2)))
+            .expect("timeout");
+        stream
+            .write_all(format!("GET {path} HTTP/1.1\r\nHost: x\r\n\r\n").as_bytes())
+            .expect("write");
+        let mut response = Vec::new();
+        stream.read_to_end(&mut response).expect("read");
+        response
+    }
+
+    fn text(response: &[u8]) -> String {
+        String::from_utf8_lossy(response).into_owned()
+    }
+
+    #[test]
+    fn crl_http_endpoint_serves_pem_and_der_that_the_fetcher_accepts() {
+        let mut authority = authority();
+        let issued = issue(&mut authority, "agent-1");
+        authority
+            .revoke(
+                &issued.record.serial_hex,
+                RevocationReasonCode::KeyCompromise,
+                NOW + 1_000,
+            )
+            .expect("revoke");
+        let ca_pem = authority.ca_certificate_pem().to_owned();
+        let server = CrlHttpServer::start(
+            "127.0.0.1:0".parse().expect("addr"),
+            Arc::new(AuthoritySource(std::sync::Mutex::new(authority))),
+        )
+        .expect("server");
+        let address = server.local_addr();
+
+        let pem_response = text(&http_get(address, "/crl.pem"));
+        assert!(pem_response.starts_with("HTTP/1.1 200 OK"));
+        assert!(pem_response.contains("-----BEGIN X509 CRL-----"));
+        let der_response = http_get(address, "/crl.der");
+        assert!(text(&der_response).starts_with("HTTP/1.1 200 OK"));
+        assert!(text(&http_get(address, "/healthz")).starts_with("HTTP/1.1 200 OK"));
+        assert!(text(&http_get(address, "/secret")).starts_with("HTTP/1.1 404 Not Found"));
+
+        let fetcher = HttpCrlFetcher::new(format!("http://{address}/crl.pem")).expect("fetcher");
+        let mut cache = CrlCache::new(
+            &ca_pem,
+            Arc::new(fetcher),
+            60_000,
+            0,
+            CrlStalenessPolicy::FailClosed,
+        )
+        .expect("cache");
+        assert_eq!(
+            cache
+                .check(&issued.record.serial_hex, NOW + 5_000)
+                .expect("check"),
+            RevocationStatus::Revoked
+        );
+        server.stop();
     }
 }

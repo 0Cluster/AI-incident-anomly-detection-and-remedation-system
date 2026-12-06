@@ -42,7 +42,7 @@ and Trino were last verified in earlier increments, not in the service increment
 | Batch | State | Evidence |
 |-------|-------|----------|
 | 1 Key custody | [x] local | `agent-keycustody` (file/memory/mock-PKCS#11), custody-backed `GrantIssuer` |
-| 2 Certificate lifecycle | [~] local | client CRL cache, renewal scheduler, ACME and EST clients, `GetRevocationList` RPC, HTTPS CRL fetcher, CRL-enforcing rustls verifier; a CRL distribution server, live CA/EST server, OCSP, and certificate installation remain |
+| 2 Certificate lifecycle | [~] local | client CRL cache, renewal scheduler, ACME and EST clients, `GetRevocationList` RPC, HTTPS CRL fetcher, CRL-enforcing rustls verifier, and a bounded CRL distribution endpoint; a live CA/EST server, OCSP, and live certificate installation remain |
 | 3 Service data plane | [~] local | full Rust data plane, bounded Prometheus exposition, MySQL V4 metadata with JDBC adapter (verified against real MySQL), metadata REST routes and retention; live AI bridge and acceptance fixture remain |
 | 4 Flink job | [x] local | `ServiceAnomalyJob` + Kafka source/sink schemas + keyed state/cooldown + detector-state refactor; incident consumer and runtime rule table remain |
 | 5 OTel/Langfuse | [x] local | Python OTLP/HTTP + Langfuse adapters; Java OTLP exporter + traceparent; Rust OTLP exporter + W3C context; bounded Prometheus/OTel/Grafana Compose profiles (YAML-validated, not run here) |
@@ -185,9 +185,9 @@ tests that exist now, not documentation claims.
 - [x] Client certificate bound to tenant/host/agent identity
 - [x] mTLS with required client certificates
 - [x] Server-side revocation at gRPC Open (store-backed), `GetRevocationList`
-      RPC, client-side CRL fetch/cache/verification, and CRL enforcement in a
-      rustls client-certificate verifier after WebPKI validation; a standalone
-      CRL distribution server and OCSP remain
+      RPC, client-side CRL fetch/cache/verification, CRL enforcement in a
+      rustls client-certificate verifier after WebPKI validation, and a
+      bounded HTTP CRL distribution endpoint; OCSP remains
 - [ ] SPIFFE/SPIRE identity documents
 - [~] Renewal scheduling (`agent-certlifecycle`): expiry-aware due time
       with deterministic jitter, bounded exponential backoff, and validation

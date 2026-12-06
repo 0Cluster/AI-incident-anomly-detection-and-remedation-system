@@ -381,7 +381,8 @@ stale-within-limit policy. `GetRevocationList` serves a freshly signed CRL over 
 `HttpCrlFetcher` retrieves it with timeouts and a size cap, and a
 `CrlCheckingClientVerifier` enforces the cached CRL in the rustls handshake
 after normal WebPKI chain validation (fail-closed or best-effort). There is no
-standalone CRL distribution server, EST client, or OCSP.
+CRL distribution endpoint (`CrlHttpServer`, serving bounded `crl.pem`/
+`crl.der`), EST client, or OCSP.
 
 `agent-certlifecycle::acme` adds a bounded ACME (RFC 8555) client: directory
 discovery, ES256 JWS with single-use nonces and one bad-nonce retry, account
