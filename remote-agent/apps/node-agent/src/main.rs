@@ -23,7 +23,10 @@ use agent_observability::{JsonLogger, LogLevel as EventLevel};
 use agent_policy::LocalPolicy;
 use agent_protocol::{OperationRequest, OperationStatus, now_unix_ms};
 use agent_runner::{AgentRunner, RunnerConfig};
-use agent_services::{DiscoveryConfig, discover};
+use agent_services::{
+    DiscoveryConfig, HealthCheckConfig, HealthCheckKind, HealthStatus, MonitorOptions,
+    ServiceMonitor, discover,
+};
 use agent_transport::client_tls_config;
 use serde_json::{Map, Value, json};
 use tonic::transport::Channel;
@@ -44,6 +47,12 @@ enum Command {
         proc_root: String,
         max_processes: Option<usize>,
         max_services: Option<usize>,
+        pretty: bool,
+    },
+    Watch {
+        interval_ms: Option<usize>,
+        ticks: Option<usize>,
+        health: Vec<String>,
         pretty: bool,
     },
     Help,
@@ -85,6 +94,12 @@ async fn main() -> ExitCode {
             max_services,
             pretty,
         } => run_services(&proc_root, max_processes, max_services, pretty),
+        Command::Watch {
+            interval_ms,
+            ticks,
+            health,
+            pretty,
+        } => run_watch(interval_ms, ticks, &health, pretty),
         Command::Serve {
             config,
             max_results,
@@ -129,6 +144,154 @@ async fn run_once(cli: Cli) -> ExitCode {
         | OperationStatus::Unsupported => ExitCode::from(2),
         OperationStatus::Timeout | OperationStatus::Error => ExitCode::from(3),
     }
+}
+
+/// Run a bounded ServiceMonitor loop and print one JSON document per tick.
+fn run_watch(
+    interval_ms: Option<usize>,
+    ticks: Option<usize>,
+    health_specs: &[String],
+    pretty: bool,
+) -> ExitCode {
+    let interval_ms = interval_ms.unwrap_or(2_000).clamp(1_000, 600_000) as u64;
+    let ticks = ticks.unwrap_or(1).clamp(1, 1_000);
+    let mut checks = Vec::new();
+    for spec in health_specs.iter().take(64) {
+        match parse_health_spec(spec) {
+            Ok(check) => checks.push(check),
+            Err(code) => {
+                eprintln!("node-agent: invalid --health ({code}): {spec}");
+                return ExitCode::from(2);
+            }
+        }
+    }
+    let options = MonitorOptions {
+        interval_ms,
+        health_checks: checks,
+        ..MonitorOptions::default()
+    };
+    let mut monitor = match ServiceMonitor::new(options) {
+        Ok(monitor) => monitor,
+        Err(error) => {
+            eprintln!("node-agent: {error}");
+            return ExitCode::from(2);
+        }
+    };
+    for index in 0..ticks {
+        let tick = match monitor.tick() {
+            Ok(tick) => tick,
+            Err(error) => {
+                eprintln!("node-agent: {error}");
+                return ExitCode::from(3);
+            }
+        };
+        let document = json!({
+            "tick": index,
+            "generated_at_unix_ms": tick.inventory.generated_at_unix_ms,
+            "processes_scanned": tick.inventory.processes_scanned,
+            "truncated": tick.inventory.truncated,
+            "services": tick.inventory.instances.iter().map(|instance| json!({
+                "service_id": instance.service_id,
+                "instance_id": instance.instance_id,
+                "pid": instance.pid,
+                "executable": instance.executable,
+                "listening_ports": instance.listening_ports,
+            })).collect::<Vec<Value>>(),
+            "containers": tick.inventory.containers.iter().map(|container| json!({
+                "container_id": container.container_id,
+                "service_id": container.service_id,
+                "state": container.state,
+            })).collect::<Vec<Value>>(),
+            "systemd_units": tick.inventory.systemd_units.iter().map(|unit| json!({
+                "unit": unit.unit,
+                "state": unit.state,
+            })).collect::<Vec<Value>>(),
+            "samples": tick.samples.iter().map(|sample| json!({
+                "service_id": sample.service_id,
+                "instance_id": sample.instance_id,
+                "pid": sample.pid,
+                "cpu_percent": sample.cpu_percent,
+                "rss_kib": sample.rss_kib,
+                "threads": sample.threads,
+                "fd_count": sample.fd_count,
+                "uptime_ms": sample.uptime_ms,
+            })).collect::<Vec<Value>>(),
+            "changes": tick.changes.iter().map(|change| json!({
+                "service_id": change.service_id,
+                "instances": change.instances,
+                "appeared": change.appeared,
+                "disappeared": change.disappeared,
+                "restarts": change.restarts,
+            })).collect::<Vec<Value>>(),
+            "health": tick.health.iter().map(|report| json!({
+                "check_id": report.config.check_id,
+                "host": report.config.host,
+                "port": report.config.port,
+                "status": match report.state.status {
+                    HealthStatus::Up => "up",
+                    HealthStatus::Down => "down",
+                    HealthStatus::Unknown => "unknown",
+                },
+                "consecutive_failures": report.state.consecutive_failures,
+                "consecutive_successes": report.state.consecutive_successes,
+            })).collect::<Vec<Value>>(),
+        });
+        let encoded = if pretty {
+            serde_json::to_string_pretty(&document)
+        } else {
+            serde_json::to_string(&document)
+        };
+        match encoded {
+            Ok(line) => println!("{line}"),
+            Err(_) => return ExitCode::from(3),
+        }
+        if index + 1 < ticks {
+            std::thread::sleep(std::time::Duration::from_millis(interval_ms));
+        }
+    }
+    ExitCode::SUCCESS
+}
+
+/// `tcp:PORT`, `http:PORT[:PATH]`, or `https:PORT[:PATH]` on 127.0.0.1.
+fn parse_health_spec(spec: &str) -> Result<HealthCheckConfig, &'static str> {
+    let mut parts = spec.splitn(3, ':');
+    let kind = parts.next().ok_or("kind")?;
+    let port: u16 = parts.next().ok_or("port")?.parse().map_err(|_| "port")?;
+    let path = parts.next();
+    let (kind, path) = match (kind, path) {
+        ("tcp", None) => (HealthCheckKind::Tcp, None),
+        ("http", path) => (
+            HealthCheckKind::Http {
+                path: path.unwrap_or("/").to_owned(),
+                expected_status: 200,
+            },
+            path,
+        ),
+        ("https", path) => (
+            HealthCheckKind::Https {
+                path: path.unwrap_or("/").to_owned(),
+                expected_status: 200,
+            },
+            path,
+        ),
+        _ => return Err("kind"),
+    };
+    let _ = path;
+    let check = HealthCheckConfig {
+        check_id: format!("{kind:?}:{port}")
+            .to_lowercase()
+            .replace(|c: char| !c.is_ascii_alphanumeric(), "-"),
+        service_id: format!("endpoint:{port}"),
+        host: "127.0.0.1".to_owned(),
+        port,
+        kind,
+        interval_ms: 1_000,
+        timeout_ms: 1_000,
+        failure_threshold: 2,
+        recovery_threshold: 1,
+    };
+    check.validate().map_err(|_| "invalid")?;
+    Ok(check)
 }
 
 fn run_services(
@@ -472,6 +635,25 @@ fn parse_command(args: &[String]) -> Result<Command, String> {
             max_services: optional_number(args, "--max-services")?,
             pretty: args.iter().any(|arg| arg == "--pretty"),
         }),
+        "watch" => {
+            let mut health = Vec::new();
+            let mut index = 0;
+            while index < args.len() {
+                if args[index] == "--health" {
+                    let value = args.get(index + 1).ok_or("--health requires a value")?;
+                    health.push(value.clone());
+                    index += 2;
+                } else {
+                    index += 1;
+                }
+            }
+            Ok(Command::Watch {
+                interval_ms: optional_number(args, "--interval-ms")?,
+                ticks: optional_number(args, "--ticks")?,
+                health,
+                pretty: args.iter().any(|arg| arg == "--pretty"),
+            })
+        }
         "serve" => Ok(Command::Serve {
             config: option_value(args, "--config")?.to_owned(),
             max_results: optional_number(args, "--max-results")?,
@@ -557,6 +739,7 @@ fn print_usage() {
            node-agent --operation <operation-id> [--arguments <json>] [--request-id <id>] [--pretty]\n\
            node-agent status --config <path>\n\
            node-agent services [--root /proc] [--max-processes N] [--max-services N] [--pretty]\n\
+           node-agent watch [--interval-ms N] [--ticks N] [--health tcp:PORT|http:PORT[:PATH]] [--pretty]\n\
            node-agent serve --config <path> [--max-results <n>] [--max-sessions <n>]\n\
          \n\
          Registered R0 operations:\n\

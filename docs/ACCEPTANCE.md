@@ -47,6 +47,22 @@ mvn -pl services/operations-service -am test -Dtest='*RepositoryIntegrationTest'
 | MySQL V4 repository integration | 2 passed against MySQL 8.0.40 (rootless Podman) |
 | `ops-helper sandbox-check` | allowed read and `/proc` read succeed; write, outside read, exec, socket, and fork denied (Landlock ABI 10) |
 
+## Service-discovery acceptance fixture
+
+`scripts/service-acceptance.sh` starts one rootless Podman container
+(`redis-server` on a TCP port) and one transient user systemd unit
+(`python3 -m http.server`), then runs the real `node-agent watch` loop while
+restarting the unit and killing/starting the container. Result:
+
+```json
+{"result":"pass","ticks":12,"container_service":"container:...","unit_service":"unit:capstone-acceptance-svc","unit_restarts":1,"container_health":["up","up","up","up","up","down","down","up","up","up","up","up"],"unit_health":["up", ...],"samples":21}
+```
+
+This covers discovery, mapping, metrics, health transitions, and restart
+detection in about 30 seconds. Incident creation, AI investigation, remote
+diagnostics, and root-cause assessment in the same fixture remain open; they
+are covered separately by fixture-backed suites.
+
 ## Split topology on a single KVM/VPS guest
 
 Verified: the control plane (`ops-control`) ran on this host and the
