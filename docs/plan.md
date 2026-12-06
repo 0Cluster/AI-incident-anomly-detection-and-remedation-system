@@ -257,7 +257,9 @@ tests that exist now, not documentation claims.
       `control.v1 ListHosts`/`GetHost`; deeper host inspection remains
 - [ ] Full MCP framing/resources/prompts; deployed MCP service
 - [ ] Calling-service authentication beyond the tenant bearer token
-- [ ] Audit sink for tool invocation metadata
+- [x] Audit sink for tool invocation metadata: hash-chained JSONL with
+      bounded records (tool, tenant, duration, outcome, result code only);
+      a sink failure fails the tool call
 
 ## J. Job lifecycle and reliability
 

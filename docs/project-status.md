@@ -410,6 +410,16 @@ failure, and backs off exponentially within bounds. It does not speak ACME or
 EST and does not install the certificate; a renewal takes effect on the next
 reconnect.
 
+#### MCP tool audit
+
+`agent-mcp` can attach a durable tool-invocation audit sink. The file sink is
+append-only JSONL with a SHA-256 hash chain, bounded records (128-char fields,
+4 KiB lines, one million entries), and replay verification that rejects edits
+or deletions on reopen. Records hold only tool name, tenant, duration, outcome,
+and result code - never arguments, results, grants, or credentials. A sink
+failure fails the tool call (fail closed) instead of silently dropping the
+record.
+
 #### Hosted LLM gateway
 
 All hosted model calls go through `ai_analyst.gateway`, a provider-independent

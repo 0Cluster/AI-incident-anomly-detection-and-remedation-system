@@ -11,7 +11,10 @@
 //! gRPC API. Approvals must be supplied as externally signed JSON; the gateway
 //! never issues one itself.
 
-use std::sync::Arc;
+use std::fs::{File, OpenOptions};
+use std::io::{BufRead, BufReader, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use agent_observability::{EventCategory, EventOutcome, Recorder, now_unix_ms};
@@ -59,6 +62,8 @@ pub enum McpError {
     Control(String),
     #[error(transparent)]
     Json(#[from] serde_json::Error),
+    #[error("tool audit failed: {0}")]
+    Audit(String),
 }
 
 impl McpError {
@@ -70,6 +75,7 @@ impl McpError {
             Self::InvalidArguments(field) => field,
             Self::Control(_) => "mcp_control_error",
             Self::Json(_) => "mcp_json_error",
+            Self::Audit(_) => "mcp_audit_failed",
         }
     }
 
@@ -82,12 +88,205 @@ impl McpError {
     }
 }
 
+/// One secret-free tool-invocation audit record. Arguments, results, and
+/// credentials are deliberately absent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolAudit {
+    pub tool: String,
+    pub tenant: String,
+    pub duration_ms: u64,
+    pub outcome: &'static str,
+    pub result_code: String,
+    pub recorded_at_unix_ms: u64,
+}
+
+impl ToolAudit {
+    fn validate(&self) -> Result<(), String> {
+        if self.tool.is_empty()
+            || self.tool.chars().count() > 128
+            || self.tenant.is_empty()
+            || self.tenant.chars().count() > 128
+            || self.result_code.chars().count() > 128
+            || !matches!(self.outcome, "ok" | "error")
+        {
+            return Err("audit_field_invalid".to_owned());
+        }
+        Ok(())
+    }
+}
+
+/// Durable audit boundary. A sink failure fails the tool call instead of
+/// silently dropping the record.
+pub trait ToolAuditSink: Send + Sync {
+    fn record(&self, audit: &ToolAudit) -> Result<(), String>;
+}
+
+const AUDIT_SCHEMA_VERSION: u32 = 1;
+const MAX_AUDIT_RECORDS: u64 = 1_000_000;
+const GENESIS_AUDIT_HASH: &str = "0000000000000000000000000000000000000000000000000000000000000000";
+
+struct AuditState {
+    file: File,
+    seq: u64,
+    prev_hash: String,
+}
+
+/// Append-only hash-chained JSONL audit sink. Opening replays and verifies the
+/// chain, truncates a torn tail, and fails closed on any invalid record.
+pub struct FileToolAuditSink {
+    path: PathBuf,
+    state: Mutex<AuditState>,
+}
+
+impl std::fmt::Debug for FileToolAuditSink {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("FileToolAuditSink")
+            .field("path", &self.path)
+            .finish()
+    }
+}
+
+impl FileToolAuditSink {
+    pub fn open(path: impl AsRef<Path>) -> Result<Self, String> {
+        let path = path.as_ref().to_path_buf();
+        let mut file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&path)
+            .map_err(|error| error.to_string())?;
+        let mut seq = 0u64;
+        let mut prev_hash = GENESIS_AUDIT_HASH.to_owned();
+        let mut reader = BufReader::new(file.try_clone().map_err(|error| error.to_string())?);
+        loop {
+            let mut line = String::new();
+            let read = reader
+                .read_line(&mut line)
+                .map_err(|error| error.to_string())?;
+            if read == 0 {
+                break;
+            }
+            if !line.ends_with('\n') {
+                let position = reader
+                    .stream_position()
+                    .map_err(|error| error.to_string())?;
+                file.set_len(position.saturating_sub(read as u64))
+                    .map_err(|error| error.to_string())?;
+                break;
+            }
+            let entry: Value =
+                serde_json::from_str(&line).map_err(|_| "audit_record".to_owned())?;
+            if entry.get("schema_version").and_then(Value::as_u64)
+                != Some(AUDIT_SCHEMA_VERSION as u64)
+                || entry.get("seq").and_then(Value::as_u64) != Some(seq)
+                || entry.get("prev_hash").and_then(Value::as_str) != Some(prev_hash.as_str())
+            {
+                return Err("audit_record".to_owned());
+            }
+            let expected = compute_audit_hash(seq, &prev_hash, &entry);
+            if entry.get("hash").and_then(Value::as_str) != Some(expected.as_str()) {
+                return Err("audit_record".to_owned());
+            }
+            prev_hash = expected;
+            seq += 1;
+        }
+        file.seek(SeekFrom::End(0))
+            .map_err(|error| error.to_string())?;
+        Ok(Self {
+            path,
+            state: Mutex::new(AuditState {
+                file,
+                seq,
+                prev_hash,
+            }),
+        })
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn record_count(&self) -> u64 {
+        self.state.lock().map(|state| state.seq).unwrap_or(0)
+    }
+}
+
+impl ToolAuditSink for FileToolAuditSink {
+    fn record(&self, audit: &ToolAudit) -> Result<(), String> {
+        audit.validate()?;
+        let mut state = self.state.lock().map_err(|_| "audit_locked".to_owned())?;
+        if state.seq >= MAX_AUDIT_RECORDS {
+            return Err("audit_full".to_owned());
+        }
+        let mut entry = serde_json::json!({
+            "schema_version": AUDIT_SCHEMA_VERSION,
+            "seq": state.seq,
+            "recorded_at_unix_ms": audit.recorded_at_unix_ms,
+            "tool": audit.tool,
+            "tenant": audit.tenant,
+            "duration_ms": audit.duration_ms,
+            "outcome": audit.outcome,
+            "result_code": audit.result_code,
+            "prev_hash": state.prev_hash,
+        });
+        let hash = compute_audit_hash(state.seq, &state.prev_hash, &entry);
+        entry["hash"] = serde_json::json!(hash);
+        let mut line = serde_json::to_vec(&entry).map_err(|error| error.to_string())?;
+        if line.len() > 4_096 {
+            return Err("audit_record_too_large".to_owned());
+        }
+        line.push(b'\n');
+        state
+            .file
+            .seek(SeekFrom::End(0))
+            .map_err(|error| error.to_string())?;
+        state
+            .file
+            .write_all(&line)
+            .map_err(|error| error.to_string())?;
+        state.file.flush().map_err(|error| error.to_string())?;
+        state.file.sync_data().map_err(|error| error.to_string())?;
+        state.seq += 1;
+        state.prev_hash = hash;
+        Ok(())
+    }
+}
+
+fn compute_audit_hash(seq: u64, prev_hash: &str, entry: &Value) -> String {
+    let canonical = serde_json::json!([
+        AUDIT_SCHEMA_VERSION,
+        seq,
+        entry.get("recorded_at_unix_ms").and_then(Value::as_u64),
+        prev_hash,
+        entry.get("tool").and_then(Value::as_str),
+        entry.get("tenant").and_then(Value::as_str),
+        entry.get("duration_ms").and_then(Value::as_u64),
+        entry.get("outcome").and_then(Value::as_str),
+        entry.get("result_code").and_then(Value::as_str),
+    ]);
+    use sha2::Digest as _;
+    let digest = sha2::Sha256::digest(
+        serde_json::to_vec(&canonical)
+            .unwrap_or_default()
+            .as_slice(),
+    );
+    let mut output = String::with_capacity(64);
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut output, "{byte:02x}");
+    }
+    output
+}
+
 pub struct McpGateway {
     client: tokio::sync::Mutex<ControlApiClient<Channel>>,
     token: String,
     tenant: String,
     redactor: Redactor,
     recorder: Option<Arc<Recorder>>,
+    audit_sink: Option<Arc<dyn ToolAuditSink>>,
 }
 
 impl McpGateway {
@@ -104,12 +303,19 @@ impl McpGateway {
             tenant: tenant.into(),
             redactor: Redactor::new(),
             recorder: None,
+            audit_sink: None,
         }
     }
 
     /// Attach a bounded, redacting recorder for tool-call telemetry.
     pub fn with_recorder(mut self, recorder: Arc<Recorder>) -> Self {
         self.recorder = Some(recorder);
+        self
+    }
+
+    /// Attach a durable tool-invocation audit sink.
+    pub fn with_audit_sink(mut self, sink: Arc<dyn ToolAuditSink>) -> Self {
+        self.audit_sink = Some(sink);
         self
     }
 
@@ -146,6 +352,30 @@ impl McpGateway {
         };
         if let Some(tool) = tool_name {
             self.record_tool(&tool, &response, started);
+            if let Some(sink) = &self.audit_sink {
+                let audit = ToolAudit {
+                    tool: tool.clone(),
+                    tenant: self.tenant.clone(),
+                    duration_ms: now_unix_ms().saturating_sub(started),
+                    outcome: if response.get("error").is_some() {
+                        "error"
+                    } else {
+                        "ok"
+                    },
+                    result_code: response
+                        .get("error")
+                        .and_then(|error| error.get("message"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("tool_ok")
+                        .chars()
+                        .take(128)
+                        .collect(),
+                    recorded_at_unix_ms: now_unix_ms(),
+                };
+                if let Err(error) = sink.record(&audit) {
+                    return error_response(&id, &McpError::Audit(error)).to_string();
+                }
+            }
         }
         response.to_string()
     }
@@ -1393,5 +1623,140 @@ mod tests {
         )
         .expect("missing");
         assert!(missing.get("error").is_some());
+    }
+
+    #[derive(Default)]
+    struct RecordingSink {
+        records: Mutex<Vec<ToolAudit>>,
+        fail: bool,
+    }
+
+    impl ToolAuditSink for RecordingSink {
+        fn record(&self, audit: &ToolAudit) -> Result<(), String> {
+            if self.fail {
+                return Err("audit_down".to_owned());
+            }
+            self.records.lock().expect("records").push(audit.clone());
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn tool_invocations_are_audited_without_arguments_or_results() {
+        let dir = TempDir::new();
+        let sink = Arc::new(RecordingSink::default());
+        let gateway = start_gateway(&dir, false)
+            .await
+            .with_audit_sink(sink.clone());
+        gateway
+            .handle_line(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#)
+            .await;
+
+        gateway
+            .handle_line(&tool_call(
+                "services.list",
+                json!({"tenant_id": "tenant-a"}),
+            ))
+            .await;
+        gateway
+            .handle_line(&tool_call("services.not-a-tool", json!({})))
+            .await;
+
+        let records = sink.records.lock().expect("records");
+        assert_eq!(records.len(), 2);
+        assert_eq!(records[0].tool, "services.list");
+        assert_eq!(records[0].tenant, "tenant-a");
+        assert_eq!(records[0].outcome, "ok");
+        assert_eq!(records[0].result_code, "tool_ok");
+        assert_eq!(records[1].tool, "services.not-a-tool");
+        assert_eq!(records[1].outcome, "error");
+        assert!(records[1].result_code.starts_with("mcp_unknown_tool"));
+        // The audit type has no argument or result fields at all.
+        let debug = format!("{:?}", records[0]);
+        assert!(!debug.contains("tenant_id"));
+        assert!(!debug.contains("unit:worker"));
+    }
+
+    #[tokio::test]
+    async fn an_audit_failure_fails_the_tool_call_instead_of_dropping_it() {
+        let dir = TempDir::new();
+        let sink = Arc::new(RecordingSink {
+            records: Mutex::new(Vec::new()),
+            fail: true,
+        });
+        let gateway = start_gateway(&dir, false).await.with_audit_sink(sink);
+        let response: Value = serde_json::from_str(
+            &gateway
+                .handle_line(&tool_call("services.list", json!({})))
+                .await,
+        )
+        .expect("json");
+        assert_eq!(response["error"]["message"], "mcp_audit_failed");
+        assert!(response.get("result").is_none());
+    }
+
+    #[test]
+    fn the_file_audit_sink_chains_and_detects_tampering() {
+        let path = std::env::temp_dir().join(format!(
+            "agent-mcp-audit-{}-{}",
+            std::process::id(),
+            now_unix_ms()
+        ));
+        let entry = |tool: &str, at: u64| ToolAudit {
+            tool: tool.to_owned(),
+            tenant: "tenant-a".to_owned(),
+            duration_ms: 3,
+            outcome: "ok",
+            result_code: "tool_ok".to_owned(),
+            recorded_at_unix_ms: at,
+        };
+        {
+            let sink = FileToolAuditSink::open(&path).expect("sink");
+            for index in 0..3 {
+                sink.record(&entry(&format!("services.list-{index}"), 1_000 + index))
+                    .expect("record");
+            }
+            assert_eq!(sink.record_count(), 3);
+        }
+        assert_eq!(
+            FileToolAuditSink::open(&path)
+                .expect("reopen")
+                .record_count(),
+            3
+        );
+        let original = std::fs::read_to_string(&path).expect("audit");
+        let lines: Vec<&str> = original.lines().collect();
+
+        let mut edited: Value = serde_json::from_str(lines[1]).expect("json");
+        edited["outcome"] = json!("error");
+        std::fs::write(&path, format!("{}\n{}\n{}\n", lines[0], edited, lines[2])).expect("write");
+        assert!(FileToolAuditSink::open(&path).is_err());
+
+        std::fs::write(&path, format!("{}\n{}\n", lines[0], lines[2])).expect("write");
+        assert!(FileToolAuditSink::open(&path).is_err());
+
+        std::fs::write(&path, original).expect("restore");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn audit_records_are_bounded() {
+        let path = std::env::temp_dir().join(format!(
+            "agent-mcp-audit-bounded-{}-{}",
+            std::process::id(),
+            now_unix_ms()
+        ));
+        let sink = FileToolAuditSink::open(&path).expect("sink");
+        let oversized = ToolAudit {
+            tool: "x".repeat(129),
+            tenant: "tenant-a".to_owned(),
+            duration_ms: 1,
+            outcome: "ok",
+            result_code: "tool_ok".to_owned(),
+            recorded_at_unix_ms: 1,
+        };
+        assert!(sink.record(&oversized).is_err());
+        assert_eq!(sink.record_count(), 0);
+        let _ = std::fs::remove_file(&path);
     }
 }

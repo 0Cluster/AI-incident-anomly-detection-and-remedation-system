@@ -254,6 +254,7 @@ dependencies = [
  "agent-redaction",
  "agent-transport",
  "serde_json",
+ "sha2",
  "thiserror",
  "tokio",
  "tokio-stream",
