@@ -229,6 +229,10 @@ public final class Day3Resources implements AutoCloseable {
         }
     }
 
+    public Database database() {
+        return database;
+    }
+
     public RateLimiter rateLimiter() {
         return rateLimiter;
     }

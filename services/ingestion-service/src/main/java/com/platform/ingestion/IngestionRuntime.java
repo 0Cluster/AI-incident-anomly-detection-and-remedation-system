@@ -5,6 +5,10 @@ import com.platform.ingestion.api.HttpApi;
 import com.platform.ingestion.config.IngestionConfig;
 import com.platform.ingestion.config.JsonSupport;
 import com.platform.ingestion.consumer.ConsumerMetricsSnapshot;
+import com.platform.ingestion.incident.IncidentApi;
+import com.platform.ingestion.incident.IncidentService;
+import com.platform.ingestion.incident.IncidentStore;
+import com.platform.ingestion.incident.InMemoryIncidentStore;
 import com.platform.ingestion.lifecycle.IngestionLifecycle;
 import com.platform.ingestion.metrics.MetricsCollector;
 import com.platform.ingestion.persistence.IncidentCircuitBreakerSnapshot;
@@ -59,6 +63,7 @@ public final class IngestionRuntime {
     private final MetricsCollector metrics;
     private final EventWorkerPool workerPool;
     private final HttpApi httpApi;
+    private final IncidentApi incidentApi;
     private final AutoCloseable ownedResources;
     private final Supplier<IncidentCircuitBreakerSnapshot> incidentCircuitBreaker;
     private final Supplier<ConsumerMetricsSnapshot> consumerMetrics;
@@ -114,6 +119,19 @@ public final class IngestionRuntime {
             AutoCloseable ownedResources,
             Supplier<IncidentCircuitBreakerSnapshot> incidentCircuitBreaker,
             Supplier<ConsumerMetricsSnapshot> consumerMetrics) {
+        this(config, processor, rateLimiter, ownedResources, incidentCircuitBreaker,
+                consumerMetrics, new InMemoryIncidentStore());
+    }
+
+    /** Full wiring with an explicit durable or in-memory incident store. */
+    public IngestionRuntime(
+            IngestionConfig config,
+            EventProcessor processor,
+            RateLimiter rateLimiter,
+            AutoCloseable ownedResources,
+            Supplier<IncidentCircuitBreakerSnapshot> incidentCircuitBreaker,
+            Supplier<ConsumerMetricsSnapshot> consumerMetrics,
+            IncidentStore incidentStore) {
         this.config = Objects.requireNonNull(config, "config must not be null");
         Objects.requireNonNull(processor, "processor must not be null");
         this.ownedResources = ownedResources;
@@ -132,6 +150,8 @@ public final class IngestionRuntime {
         this.httpApi = new HttpApi(mapper, lifecycle, queue, validator, admission,
                 Objects.requireNonNull(rateLimiter, "rateLimiter must not be null"),
                 config, metrics, incidentCircuitBreaker, consumerMetrics);
+        this.incidentApi = new IncidentApi(mapper, new IncidentService(
+                Objects.requireNonNull(incidentStore, "incidentStore")));
     }
 
     public void start() {
@@ -152,6 +172,7 @@ public final class IngestionRuntime {
 
             newServer.setExecutor(newHttpExecutor);
             newServer.createContext("/", httpApi::handle);
+            newServer.createContext("/api/v1/incidents", incidentApi::handle);
             newServer.start();
 
             Thread hook = new Thread(this::shutdown, "ingestion-shutdown-hook");

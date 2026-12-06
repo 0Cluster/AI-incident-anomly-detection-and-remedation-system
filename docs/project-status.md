@@ -440,6 +440,18 @@ test) for the Python suite, and a single-node Kafka 3.9.0 KRaft broker gave
 2 passed for the Java outbox publisher and consumer tests. The containers were
 removed afterwards.
 
+#### Incident lifecycle API
+
+The ingestion service now exposes a tenant-scoped incident API:
+`POST /api/v1/incidents` (idempotent by dedupe key), `GET` list/detail with
+status filtering and bounded pagination, `POST /{id}/transition` with a typed
+target status, expected version, actor, and evidence reference, and
+`GET /{id}/timeline`. V3 adds tenant/severity/owner/dedupe/evidence columns and
+an `incident_events` table. Resolution requires evidence; invalid transitions
+and stale versions are rejected; timeline rows are written in the same
+transaction as the state change. Verified with in-memory HTTP tests and a real
+MySQL integration test.
+
 #### OCSP
 
 `agent-pki::ocsp` implements a bounded OCSP check: SHA-256 CertID request,

@@ -6,6 +6,8 @@ import com.platform.ingestion.config.IngestionConfig;
 import com.platform.ingestion.config.JsonSupport;
 import com.platform.ingestion.config.KafkaConfig;
 import com.platform.ingestion.config.KafkaConsumerConfig;
+import com.platform.ingestion.incident.InMemoryIncidentStore;
+import com.platform.ingestion.incident.JdbcIncidentStore;
 import com.platform.ingestion.worker.LoggingEventProcessor;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -55,7 +57,10 @@ public final class IngestionApp {
         IngestionRuntime runtime = new IngestionRuntime(
                 config, resources.eventProcessor(), resources.rateLimiter(), resources,
                 resources.incidentCircuitBreakerSnapshotSupplier(),
-                resources.consumerMetricsSupplier());
+                resources.consumerMetricsSupplier(),
+                resources.database() == null
+                        ? new InMemoryIncidentStore()
+                        : new JdbcIncidentStore(resources.database().dataSource()));
         try {
             runtime.start();
             runtime.await();

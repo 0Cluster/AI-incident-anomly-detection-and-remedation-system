@@ -110,12 +110,13 @@ tests that exist now, not documentation claims.
 
 - [x] Durable incident rows, optimistic version, epoch fencing, audit
 - [x] Resilience4j breaker around incident writes
-- [~] Incident `status` is a free string; no enforced lifecycle
-- [ ] Public incident API
-- [ ] Lifecycle OPEN/ACKNOWLEDGED/INVESTIGATING/MITIGATING/RESOLVED/ESCALATED/REOPENED
-- [ ] Associations with hosts, services, deployments, events
-- [ ] Evidence references, timeline, investigation/remediation history
-- [ ] Tenant-scoped incident queries
+- [x] Typed incident lifecycle enums and validated transitions
+      OPEN/ACKNOWLEDGED/INVESTIGATING/MITIGATING/ESCALATED/RESOLVED/REOPENED
+- [x] Tenant-scoped public incident API with idempotent creation, optimistic
+      concurrency, bounded pagination/filtering, evidence references, and a
+      bounded timeline; V3 migration and JDBC store tested against MySQL
+- [~] Associations with hosts, services, deployments, and events remain; the
+      incident API currently carries a service name and evidence reference
 
 ## D. AI investigation and RAG (Python)
 
