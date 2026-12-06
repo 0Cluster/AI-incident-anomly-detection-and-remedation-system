@@ -41,7 +41,7 @@ and Trino were last verified in earlier increments, not in the service increment
 |-------|-------|----------|
 | 1 Key custody | [x] local | `agent-keycustody` (file/memory/mock-PKCS#11), custody-backed `GrantIssuer` |
 | 2 Certificate lifecycle | [~] local | client CRL cache (pinned-CA verification, TTL, fail-closed/stale policy) and a jittered renewal scheduler with bounded backoff; ACME/EST, server CRL distribution, and TLS-verifier enforcement remain |
-| 3 Service data plane | [~] local | rich discovery/monitoring/health, metrics/health contracts, bounded control-store history, MCP metrics/health/anomalies, periodic reporting; MySQL V4, Prometheus sink, live AI bridge, acceptance fixture remain |
+| 3 Service data plane | [~] local | rich discovery/monitoring/health, metrics/health contracts, bounded control-store history, MCP metrics/health/anomalies, periodic reporting, bounded Prometheus sink/endpoint and control-store exposition; MySQL V4, live AI bridge, acceptance fixture remain |
 | 4 Flink job | [x] local | `ServiceAnomalyJob` + Kafka source/sink schemas + keyed state/cooldown + detector-state refactor; incident consumer and runtime rule table remain |
 | 5 OTel/Langfuse | [~] local | Python OTLP/HTTP + Langfuse batch adapters, redaction, retries, failure isolation, workflow-span export; Java/Rust OTel and compose profile remain |
 | 6 OIDC/JWT | [~] local | Rust `agent-authn` + control-API `OidcAuth`; Java operations `OidcAuthenticator` (RS256/ES256, bounded JWKS cache, stale-while-error); local issuer fixture and production IdP/session/CSRF remain |

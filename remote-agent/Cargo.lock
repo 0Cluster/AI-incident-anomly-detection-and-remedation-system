@@ -67,6 +67,7 @@ dependencies = [
  "agent-authorization",
  "agent-contracts",
  "agent-enrollment",
+ "agent-metrics",
  "agent-protocol",
  "getrandom 0.4.3",
  "libc",
@@ -227,6 +228,13 @@ dependencies = [
  "tokio",
  "tokio-stream",
  "tonic",
+]
+
+[[package]]
+name = "agent-metrics"
+version = "0.1.0"
+dependencies = [
+ "thiserror",
 ]
 
 [[package]]

@@ -298,6 +298,15 @@ endpoint).
 
 Details: [docs/ARCHITECTURE.md#ai-investigation-workflow](ARCHITECTURE.md#ai-investigation-workflow).
 
+#### Service metrics exposition
+
+`agent-metrics` adds a bounded latest-value sink (series, labels, age) and a
+minimal Prometheus HTTP endpoint (`GET /metrics`, `GET /healthz`) with fixed
+request/size limits and no keep-alive. `ControlStore::render_prometheus(tenant)`
+renders the latest sample per service instance as gauges, tenant-scoped. The
+endpoint is a reusable component; no deployment currently hosts it, and there is
+no remote-write adapter.
+
 #### Certificate lifecycle
 
 `agent-pki` can issue, rotate, revoke, and sign a CRL. A client-side `CrlCache`

@@ -26,6 +26,7 @@ use std::io::{self, BufRead, BufReader, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use agent_authorization::{Approval, ExecutionGrant};
+use agent_metrics::{BoundedMetricSink, MetricPoint};
 use agent_contracts::{ResultStatus, validate_capabilities, validate_error_code, validate_id};
 use agent_enrollment::{
     EnrollmentBinding, EnrollmentConsumer, EnrollmentError, EnrollmentIdentity, MAX_TTL_MS,
@@ -1394,6 +1395,55 @@ impl ControlStore {
 
     pub fn metric_sample_count(&self) -> usize {
         self.state.metrics.values().map(VecDeque::len).sum()
+    }
+
+    /// Render the latest metric sample per series as Prometheus text.
+    ///
+    /// Only the requested tenant is exposed. Series are already bounded by the
+    /// store; the sink adds a second cardinality and output bound.
+    pub fn render_prometheus(&self, tenant_id: &str) -> String {
+        let mut sink = BoundedMetricSink::new(MAX_METRIC_SERIES * 16, 0);
+        for ((tenant, service, instance), history) in &self.state.metrics {
+            if tenant != tenant_id {
+                continue;
+            }
+            let Some(sample) = history.back() else {
+                continue;
+            };
+            let mut labels = std::collections::BTreeMap::new();
+            labels.insert("service".to_owned(), service.clone());
+            labels.insert("instance".to_owned(), instance.clone());
+            labels.insert("pid".to_owned(), sample.pid.to_string());
+            let gauges: [(&str, Option<f64>); 10] = [
+                ("service_cpu_percent", sample.cpu_percent),
+                ("service_rss_kib", sample.rss_kib.map(|value| value as f64)),
+                ("service_threads", sample.threads.map(f64::from)),
+                ("service_fd_count", sample.fd_count.map(f64::from)),
+                ("service_uptime_ms", sample.uptime_ms.map(|value| value as f64)),
+                ("service_vsz_kib", sample.vsz_kib.map(|value| value as f64)),
+                ("service_io_read_bytes", sample.io_read_bytes.map(|value| value as f64)),
+                ("service_io_write_bytes", sample.io_write_bytes.map(|value| value as f64)),
+                (
+                    "service_pressure_cpu_some_avg10",
+                    sample.pressure.as_ref().and_then(|pressure| pressure.cpu_some_avg10),
+                ),
+                (
+                    "service_pressure_memory_some_avg10",
+                    sample.pressure.as_ref().and_then(|pressure| pressure.memory_some_avg10),
+                ),
+            ];
+            for (name, value) in gauges {
+                if let Some(value) = value {
+                    let _ = sink.record(MetricPoint::new(
+                        name,
+                        labels.clone(),
+                        value,
+                        sample.sampled_at_unix_ms,
+                    ));
+                }
+            }
+        }
+        sink.render_prometheus()
     }
 
     pub fn health_check_count(&self) -> usize {
@@ -4601,6 +4651,35 @@ mod tests {
             store.service_metrics("tenant-a", "unit:worker").len(),
             MAX_METRIC_HISTORY
         );
+    }
+
+    #[test]
+    fn prometheus_rendering_is_tenant_scoped_and_has_no_secrets() {
+        let dir = TempDir::new();
+        let mut store = ControlStore::open(dir.store_path()).expect("open");
+        seed(&mut store);
+        let mut second = metric_sample("unit:worker", "inst-2", NOW + 110);
+        second.cpu_percent = Some(9.5);
+        store
+            .record_service_metrics(
+                "tenant-a",
+                "host-1",
+                "agent-1",
+                NOW + 120,
+                vec![metric_sample("unit:worker", "inst-1", NOW + 100), second],
+            )
+            .expect("metrics");
+
+        let text = store.render_prometheus("tenant-a");
+        assert!(text.contains("# TYPE service_cpu_percent gauge"));
+        assert!(text.contains(
+            "service_cpu_percent{instance=\"inst-1\",pid=\"10\",service=\"unit:worker\"} 1.25"
+        ));
+        assert!(text.contains("service_pressure_cpu_some_avg10"));
+        assert!(text.contains("instance=\"inst-2\""));
+        assert!(text.contains("} 9.5"));
+        assert!(!text.contains("tenant-b"));
+        assert!(store.render_prometheus("tenant-b").is_empty());
     }
 
     #[test]
