@@ -316,7 +316,9 @@ server is stopped; `serve` accepts mTLS agent sessions and dispatches authorized
 jobs to the matching session. The full round trip (agent executes, result is
 durable, both processes exit cleanly) was verified locally over loopback for
 both `localhost` and IP SANs. Procedure: [docs/remote-agent-vps.md](remote-agent-vps.md).
-It has no Control API listener, database, or HA.
+It has no Control API listener, database, or HA. With `--metrics-bind` it also
+hosts the bounded Prometheus endpoint over the control store; the agent's
+discovered services and gauges were verified end-to-end locally.
 
 #### Privileged helper
 

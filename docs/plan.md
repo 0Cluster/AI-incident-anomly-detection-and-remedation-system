@@ -286,7 +286,9 @@ tests that exist now, not documentation claims.
 
 - [x] Bounded redacted Rust event recorder, counters, JSONL export
 - [x] JSON logger; Python span exporter with trace context
-- [~] Metrics exposed by AI `/metrics` and ingestion `/healthz` (in-process only)
+- [x] Prometheus exposition from the control store (`agent-metrics` sink and
+      endpoint), hosted by `ops-control --metrics-bind`; AI `/metrics` and
+      ingestion `/healthz` remain their own in-process views
 - [~] OTLP/HTTP export and Langfuse ingestion from the Python AI service
       (adapters tested against local stubs; no collector deployed)
 - [x] Local `observability`/`observability-metrics` Compose profiles (OTel

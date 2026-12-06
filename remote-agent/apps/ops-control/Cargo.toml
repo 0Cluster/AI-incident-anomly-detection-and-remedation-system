@@ -11,6 +11,7 @@ agent-authorization.workspace = true
 agent-control.workspace = true
 agent-dispatch.workspace = true
 agent-journal.workspace = true
+agent-metrics.workspace = true
 agent-pki.workspace = true
 agent-session.workspace = true
 agent-transport.workspace = true

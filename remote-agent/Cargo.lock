@@ -1271,6 +1271,7 @@ dependencies = [
  "agent-control",
  "agent-dispatch",
  "agent-journal",
+ "agent-metrics",
  "agent-pki",
  "agent-session",
  "agent-transport",

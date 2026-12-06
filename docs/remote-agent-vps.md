@@ -98,10 +98,12 @@ scp remote-agent/target/release/node-agent <user>@<kvm>:~/ops-agent/
 ## Run
 
 On the host (keep it running; `--wait-results` exits after the queued job is
-terminal):
+terminal). Add `--metrics-bind 127.0.0.1:9464` to expose the latest service
+metrics as Prometheus gauges (`GET /metrics`):
 
 ```sh
-./target/release/ops-control serve --dir ~/ops-control --wait-results --timeout-seconds 120
+./target/release/ops-control serve --dir ~/ops-control \
+  --wait-results --timeout-seconds 120 --metrics-bind 127.0.0.1:9464
 ```
 
 On the KVM instance:
