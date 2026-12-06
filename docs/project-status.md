@@ -448,6 +448,16 @@ fixture pins the exact deterministic indices, including the post-spike EWMA
 decay samples, so a change in detector logic is caught as a regression rather
 than silently changing incident evidence. No Kafka or Flink cluster is needed.
 
+#### Java-to-AI investigation boundary
+
+The operations facade can request an AI investigation through a bounded
+injectable HTTP adapter. Requests carry incident id, summary, and bounded
+evidence; credentials are read from the environment (`OPS_AI_INVESTIGATION_URL`
+and `OPS_AI_INVESTIGATION_TOKEN`) and never logged. Timeouts and response size
+are bounded; upstream errors and unavailability normalize to safe codes, and
+the AI result is returned as an inert body - it cannot approve or execute.
+The route is absent when the AI service is not configured.
+
 #### Durable investigation state
 
 The investigation endpoint stores a bounded result snapshot keyed by tenant,

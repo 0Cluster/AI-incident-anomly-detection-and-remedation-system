@@ -37,6 +37,9 @@ public final class OpsApp {
             Runtime.getRuntime().addShutdownHook(new Thread(tracing::close, "trace-shutdown"));
         }
         ServiceMetadataRepository metadata = metadataRepository(dataSource);
+        InvestigationClient investigations = InvestigationClient.fromEnvironment();
+        int rate = Integer.parseInt(System.getenv().getOrDefault("OPS_RATE_LIMIT_PER_MINUTE", "600"));
+        int burst = Integer.parseInt(System.getenv().getOrDefault("OPS_RATE_LIMIT_BURST", "60"));
         startRetention(metadata);
         OperatorSession sessions = sessions(mapper);
         HttpServer server =

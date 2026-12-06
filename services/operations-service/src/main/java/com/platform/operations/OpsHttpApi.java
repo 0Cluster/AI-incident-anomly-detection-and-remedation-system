@@ -50,6 +50,7 @@ public final class OpsHttpApi {
     private final OperatorSession sessions;
     private final TenantRateLimiter rateLimiter;
     private final OpsMetrics metrics;
+    private final InvestigationClient investigations;
 
     public OpsHttpApi(ObjectMapper mapper, OpsService service) {
         this(mapper, service, null, null, null, null);
@@ -96,6 +97,21 @@ public final class OpsHttpApi {
             OperatorSession sessions,
             TenantRateLimiter rateLimiter,
             OpsMetrics metrics) {
+        this(mapper, service, oidc, tracing, metadataRepository, sessions, rateLimiter, metrics,
+                null);
+    }
+
+    OpsHttpApi(
+            ObjectMapper mapper,
+            OpsService service,
+            OidcAuthenticator oidc,
+            Tracing tracing,
+            ServiceMetadataRepository metadataRepository,
+            OperatorSession sessions,
+            TenantRateLimiter rateLimiter,
+            OpsMetrics metrics,
+            InvestigationClient investigations) {
+        this.investigations = investigations;
         this.rateLimiter = rateLimiter;
         this.metrics = metrics;
         this.mapper = mapper;
@@ -235,6 +251,25 @@ public final class OpsHttpApi {
                     requireMethod(exchange, method, "GET");
                     send(exchange, 200, mapper.writeValueAsBytes(Map.of(
                             "status", "not_implemented", "playbooks", java.util.List.of())));
+                }
+                case "/api/v1/investigations" -> {
+                    requireMethod(exchange, method, "POST");
+                    if (investigations == null) {
+                        fail(exchange, 404, "ai_not_configured");
+                        return;
+                    }
+                    JsonNode body = readBody(exchange);
+                    String incidentId = text(body, "incident_id");
+                    String summary = text(body, "summary");
+                    String evidence = body.path("evidence").asText("");
+                    InvestigationClient.Result result = investigations.investigate(
+                            tenant, incidentId, summary, evidence);
+                    send(exchange, 200, mapper.writeValueAsBytes(Map.of(
+                            "incident_id", result.incidentId(),
+                            "status", result.statusValue(),
+                            "root_cause", result.rootCause(),
+                            "summary", result.summary(),
+                            "ai_body", result.body())));
                 }
                 case "/api/v1/audit" -> {
                     requireMethod(exchange, method, "GET");
