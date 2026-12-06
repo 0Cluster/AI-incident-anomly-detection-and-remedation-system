@@ -261,6 +261,20 @@ public final class OpsService {
         return updated;
     }
 
+    /** Persist one bounded AI investigation record. */
+    public void recordInvestigation(Model.InvestigationRecord investigation) {
+        repository.saveInvestigation(investigation);
+    }
+
+    public Model.InvestigationRecord investigation(String tenantId, String incidentId) {
+        return repository.investigation(tenantId, incidentId);
+    }
+
+    public List<Model.InvestigationRecord> investigations(
+            String tenantId, int limit, int offset) {
+        return repository.investigations(tenantId, limit, offset);
+    }
+
     public String digestFor(String tenantId, String jobId) {
         Job job = repository.job(tenantId, jobId);
         return job == null ? null : IntentDigest.of(job.request());

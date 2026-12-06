@@ -144,10 +144,11 @@ tests that exist now, not documentation claims.
 - [x] Persistent investigation state: bounded hash-chained JSONL store with
       idempotent replay by request fingerprint, tenant isolation, and read
       endpoints under /v1/operations/investigations
-- [x] Java-to-AI investigation boundary: a bounded injectable HTTP client
-      forwards incident evidence to the AI service with timeouts, redaction,
-      and normalized errors; the operations facade exposes
-      POST /api/v1/investigations when OPS_AI_INVESTIGATION_URL is configured
+- [x] Java-to-AI investigation boundary and record: a bounded injectable HTTP
+      client forwards incident evidence (validated evidence array) to the AI
+      service with timeouts, redaction, and normalized errors; results and
+      failures are stored per tenant/incident (V6) and exposed through
+      POST/GET /api/v1/investigations when OPS_AI_INVESTIGATION_URL is configured
 - [ ] Live hosted LLM/embedding verification (gateway implemented; an opt-in
       live smoke test exists but no credentials are available here, so live
       inference is unverified)

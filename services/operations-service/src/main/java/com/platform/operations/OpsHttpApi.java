@@ -253,6 +253,13 @@ public final class OpsHttpApi {
                             "status", "not_implemented", "playbooks", java.util.List.of())));
                 }
                 case "/api/v1/investigations" -> {
+                    if (method.equals("GET")) {
+                        Pagination page = Pagination.from(exchange);
+                        send(exchange, 200, mapper.writeValueAsBytes(page.page(
+                                service.investigations(tenant, page.limit(), page.offset()),
+                                "investigations")));
+                        return;
+                    }
                     requireMethod(exchange, method, "POST");
                     if (investigations == null) {
                         fail(exchange, 404, "ai_not_configured");
@@ -261,9 +268,33 @@ public final class OpsHttpApi {
                     JsonNode body = readBody(exchange);
                     String incidentId = text(body, "incident_id");
                     String summary = text(body, "summary");
-                    String evidence = body.path("evidence").asText("");
-                    InvestigationClient.Result result = investigations.investigate(
-                            tenant, incidentId, summary, evidence);
+                    JsonNode evidence = body.path("evidence");
+                    java.time.Instant now = java.time.Instant.now();
+                    InvestigationClient.Result result;
+                    try {
+                        result = investigations.investigate(tenant, incidentId, summary, evidence);
+                    } catch (InvestigationClient.InvestigationException error) {
+                        service.recordInvestigation(new Model.InvestigationRecord(
+                                tenant, incidentId, "FAILED", "unavailable",
+                                Map.of("error", error.code()), null, operator == null
+                                        ? "operator" : operator, now, java.time.Instant.now()));
+                        throw error;
+                    }
+                    Map<String, Object> storedSummary = new java.util.LinkedHashMap<>();
+                    storedSummary.put("status", result.statusValue());
+                    storedSummary.put("root_cause", result.rootCause());
+                    storedSummary.put("summary", result.summary());
+                    storedSummary.put("ai_body", result.body());
+                    service.recordInvestigation(new Model.InvestigationRecord(
+                            tenant,
+                            result.incidentId().isEmpty() ? incidentId : result.incidentId(),
+                            result.statusValue().isEmpty() ? "COMPLETED" : result.statusValue(),
+                            result.rootCause().isEmpty() ? "unknown" : result.rootCause(),
+                            storedSummary,
+                            result.traceId().isEmpty() ? null : result.traceId(),
+                            operator == null ? "operator" : operator,
+                            now,
+                            java.time.Instant.now()));
                     send(exchange, 200, mapper.writeValueAsBytes(Map.of(
                             "incident_id", result.incidentId(),
                             "status", result.statusValue(),
@@ -277,6 +308,18 @@ public final class OpsHttpApi {
                             Pagination.from(exchange).page(service.audit(tenant), "events")));
                 }
                 default -> {
+                    if (path.startsWith("/api/v1/investigations/")) {
+                        requireMethod(exchange, method, "GET");
+                        String incidentId = path.substring("/api/v1/investigations/".length());
+                        Model.InvestigationRecord record =
+                                service.investigation(tenant, incidentId);
+                        if (record == null) {
+                            fail(exchange, 404, "investigation_not_found");
+                            return;
+                        }
+                        send(exchange, 200, mapper.writeValueAsBytes(record));
+                        return;
+                    }
                     if (metadata == null || !metadata.route(exchange, path, method, tenant)) {
                         routeById(exchange, path, method, tenant, operator);
                     }

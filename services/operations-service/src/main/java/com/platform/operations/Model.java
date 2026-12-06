@@ -67,6 +67,36 @@ public final class Model {
     public record PolicyDecision(
             String decisionId, String effect, String riskClass, String policyVersion, String reasonCode) {}
 
+    public record InvestigationRecord(
+            String tenantId,
+            String incidentId,
+            String status,
+            String rootCause,
+            java.util.Map<String, Object> summary,
+            String traceId,
+            String requestedBy,
+            Instant createdAt,
+            Instant updatedAt) {
+        public static final int MAX_STATUS = 32;
+        public static final int MAX_ROOT_CAUSE = 32;
+
+        public InvestigationRecord {
+            if (tenantId == null || tenantId.isBlank() || tenantId.length() > 128
+                    || incidentId == null || incidentId.isBlank() || incidentId.length() > 128) {
+                throw new IllegalArgumentException("invalid investigation identity");
+            }
+            if (status == null || status.isBlank() || status.length() > MAX_STATUS
+                    || rootCause == null || rootCause.length() > MAX_ROOT_CAUSE
+                    || requestedBy == null || requestedBy.isBlank()
+                    || requestedBy.length() > 128) {
+                throw new IllegalArgumentException("invalid investigation field");
+            }
+            summary = java.util.Map.copyOf(summary);
+            java.util.Objects.requireNonNull(createdAt, "created_at");
+            java.util.Objects.requireNonNull(updatedAt, "updated_at");
+        }
+    }
+
     public record AuditEvent(
             long sequence, String tenantId, String type, String jobId, String detail, Instant at) {}
 }

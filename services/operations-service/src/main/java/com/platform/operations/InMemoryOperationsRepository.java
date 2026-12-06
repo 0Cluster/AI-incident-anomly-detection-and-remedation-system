@@ -86,6 +86,35 @@ public final class InMemoryOperationsRepository implements OperationsRepository 
         audit.addAll(events);
     }
 
+    private final java.util.Map<String, Model.InvestigationRecord> investigations =
+            new java.util.LinkedHashMap<>();
+
+    @Override
+    public synchronized void saveInvestigation(Model.InvestigationRecord investigation) {
+        investigations.put(
+                investigation.tenantId() + "\u001f" + investigation.incidentId(), investigation);
+        while (investigations.size() > 10_000) {
+            investigations.remove(investigations.keySet().iterator().next());
+        }
+    }
+
+    @Override
+    public synchronized Model.InvestigationRecord investigation(
+            String tenantId, String incidentId) {
+        return investigations.get(tenantId + "\u001f" + incidentId);
+    }
+
+    @Override
+    public synchronized java.util.List<Model.InvestigationRecord> investigations(
+            String tenantId, int limit, int offset) {
+        java.util.List<Model.InvestigationRecord> matches = investigations.values().stream()
+                .filter(record -> record.tenantId().equals(tenantId))
+                .toList();
+        int bounded = Math.max(1, Math.min(limit, 200));
+        int start = Math.max(0, Math.min(offset, matches.size()));
+        return matches.subList(start, Math.min(matches.size(), start + bounded));
+    }
+
     @Override
     public synchronized void revokeApproval(Approval approval, Job job, List<AuditEvent> events) {
         approvals.put(approval.approvalId(), approval);

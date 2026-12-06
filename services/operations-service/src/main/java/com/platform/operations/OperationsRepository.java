@@ -36,6 +36,14 @@ public interface OperationsRepository {
     /** Persist an approval decision and the resulting job state atomically. */
     void decideApproval(Approval approval, Job job, List<AuditEvent> events);
 
+    /** Insert or replace one bounded AI investigation record. */
+    void saveInvestigation(Model.InvestigationRecord investigation);
+
+    Model.InvestigationRecord investigation(String tenantId, String incidentId);
+
+    java.util.List<Model.InvestigationRecord> investigations(
+            String tenantId, int limit, int offset);
+
     /** Revoke an approved approval, cancel its job, and audit atomically. */
     void revokeApproval(Approval approval, Job job, List<AuditEvent> events);
 

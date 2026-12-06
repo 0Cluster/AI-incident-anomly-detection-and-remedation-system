@@ -261,6 +261,92 @@ public final class JdbcOperationsRepository implements OperationsRepository {
     }
 
     @Override
+    public void saveInvestigation(Model.InvestigationRecord investigation) {
+        execute(connection -> {
+            try (PreparedStatement statement = connection.prepareStatement(
+                    "INSERT INTO ai_investigations (tenant_id, incident_id, status, "
+                            + "root_cause, summary_json, trace_id, requested_by, created_at, "
+                            + "updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) "
+                            + "ON DUPLICATE KEY UPDATE status = VALUES(status), "
+                            + "root_cause = VALUES(root_cause), "
+                            + "summary_json = VALUES(summary_json), "
+                            + "trace_id = VALUES(trace_id), "
+                            + "updated_at = VALUES(updated_at)")) {
+                statement.setString(1, investigation.tenantId());
+                statement.setString(2, investigation.incidentId());
+                statement.setString(3, investigation.status());
+                statement.setString(4, investigation.rootCause());
+                statement.setString(5, mapper.writeValueAsString(investigation.summary()));
+                statement.setString(6, investigation.traceId());
+                statement.setString(7, investigation.requestedBy());
+                statement.setTimestamp(8, Timestamp.from(investigation.createdAt()));
+                statement.setTimestamp(9, Timestamp.from(investigation.updatedAt()));
+                statement.executeUpdate();
+            }
+            return null;
+        });
+    }
+
+    @Override
+    public Model.InvestigationRecord investigation(String tenantId, String incidentId) {
+        return query(connection -> {
+            try (PreparedStatement statement = connection.prepareStatement(
+                    "SELECT tenant_id, incident_id, status, root_cause, summary_json, "
+                            + "trace_id, requested_by, created_at, updated_at "
+                            + "FROM ai_investigations WHERE tenant_id = ? AND incident_id = ?")) {
+                statement.setString(1, tenantId);
+                statement.setString(2, incidentId);
+                try (ResultSet rows = statement.executeQuery()) {
+                    return rows.next() ? investigation(rows) : null;
+                }
+            }
+        });
+    }
+
+    @Override
+    public java.util.List<Model.InvestigationRecord> investigations(
+            String tenantId, int limit, int offset) {
+        return query(connection -> {
+            java.util.List<Model.InvestigationRecord> result = new java.util.ArrayList<>();
+            try (PreparedStatement statement = connection.prepareStatement(
+                    "SELECT tenant_id, incident_id, status, root_cause, summary_json, "
+                            + "trace_id, requested_by, created_at, updated_at "
+                            + "FROM ai_investigations WHERE tenant_id = ? "
+                            + "ORDER BY created_at DESC LIMIT ? OFFSET ?")) {
+                statement.setString(1, tenantId);
+                statement.setInt(2, Math.max(1, Math.min(limit, 200)));
+                statement.setInt(3, Math.max(0, Math.min(offset, 1_000_000)));
+                try (ResultSet rows = statement.executeQuery()) {
+                    while (rows.next()) {
+                        result.add(investigation(rows));
+                    }
+                }
+            }
+            return java.util.List.copyOf(result);
+        });
+    }
+
+    @SuppressWarnings("unchecked")
+    private Model.InvestigationRecord investigation(ResultSet rows) throws SQLException {
+        java.util.Map<String, Object> summary;
+        try {
+            summary = mapper.readValue(rows.getString("summary_json"), java.util.Map.class);
+        } catch (com.fasterxml.jackson.core.JsonProcessingException error) {
+            throw new SQLException("invalid investigation summary", error);
+        }
+        return new Model.InvestigationRecord(
+                rows.getString("tenant_id"),
+                rows.getString("incident_id"),
+                rows.getString("status"),
+                rows.getString("root_cause"),
+                summary,
+                rows.getString("trace_id"),
+                rows.getString("requested_by"),
+                rows.getTimestamp("created_at").toInstant(),
+                rows.getTimestamp("updated_at").toInstant());
+    }
+
+    @Override
     public void revokeApproval(Approval approval, Job job, List<AuditEvent> events) {
         execute(connection -> {
             try (PreparedStatement statement = connection.prepareStatement(

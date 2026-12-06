@@ -24,7 +24,11 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** Tests for the bounded Java-to-AI investigation boundary. */
 class InvestigationClientTest {
-    private final ObjectMapper mapper = new ObjectMapper().registerModule(new JavaTimeModule());
+    // Mirrors the production facade mapper: snake_case field names.
+    private final ObjectMapper mapper = new ObjectMapper()
+            .registerModule(new JavaTimeModule())
+            .setPropertyNamingStrategy(
+                    com.fasterxml.jackson.databind.PropertyNamingStrategies.SNAKE_CASE);
 
     private static final class Stub implements InvestigationClient.Transport {
         InvestigationClient.Result result;
@@ -57,7 +61,13 @@ class InvestigationClientTest {
         InvestigationClient client =
                 new InvestigationClient("http://127.0.0.1:9999/ai/", "secret-token", Duration.ofSeconds(3), stub);
         InvestigationClient.Result result = client.investigate(
-                "tenant-a", "inc-1", "memory growing", "disk 90%");
+                "tenant-a",
+                "inc-1",
+                "memory growing",
+                mapper.createArrayNode().add(
+                        mapper.createObjectNode()
+                                .put("statement", "disk 90%")
+                                .put("source", "metrics")));
         assertThat(result.status()).isEqualTo(200);
         assertThat(result.incidentId()).isEqualTo("inc-1");
         assertThat(result.rootCause()).isEqualTo("resource_saturation");
@@ -67,7 +77,9 @@ class InvestigationClientTest {
         JsonNode sent = mapper.readTree(stub.body);
         assertThat(sent.path("incident_id").asText()).isEqualTo("inc-1");
         assertThat(sent.path("summary").asText()).isEqualTo("memory growing");
-        assertThat(sent.path("evidence").asText()).isEqualTo("disk 90%");
+        assertThat(sent.path("evidence").isArray()).isTrue();
+        assertThat(sent.path("evidence").get(0).path("statement").asText())
+                .isEqualTo("disk 90%");
         assertThat(client.toString()).doesNotContain("secret-token");
     }
 
@@ -76,16 +88,29 @@ class InvestigationClientTest {
         Stub stub = new Stub();
         InvestigationClient client = new InvestigationClient(
                 "http://127.0.0.1:9999", "token", Duration.ofSeconds(1), stub);
-        assertThatThrownBy(() -> client.investigate("bad tenant", "inc-1", "x", ""))
+        assertThatThrownBy(() -> client.investigate(
+                "bad tenant", "inc-1", "x", mapper.createArrayNode()))
                 .isInstanceOf(IllegalArgumentException.class);
-        assertThatThrownBy(() -> client.investigate("tenant-a", "inc-1", "", ""))
+        assertThatThrownBy(() -> client.investigate(
+                "tenant-a", "inc-1", "", mapper.createArrayNode()))
                 .isInstanceOf(IllegalArgumentException.class);
-        assertThatThrownBy(() -> client.investigate("tenant-a", "inc-1", "x", "z".repeat(8_001)))
+        assertThatThrownBy(() -> client.investigate(
+                "tenant-a", "inc-1", "x", mapper.getNodeFactory().textNode("raw string")))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> client.investigate(
+                "tenant-a", "inc-1", "x", mapper.createArrayNode().add(
+                        mapper.createObjectNode().put("statement", "z".repeat(1_001)))))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> client.investigate(
+                "tenant-a", "inc-1", "x", mapper.createArrayNode().add(
+                        mapper.createObjectNode().put("statement", "ok")).add(
+                        mapper.createObjectNode())))
                 .isInstanceOf(IllegalArgumentException.class);
 
         stub.result = new InvestigationClient.Result(
                 503, "", "", "", "", "", Map.of("error", "ai_unavailable"));
-        assertThatThrownBy(() -> client.investigate("tenant-a", "inc-1", "x", ""))
+        assertThatThrownBy(() -> client.investigate(
+                "tenant-a", "inc-1", "x", mapper.createArrayNode()))
                 .isInstanceOf(InvestigationClient.InvestigationException.class)
                 .satisfies(error -> assertThat(
                                 ((InvestigationClient.InvestigationException) error).status())
@@ -137,7 +162,7 @@ class InvestigationClientTest {
             String payload = mapper.writeValueAsString(Map.of(
                     "incident_id", "inc-1",
                     "summary", "memory growing",
-                    "evidence", "disk 90%"));
+                    "evidence", List.of(Map.of("statement", "disk 90%"))));
             HttpRequest request = HttpRequest.newBuilder(URI.create(url))
                     .header("X-Tenant-Id", "tenant-a")
                     .header("Content-Type", "application/json")
@@ -150,6 +175,31 @@ class InvestigationClientTest {
             assertThat(body.path("incident_id").asText()).isEqualTo("inc-1");
             assertThat(body.path("root_cause").asText()).isEqualTo("resource_saturation");
             assertThat(tenants).containsExactly("tenant-a");
+
+            HttpResponse<String> listing = http.send(
+                    HttpRequest.newBuilder(URI.create(
+                                    "http://127.0.0.1:" + server.getAddress().getPort()
+                                            + "/api/v1/investigations"))
+                            .header("X-Tenant-Id", "tenant-a").GET().build(),
+                    HttpResponse.BodyHandlers.ofString());
+            assertThat(listing.statusCode()).isEqualTo(200);
+            JsonNode page = mapper.readTree(listing.body());
+            assertThat(page.path("investigations")).as(listing.body()).hasSize(1);
+            assertThat(page.path("investigations").get(0).path("incident_id").asText())
+                    .as(listing.body())
+                    .isEqualTo("inc-1");
+
+            HttpResponse<String> detail = http.send(
+                    HttpRequest.newBuilder(URI.create(
+                                    "http://127.0.0.1:" + server.getAddress().getPort()
+                                            + "/api/v1/investigations/inc-1"))
+                            .header("X-Tenant-Id", "tenant-a").GET().build(),
+                    HttpResponse.BodyHandlers.ofString());
+            assertThat(detail.statusCode()).isEqualTo(200);
+            assertThat(mapper.readTree(detail.body()).path("root_cause").asText())
+                    .isEqualTo("resource_saturation");
+            assertThat(mapper.readTree(detail.body()).path("requested_by").asText())
+                    .isEqualTo("operator");
         } finally {
             server.stop(0);
         }

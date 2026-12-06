@@ -470,7 +470,11 @@ evidence; credentials are read from the environment (`OPS_AI_INVESTIGATION_URL`
 and `OPS_AI_INVESTIGATION_TOKEN`) and never logged. Timeouts and response size
 are bounded; upstream errors and unavailability normalize to safe codes, and
 the AI result is returned as an inert body - it cannot approve or execute.
-The route is absent when the AI service is not configured.
+The route is absent when the AI service is not configured. Results (and safe
+failure records) are stored per tenant/incident in `ai_investigations` (V6) and
+served by `GET /api/v1/investigations` and `/{incident_id}` so the console and
+operators can see status, root-cause label, bounded AI body, trace id, and
+requester.
 
 #### Durable investigation state
 

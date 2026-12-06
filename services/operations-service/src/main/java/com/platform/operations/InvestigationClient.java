@@ -1,5 +1,6 @@
 package com.platform.operations;
 
+import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.datatype.jsr310.JavaTimeModule;
 
@@ -167,22 +168,42 @@ public final class InvestigationClient {
         return value == null ? "" : value.toString();
     }
 
+    public static final int MAX_EVIDENCE_ITEMS = 10;
+
     /** Request an investigation. Arguments are bounded and validated. */
-    public Result investigate(String tenantId, String incidentId, String summary, String evidence) {
+    public Result investigate(
+            String tenantId, String incidentId, String summary, JsonNode evidence) {
         validateId(tenantId, "tenant_id");
         validateId(incidentId, "incident_id");
         if (summary == null || summary.isBlank() || summary.length() > 2_000) {
             throw new IllegalArgumentException("summary_invalid");
         }
-        if (evidence == null || evidence.length() > 8_000) {
+        // The AI contract accepts a bounded array of evidence objects
+        // {statement, source?, confidence?}; never a raw string.
+        if (evidence == null || evidence.isMissingNode() || evidence.isNull()) {
+            evidence = mapper.createArrayNode();
+        }
+        if (!evidence.isArray() || evidence.size() > MAX_EVIDENCE_ITEMS) {
+            throw new IllegalArgumentException("evidence_invalid");
+        }
+        int evidenceChars = 0;
+        for (JsonNode item : evidence) {
+            if (!item.isObject()) {
+                throw new IllegalArgumentException("evidence_invalid");
+            }
+            String statement = item.path("statement").asText("");
+            if (statement.isBlank() || statement.length() > 1_000) {
+                throw new IllegalArgumentException("evidence_invalid");
+            }
+            evidenceChars += statement.length();
+        }
+        if (evidenceChars > 8_000) {
             throw new IllegalArgumentException("evidence_invalid");
         }
         Map<String, Object> payload = new LinkedHashMap<>();
         payload.put("incident_id", incidentId);
         payload.put("summary", summary);
-        if (!evidence.isBlank()) {
-            payload.put("evidence", evidence);
-        }
+        payload.put("evidence", evidence);
         byte[] body;
         try {
             body = mapper.writeValueAsBytes(payload);
