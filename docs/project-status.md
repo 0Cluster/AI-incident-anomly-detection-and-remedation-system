@@ -356,6 +356,14 @@ minimum refresh interval, and applies an explicit fail-closed or
 stale-within-limit policy. It is not yet wired into the rustls verifier, and
 there is no CRL distribution endpoint, ACME/EST client, or OCSP.
 
+`agent-certlifecycle::acme` adds a bounded ACME (RFC 8555) client: directory
+discovery, ES256 JWS with single-use nonces and one bad-nonce retry, account
+registration, orders, HTTP-01 key authorization, bounded authorization/order
+polling, CSR finalization, and a validated certificate download. It is tested
+against an in-process stub that verifies every JWS, enforces the protected
+`url`, consumes nonces, parses the CSR, and issues a real certificate. No public
+or production CA is contacted, and EST is not implemented.
+
 `agent-certlifecycle` adds a caller-driven renewal scheduler: it parses the
 leaf serial and expiry, computes a jittered renewal time, validates that a
 replacement has a new serial and a later expiry, keeps the old identity on

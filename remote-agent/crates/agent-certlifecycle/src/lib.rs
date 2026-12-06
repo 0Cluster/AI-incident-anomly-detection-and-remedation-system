@@ -10,6 +10,8 @@
 //! existing sessions are deliberately not dropped. The resume token is bound
 //! to the agent identity, not to the certificate.
 
+pub mod acme;
+
 use std::fmt;
 
 use rcgen::KeyPair;

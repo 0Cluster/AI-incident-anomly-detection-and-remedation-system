@@ -31,8 +31,12 @@ dependencies = [
 name = "agent-certlifecycle"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "pem",
  "rcgen",
+ "ring",
+ "serde_json",
+ "sha2",
  "thiserror",
  "time",
  "x509-parser",
