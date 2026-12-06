@@ -12,7 +12,11 @@ import org.flywaydb.core.Flyway;
 
 import javax.sql.DataSource;
 import java.time.Duration;
+import java.time.Instant;
 import java.util.Map;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
 
 /** Entry point for the local operations REST facade. */
 public final class OpsApp {
@@ -22,13 +26,19 @@ public final class OpsApp {
         int port = Integer.parseInt(System.getenv().getOrDefault("OPS_API_PORT", "7444"));
         ObjectMapper mapper = new ObjectMapper().registerModule(new JavaTimeModule())
                 .setPropertyNamingStrategy(PropertyNamingStrategies.SNAKE_CASE);
-        OpsService service = new OpsService(mapper, repository());
+        // One bounded pool shared by the operations and V4 metadata adapters.
+        DataSource dataSource = dataSource();
+        OperationsRepository operations = repository(dataSource);
+        OpsService service = new OpsService(mapper, operations);
         OidcAuthenticator oidc = OidcAuthenticator.fromEnvironment(mapper).orElse(null);
         Tracing tracing = tracing(mapper);
         if (tracing != null) {
             Runtime.getRuntime().addShutdownHook(new Thread(tracing::close, "trace-shutdown"));
         }
-        HttpServer server = new OpsHttpApi(mapper, service, oidc, tracing).createServer(port);
+        ServiceMetadataRepository metadata = metadataRepository(dataSource);
+        startRetention(metadata);
+        HttpServer server = new OpsHttpApi(mapper, service, oidc, tracing, metadata)
+                .createServer(port);
         server.start();
         System.out.println("operations-service listening on 127.0.0.1:" + port
                 + " otlp_configured=" + (tracing != null));
@@ -55,21 +65,57 @@ public final class OpsApp {
                 32));
     }
 
+    /** V4 metadata uses the same MySQL pool when configured, else memory. */
+    private static ServiceMetadataRepository metadataRepository(DataSource dataSource) {
+        return dataSource == null
+                ? new InMemoryServiceMetadataRepository()
+                : new JdbcServiceMetadataRepository(dataSource);
+    }
+
     /**
-     * Use MySQL when OPS_DB_URL is configured; otherwise the in-memory
-     * repository. The JDBC adapter runs Flyway V3 before serving.
+     * Bounded retention: every hour remove history older than seven days, at
+     * most a fixed number of rows per pass. The daemon thread never blocks JVM
+     * exit and a failure is logged once per pass, not retried in a loop.
      */
-    private static OperationsRepository repository() {
+    private static void startRetention(ServiceMetadataRepository repository) {
+        ScheduledExecutorService scheduler = Executors.newSingleThreadScheduledExecutor(runnable -> {
+            Thread thread = new Thread(runnable, "service-metadata-retention");
+            thread.setDaemon(true);
+            return thread;
+        });
+        scheduler.scheduleWithFixedDelay(() -> {
+            try {
+                repository.pruneHistory(
+                        Instant.now().minus(Duration.ofDays(7)),
+                        ServiceMetadataRepository.MAX_QUERY_LIMIT);
+            } catch (RuntimeException error) {
+                System.err.println("service metadata retention failed: "
+                        + error.getClass().getSimpleName());
+            }
+        }, 1, 60, TimeUnit.MINUTES);
+    }
+
+    private static DataSource dataSource() {
         String url = System.getenv("OPS_DB_URL");
         if (url == null || url.isBlank()) {
-            return new InMemoryOperationsRepository();
+            return null;
         }
         HikariConfig config = new HikariConfig();
         config.setJdbcUrl(url);
         config.setUsername(System.getenv("OPS_DB_USER"));
         config.setPassword(System.getenv("OPS_DB_PASSWORD"));
         config.setMaximumPoolSize(4);
-        DataSource dataSource = new HikariDataSource(config);
+        return new HikariDataSource(config);
+    }
+
+    /**
+     * Use MySQL when OPS_DB_URL is configured; otherwise the in-memory
+     * repository. The JDBC adapter runs all Flyway migrations before serving.
+     */
+    private static OperationsRepository repository(DataSource dataSource) {
+        if (dataSource == null) {
+            return new InMemoryOperationsRepository();
+        }
         Flyway.configure().dataSource(dataSource)
                 .locations("classpath:db/migration")
                 .load().migrate();

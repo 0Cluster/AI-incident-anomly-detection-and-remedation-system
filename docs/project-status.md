@@ -326,6 +326,18 @@ retryable statuses, attribute redaction, and failure isolation. Inbound
 response header. It is opt-in via `OPS_OTLP_ENDPOINT`; no collector is
 deployed, and there is no OpenTelemetry SDK auto-instrumentation.
 
+#### Service metadata (MySQL V4)
+
+`V4__create_service_observability.sql` adds `managed_services`,
+`service_instances`, `service_discovery_events`, `service_health_checks`,
+`service_anomaly_events`, `detection_rules`, and `service_detector_configs`.
+Raw high-frequency samples are deliberately not stored. `JdbcServiceMetadataRepository`
+provides tenant-scoped queries with explicit `LIMIT`s, per-tenant row bounds enforced
+after each insert, and a bounded `pruneHistory`. In-memory and JDBC adapters share the
+same contract tests; the JDBC tests ran against a local MySQL 8.0.40 container.
+REST routes under `/api/v1/services` and `/api/v1/detection` expose the metadata, and a
+daemon retention task prunes history older than seven days hourly.
+
 #### Service metrics exposition
 
 `agent-metrics` adds a bounded latest-value sink (series, labels, age) and a

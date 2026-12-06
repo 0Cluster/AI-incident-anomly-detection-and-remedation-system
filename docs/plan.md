@@ -41,7 +41,7 @@ and Trino were last verified in earlier increments, not in the service increment
 |-------|-------|----------|
 | 1 Key custody | [x] local | `agent-keycustody` (file/memory/mock-PKCS#11), custody-backed `GrantIssuer` |
 | 2 Certificate lifecycle | [~] local | client CRL cache (pinned-CA verification, TTL, fail-closed/stale policy) and a jittered renewal scheduler with bounded backoff; ACME/EST, server CRL distribution, and TLS-verifier enforcement remain |
-| 3 Service data plane | [~] local | rich discovery/monitoring/health, metrics/health contracts, bounded control-store history, MCP metrics/health/anomalies, periodic reporting, bounded Prometheus sink/endpoint and control-store exposition; MySQL V4, live AI bridge, acceptance fixture remain |
+| 3 Service data plane | [~] local | full Rust data plane, bounded Prometheus exposition, MySQL V4 metadata with JDBC adapter (verified against real MySQL), metadata REST routes and retention; live AI bridge and acceptance fixture remain |
 | 4 Flink job | [x] local | `ServiceAnomalyJob` + Kafka source/sink schemas + keyed state/cooldown + detector-state refactor; incident consumer and runtime rule table remain |
 | 5 OTel/Langfuse | [x] local | Python OTLP/HTTP + Langfuse adapters; Java OTLP exporter + traceparent; Rust OTLP exporter + W3C context; bounded Prometheus/OTel/Grafana Compose profiles (YAML-validated, not run here) |
 | 6 OIDC/JWT | [~] local | Rust `agent-authn` + control-API `OidcAuth`; Java operations `OidcAuthenticator` (RS256/ES256, bounded JWKS cache, stale-while-error); local issuer fixture and production IdP/session/CSRF remain |
@@ -253,7 +253,8 @@ tests that exist now, not documentation claims.
 - [ ] Full entity set in MySQL (tenants, hosts, agents, certificates,
       capabilities, token records, playbooks, job attempts, policy decisions,
       approvals, grants, audit)
-- [ ] Service inventory/anomaly tables (V4)
+- [x] Service inventory/anomaly tables (V4) with JDBC adapter, tenant-scoped
+      REST routes, and bounded retention (integration-tested against MySQL)
 - [ ] Object storage for large outputs; pagination; rate limits; retention
 - [ ] Rust control store migrated to MySQL (JSONL today)
 

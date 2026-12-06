@@ -37,21 +37,34 @@ public final class OpsHttpApi {
     private final OpsService service;
     private final OidcAuthenticator oidc;
     private final Tracing tracing;
+    private final ServiceMetadataApi metadata;
 
     public OpsHttpApi(ObjectMapper mapper, OpsService service) {
-        this(mapper, service, null, null);
+        this(mapper, service, null, null, null);
     }
 
     public OpsHttpApi(ObjectMapper mapper, OpsService service, OidcAuthenticator oidc) {
-        this(mapper, service, oidc, null);
+        this(mapper, service, oidc, null, null);
     }
 
     public OpsHttpApi(
             ObjectMapper mapper, OpsService service, OidcAuthenticator oidc, Tracing tracing) {
+        this(mapper, service, oidc, tracing, null);
+    }
+
+    public OpsHttpApi(
+            ObjectMapper mapper,
+            OpsService service,
+            OidcAuthenticator oidc,
+            Tracing tracing,
+            ServiceMetadataRepository metadataRepository) {
         this.mapper = mapper;
         this.service = service;
         this.oidc = oidc;
         this.tracing = tracing;
+        this.metadata = metadataRepository == null
+                ? null
+                : new ServiceMetadataApi(mapper, metadataRepository);
     }
 
     public HttpServer createServer(int port) throws IOException {
@@ -126,7 +139,11 @@ public final class OpsHttpApi {
                     requireMethod(exchange, method, "GET");
                     send(exchange, 200, mapper.writeValueAsBytes(Map.of("events", service.audit(tenant))));
                 }
-                default -> routeById(exchange, path, method, tenant, operator);
+                default -> {
+                    if (metadata == null || !metadata.route(exchange, path, method, tenant)) {
+                        routeById(exchange, path, method, tenant, operator);
+                    }
+                }
             }
         } catch (IllegalArgumentException error) {
             fail(exchange, 400, error.getMessage());
@@ -289,18 +306,18 @@ public final class OpsHttpApi {
         return value == null || value.isNull() ? 0 : value.asInt();
     }
 
-    private static void requireMethod(HttpExchange exchange, String actual, String expected) throws IOException {
+    static void requireMethod(HttpExchange exchange, String actual, String expected) throws IOException {
         if (!actual.equals(expected)) {
             fail(exchange, 405, "method_not_allowed");
         }
     }
 
-    private static void fail(HttpExchange exchange, int status, String code) throws IOException {
+    static void fail(HttpExchange exchange, int status, String code) throws IOException {
         byte[] body = ("{\"error\":\"" + code.replace("\"", "") + "\"}").getBytes(StandardCharsets.UTF_8);
         send(exchange, status, body);
     }
 
-    private static void send(HttpExchange exchange, int status, byte[] body) throws IOException {
+    static void send(HttpExchange exchange, int status, byte[] body) throws IOException {
         exchange.setAttribute("ops.http.status", status);
         exchange.getResponseHeaders().add("Content-Type", "application/json; charset=utf-8");
         exchange.sendResponseHeaders(status, body.length);
