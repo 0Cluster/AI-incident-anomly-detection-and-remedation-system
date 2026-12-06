@@ -43,7 +43,7 @@ and Trino were last verified in earlier increments, not in the service increment
 | 2 Certificate lifecycle | [ ] | next |
 | 3 Service data plane | [~] local | rich discovery/monitoring/health, metrics/health contracts, bounded control-store history, MCP metrics/health/anomalies, periodic reporting; MySQL V4, Prometheus sink, live AI bridge, acceptance fixture remain |
 | 4 Flink job | [x] local | `ServiceAnomalyJob` + Kafka source/sink schemas + keyed state/cooldown + detector-state refactor; incident consumer and runtime rule table remain |
-| 5 OTel/Langfuse | [ ] | local exporter exists |
+| 5 OTel/Langfuse | [~] local | Python OTLP/HTTP + Langfuse batch adapters, redaction, retries, failure isolation, workflow-span export; Java/Rust OTel and compose profile remain |
 | 6 OIDC/JWT | [ ] | |
 | 7 Real helper | [ ] | protocol/mock exists |
 | 8 Fleet harness | [ ] | |
@@ -136,8 +136,9 @@ tests that exist now, not documentation claims.
 
 - [x] Local bounded span/trace exporter, W3C trace context, redaction
 - [x] Workflow spans per state transition
-- [ ] Langfuse integration
-- [ ] OpenTelemetry SDK/OTLP export from Python
+- [x] Langfuse batch-ingestion adapter and OTLP/HTTP JSON exporter from Python
+      (opt-in, bounded, redacted, retried, failure-isolated)
+- [ ] OpenTelemetry SDK auto-instrumentation (Java/Rust/Python SDK)
 - [ ] Cross-service trace correlation (Java, Rust, Python)
 
 ## F. Remote agent and operations (Rust)
@@ -265,8 +266,9 @@ tests that exist now, not documentation claims.
 - [x] Bounded redacted Rust event recorder, counters, JSONL export
 - [x] JSON logger; Python span exporter with trace context
 - [~] Metrics exposed by AI `/metrics` and ingestion `/healthz` (in-process only)
-- [ ] OpenTelemetry SDK/collector and OTLP export
-- [ ] Langfuse
+- [~] OTLP/HTTP export and Langfuse ingestion from the Python AI service
+      (adapters tested against local stubs; no collector deployed)
+- [ ] OpenTelemetry SDK/collector and `observability` Compose profile
 - [ ] Cross-plane incident/job/agent trace correlation
 - [ ] Prometheus/Grafana stack and `observability` Compose profile
 - [ ] Agent connectivity, heartbeat latency, queue delay, approval latency,

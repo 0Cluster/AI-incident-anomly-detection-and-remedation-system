@@ -8,6 +8,7 @@ from the request body.
 
 from __future__ import annotations
 
+import json
 from datetime import date
 from typing import Literal
 from urllib.parse import urlsplit
@@ -122,6 +123,19 @@ class Settings(BaseSettings):
     price_version: str | None = Field(default=None, max_length=64)
     price_effective_date: date | None = None
 
+    # Telemetry export. Off by default: the local exporter keeps redacted spans
+    # in memory. Both network exporters are opt-in and failure-isolated.
+    otlp_endpoint: str | None = None
+    otlp_headers: SecretStr | None = None
+    otlp_service_name: str = Field(default="ai-analyst", min_length=1, max_length=128)
+    telemetry_timeout_seconds: float = Field(default=2.0, gt=0, le=30)
+    telemetry_max_retries: int = Field(default=2, ge=0, le=5)
+    telemetry_max_batch: int = Field(default=256, ge=1, le=1024)
+    langfuse_enabled: bool = False
+    langfuse_host: str | None = None
+    langfuse_public_key: SecretStr | None = None
+    langfuse_secret_key: SecretStr | None = None
+
     @field_validator("auth_token")
     @classmethod
     def _token_is_not_trivial(cls, value: SecretStr | None) -> SecretStr | None:
@@ -129,7 +143,8 @@ class Settings(BaseSettings):
             raise ValueError("AI_ANALYST_AUTH_TOKEN must be at least 16 characters")
         return value
 
-    @field_validator("qdrant_url", "embedding_base_url", "llm_base_url")
+    @field_validator("qdrant_url", "embedding_base_url", "llm_base_url", "otlp_endpoint",
+                     "langfuse_host")
     @classmethod
     def _validate_url(cls, value: str | None) -> str | None:
         if value is None:
@@ -194,6 +209,24 @@ class Settings(BaseSettings):
         if self.provider_max_retries != 0:
             raise ValueError("provider retries are not implemented; keep the value at 0")
 
+        if self.langfuse_enabled and not (
+            self.langfuse_host
+            and self.langfuse_public_key
+            and self.langfuse_secret_key
+        ):
+            raise ValueError(
+                "AI_ANALYST_LANGFUSE_ENABLED requires AI_ANALYST_LANGFUSE_HOST, "
+                "AI_ANALYST_LANGFUSE_PUBLIC_KEY, and AI_ANALYST_LANGFUSE_SECRET_KEY"
+            )
+
+        if self.otlp_headers is not None:
+            try:
+                parsed = json.loads(self.otlp_headers.get_secret_value())
+            except (json.JSONDecodeError, TypeError) as exc:
+                raise ValueError("AI_ANALYST_OTLP_HEADERS must be a JSON object") from exc
+            if not isinstance(parsed, dict):
+                raise ValueError("AI_ANALYST_OTLP_HEADERS must be a JSON object")
+
         return self
 
     def redacted_summary(self) -> dict[str, object]:
@@ -220,8 +253,16 @@ class Settings(BaseSettings):
             "price_effective_date": (
                 self.price_effective_date.isoformat() if self.price_effective_date else None
             ),
+            "otlp_endpoint": _safe_url(self.otlp_endpoint),
+            "otlp_service_name": self.otlp_service_name,
+            "langfuse_enabled": self.langfuse_enabled,
+            "langfuse_host": _safe_url(self.langfuse_host),
             "auth_configured": self.auth_token is not None,
             "llm_key_configured": self.llm_api_key is not None,
             "embedding_key_configured": self.embedding_api_key is not None,
             "qdrant_key_configured": self.qdrant_api_key is not None,
+            "otlp_headers_configured": self.otlp_headers is not None,
+            "langfuse_keys_configured": (
+                self.langfuse_public_key is not None and self.langfuse_secret_key is not None
+            ),
         }

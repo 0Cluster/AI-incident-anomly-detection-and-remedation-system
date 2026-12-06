@@ -23,6 +23,7 @@ from ai_analyst.errors import (
     QuotaExceeded,
     RetrievalUnavailable,
 )
+from ai_analyst.exporters import CompositeExporter, build_exporters
 from ai_analyst.middleware import BodySizeLimitMiddleware, RequestIdMiddleware
 from ai_analyst.models import AuthContext, IncidentAnalysisRequest
 from ai_analyst.operations_api import InvestigationRequest, run_investigation
@@ -33,6 +34,7 @@ from ai_analyst.retrieval import RunbookRetriever
 from ai_analyst.service import AnalysisService
 from ai_analyst.sse import SSE_HEADERS
 from ai_analyst.telemetry import Metrics, configure_logging
+from ai_analyst.tracing import LocalExporter, WorkflowTracer
 
 logger = logging.getLogger(__name__)
 
@@ -83,6 +85,7 @@ def create_app(
     app.state.metrics = metrics or Metrics()
     app.state.service = None
     app.state.quota = None
+    app.state.trace_exporters = build_exporters(settings)
     app.state.owned_closers = []
 
     if provider is not None and retriever is not None:
@@ -131,12 +134,26 @@ def create_app(
         summary="Run the explicit investigation workflow with fixture ports",
     )
     async def investigate_operations(
+        request: Request,
         body: InvestigationRequest,
         auth: Annotated[AuthContext, Depends(get_auth_context)],
     ) -> dict[str, object]:
         # Deterministic fixture ports only: no hosted LLM, no live MCP gateway,
         # no signing authority. The response labels this explicitly.
-        return run_investigation(auth, body)
+        exporters: list[object] = request.app.state.trace_exporters
+        exporter = LocalExporter(
+            capacity=256,
+            sink=CompositeExporter(exporters) if exporters else None,
+        )
+        result = run_investigation(auth, body, tracer=WorkflowTracer(exporter))
+        # Network export is blocking and failure-isolated; keep it off the loop.
+        await asyncio.to_thread(exporter.export_jsonl)
+        result["telemetry"] = {
+            "exporters": len(exporters),
+            "spans": len(exporter.spans),
+            "dropped": exporter.dropped,
+        }
+        return result
 
     @app.post(
         "/v1/incidents/analyze",
@@ -307,4 +324,9 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
                 await closer()
             except Exception:  # noqa: BLE001 - shutdown is best effort
                 logger.exception("resource close failed", extra={"event": "shutdown_error"})
+        for exporter in app.state.trace_exporters:
+            try:
+                exporter.close()
+            except Exception:  # noqa: BLE001 - shutdown is best effort
+                logger.warning("trace exporter close failed")
         logger.info("ai analyst stopped", extra={"event": "shutdown"})

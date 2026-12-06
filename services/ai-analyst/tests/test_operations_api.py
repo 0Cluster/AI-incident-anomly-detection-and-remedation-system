@@ -151,3 +151,37 @@ def test_service_evidence_reaches_the_workflow_as_untrusted_data(
     event = next(item for item in data["trace"] if item["code"] == "service_evidence")
     assert event["data"]["trusted"] is False
     assert event["data"]["count"] == 1
+
+
+def test_investigation_emits_redacted_spans_to_configured_exporters(
+    app_bundle: tuple[TestClient, Any, Any, Any], auth_headers: dict[str, str]
+) -> None:
+    client, _, _, _ = app_bundle
+
+    class RecordingExporter:
+        def __init__(self) -> None:
+            self.batches: list[list[Any]] = []
+
+        def export(self, spans: list[Any]) -> None:
+            self.batches.append(list(spans))
+
+        def close(self) -> None:
+            pass
+
+    recorder = RecordingExporter()
+    client.app.state.trace_exporters = [recorder]
+
+    response = post(client, auth_headers, body())
+    assert response.status_code == 200, response.text
+    data = response.json()
+    assert data["telemetry"]["exporters"] == 1
+    assert data["telemetry"]["spans"] > 0
+    assert data["telemetry"]["dropped"] == 0
+
+    assert len(recorder.batches) == 1
+    spans = recorder.batches[0]
+    assert spans
+    for span in spans:
+        assert span.context.trace_id and span.context.span_id and span.status == "ok"
+        assert "api_key" not in span.attributes
+        assert "authorization" not in span.attributes

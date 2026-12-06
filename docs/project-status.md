@@ -482,9 +482,13 @@ Implemented and tested:
 - deterministic 200-event synthetic load, ring bounds, exact counters, and
   oversized-input handling.
 
-Not implemented: OpenTelemetry/OTLP, Langfuse, durable logs, external
-exporters, distributed trace context, sampling, per-tenant telemetry isolation,
-benchmarks, crash injection, or long-running load tests.
+The AI analyst also has opt-in OTLP/HTTP and Langfuse ingestion adapters:
+bounded batches, redacted attributes, retry/backoff, per-export timeouts, and
+failure isolation. They are tested against local mock transports; no collector
+or Langfuse instance is deployed. Not implemented: OpenTelemetry SDK
+auto-instrumentation, a deployed collector/Langfuse, durable logs, sampling,
+per-tenant telemetry isolation, benchmarks, crash injection, or long-running
+load tests.
 
 Details: [docs/ARCHITECTURE.md#r4-observability](ARCHITECTURE.md#r4-observability).
 

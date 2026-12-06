@@ -14,6 +14,7 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from ai_analyst.models import AuthContext
+from ai_analyst.tracing import WorkflowTracer
 from ai_analyst.workflow import (
     ALLOWED_DIAGNOSTICS,
     Approval,
@@ -232,7 +233,11 @@ class _FixtureExecution:
         return "fixture verification: resource level returned to baseline" if self._verify else None
 
 
-def run_investigation(auth: AuthContext, request: InvestigationRequest) -> dict[str, object]:
+def run_investigation(
+    auth: AuthContext,
+    request: InvestigationRequest,
+    tracer: WorkflowTracer | None = None,
+) -> dict[str, object]:
     """Run the workflow with fixture ports and return a bounded JSON summary."""
 
     context = IncidentContext(
@@ -259,6 +264,7 @@ def run_investigation(auth: AuthContext, request: InvestigationRequest) -> dict[
         execution=_FixtureExecution(request.verify),
         planner=_RequestPlanner(request),
         services=_FixtureServices(request.services) if request.services else None,
+        tracer=tracer,
     )
     result = engine.run(context, evidence)
     return {
