@@ -39,10 +39,10 @@ use agent_control::{ControlJobState, ControlStore};
 use agent_control_api::{ApiAuth, v1};
 use agent_dispatch::DispatchOutcome;
 use agent_journal::Journal;
-use agent_metrics::{MetricsHttpServer, MetricsSource};
+use agent_metrics::MetricsHttpServer;
 use agent_pki::{CertificateAuthority, CertificateStore, CertificateUse};
 use agent_transport::{TransportService, now_unix_ms, server, server_tls_config};
-use ops_control::StoreControlApi;
+use ops_control::{StoreControlApi, StoreMetrics};
 use serde::{Deserialize, Serialize};
 use tokio::net::TcpListener;
 use tokio_stream::wrappers::TcpListenerStream;
@@ -56,20 +56,6 @@ const POLICY_VERSION: u32 = 1;
 const GRANT_KEY_ID: &str = "grant-key-1";
 const DISPATCH_INTERVAL_MS: u64 = 500;
 const MAX_WAIT_SECONDS: u64 = 300;
-
-/// Prometheus exposition backed by the running control store, tenant-scoped.
-struct StoreMetrics {
-    transport: TransportService,
-    tenant_id: String,
-}
-
-impl MetricsSource for StoreMetrics {
-    fn render_prometheus(&self) -> String {
-        self.transport
-            .with_control_store_mut(|store| store.render_prometheus(&self.tenant_id))
-            .unwrap_or_default()
-    }
-}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct Config {
@@ -725,10 +711,10 @@ async fn serve(args: &[String]) -> Result<(), String> {
         Some(bind) => Some(
             MetricsHttpServer::start(
                 bind.parse().map_err(|_| "metrics_bind".to_owned())?,
-                std::sync::Arc::new(StoreMetrics {
-                    transport: transport.clone(),
-                    tenant_id: config.tenant_id.clone(),
-                }),
+                std::sync::Arc::new(StoreMetrics::new(
+                    transport.clone(),
+                    config.tenant_id.clone(),
+                )),
             )
             .map_err(|error| format!("metrics bind: {error}"))?,
         ),

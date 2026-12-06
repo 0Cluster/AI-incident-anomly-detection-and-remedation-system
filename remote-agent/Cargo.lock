@@ -1172,6 +1172,7 @@ dependencies = [
  "agent-protocol",
  "agent-runner",
  "agent-services",
+ "agent-session",
  "agent-transport",
  "rcgen",
  "serde_json",

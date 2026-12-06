@@ -6,6 +6,7 @@
 
 use agent_control::ControlStore;
 use agent_control_api::{AuthenticatedTenant, v1};
+use agent_metrics::MetricsSource;
 use agent_transport::{TransportService, now_unix_ms};
 
 /// Read-only ControlApi subset over the running transport's store.
@@ -227,5 +228,64 @@ impl v1::control_api_server::ControlApi for StoreControlApi {
         _request: tonic::Request<v1::CancelRequest>,
     ) -> Result<tonic::Response<v1::JobResponse>, tonic::Status> {
         Err(tonic::Status::unimplemented("read_only_subset"))
+    }
+}
+
+/// Prometheus exposition backed by the running control store and transport
+/// counters. Service gauges are tenant-scoped; counters are process-local.
+pub struct StoreMetrics {
+    transport: TransportService,
+    tenant_id: String,
+}
+
+impl StoreMetrics {
+    pub fn new(transport: TransportService, tenant_id: impl Into<String>) -> Self {
+        Self {
+            transport,
+            tenant_id: tenant_id.into(),
+        }
+    }
+}
+
+impl MetricsSource for StoreMetrics {
+    fn render_prometheus(&self) -> String {
+        let (mut output, pending) = self
+            .transport
+            .with_control_store_mut(|store| {
+                (
+                    store.render_prometheus(&self.tenant_id),
+                    store.pending_jobs(&self.tenant_id).len() as u64,
+                )
+            })
+            .unwrap_or_default();
+        let snapshot = self.transport.metrics_snapshot().unwrap_or_default();
+        let average = if snapshot.heartbeat_latency_samples == 0 {
+            0.0
+        } else {
+            snapshot.heartbeat_latency_ms_sum as f64 / snapshot.heartbeat_latency_samples as f64
+        };
+        output.push_str(&format!(
+            "# TYPE agent_sessions_connected gauge\nagent_sessions_connected {}\n\
+             # TYPE agent_jobs_pending gauge\nagent_jobs_pending {pending}\n\
+             # TYPE agent_sessions_opened_total counter\nagent_sessions_opened_total {}\n\
+             # TYPE agent_sessions_closed_total counter\nagent_sessions_closed_total {}\n\
+             # TYPE agent_heartbeats_total counter\nagent_heartbeats_total {}\n\
+             # TYPE agent_heartbeat_latency_ms_max gauge\nagent_heartbeat_latency_ms_max {}\n\
+             # TYPE agent_heartbeat_latency_ms_avg gauge\nagent_heartbeat_latency_ms_avg {average:.3}\n\
+             # TYPE agent_assignments_sent_total counter\nagent_assignments_sent_total {}\n\
+             # TYPE agent_results_accepted_total counter\nagent_results_accepted_total {}\n\
+             # TYPE agent_results_rejected_total counter\nagent_results_rejected_total {}\n\
+             # TYPE agent_dispatch_failures_total counter\nagent_dispatch_failures_total {}\n",
+            snapshot.sessions_connected,
+            snapshot.sessions_opened_total,
+            snapshot.sessions_closed_total,
+            snapshot.heartbeats_total,
+            snapshot.heartbeat_latency_ms_max,
+            snapshot.assignments_sent_total,
+            snapshot.results_accepted_total,
+            snapshot.results_rejected_total,
+            snapshot.dispatch_failures_total,
+        ));
+        output
     }
 }

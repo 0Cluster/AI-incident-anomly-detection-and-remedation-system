@@ -166,7 +166,12 @@ async fn serve_connects_executes_and_exits_after_one_result() {
 
     let journal = Journal::open(directory.join("journal.jsonl")).expect("journal");
     let service = TransportService::with_control_store(store, journal)
-        .require_authorization(GrantVerifier::new(trusted.clone()));
+        .require_authorization(GrantVerifier::new(trusted.clone()))
+        .with_session_config(agent_session::SessionConfig {
+            heartbeat_interval_ms: 100,
+            ..Default::default()
+        })
+        .expect("session config");
 
     let pki = TestPki::generate();
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
@@ -243,6 +248,9 @@ async fn serve_connects_executes_and_exits_after_one_result() {
         .expect("spawn node-agent");
 
     let session_id = wait_for_session(&service);
+    // The session heartbeat interval is 100 ms; let a few reach the server so
+    // its counter and latency sample are exercised.
+    std::thread::sleep(Duration::from_millis(300));
     let outcomes = service
         .dispatch_pending_authorized("tenant-a", &session_id, now + 1)
         .await
@@ -269,6 +277,14 @@ async fn serve_connects_executes_and_exits_after_one_result() {
         service.job_state("job-1").expect("journal"),
         Some(JobState::Succeeded)
     );
+    let metrics = service.metrics_snapshot().expect("metrics");
+    assert_eq!(metrics.results_accepted_total, 1);
+    assert_eq!(metrics.results_rejected_total, 0);
+    assert_eq!(metrics.assignments_sent_total, 1);
+    assert!(metrics.heartbeats_total >= 1);
+    assert!(metrics.heartbeat_latency_samples >= 1);
+    assert!(metrics.sessions_opened_total >= 1);
+    assert_eq!(metrics.dispatch_failures_total, 0);
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(!stdout.contains(&token), "token leaked to stdout");

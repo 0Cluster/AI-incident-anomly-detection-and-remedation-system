@@ -1,10 +1,11 @@
 //! The read-only ControlApi subset serves the MCP gateway from the same store
 //! the agent writes to, with the operator bearer token still enforced.
 
-use agent_control::{ControlStore, ManagedService, ManagedServiceInstance};
+use agent_control::{ControlStore, ManagedMetricSample, ManagedService, ManagedServiceInstance};
 use agent_control_api::{ApiAuth, v1};
 use agent_journal::Journal;
 use agent_mcp::McpGateway;
+use agent_metrics::MetricsSource;
 use agent_transport::TransportService;
 use ops_control::StoreControlApi;
 use serde_json::{Value, json};
@@ -61,6 +62,29 @@ fn seeded(path: &std::path::Path) -> ControlStore {
         )
         .expect("inventory");
     store
+        .record_service_metrics(
+            "tenant-a",
+            "host-1",
+            "agent-1",
+            2_100,
+            vec![ManagedMetricSample {
+                service_id: "unit:worker".to_owned(),
+                instance_id: "inst-1".to_owned(),
+                pid: 42,
+                sampled_at_unix_ms: 2_100,
+                cpu_percent: Some(1.5),
+                rss_kib: Some(2_048),
+                threads: Some(3),
+                fd_count: Some(7),
+                uptime_ms: Some(60_000),
+                vsz_kib: Some(4_096),
+                io_read_bytes: Some(10),
+                io_write_bytes: Some(20),
+                pressure: None,
+            }],
+        )
+        .expect("metrics");
+    store
 }
 
 #[tokio::test]
@@ -81,7 +105,8 @@ async fn mcp_service_and_host_tools_read_the_running_store() {
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let address = listener.local_addr().expect("address");
     let auth = ApiAuth::new([("tenant-a", TOKEN)]).expect("auth");
-    let api = v1::control_api_server::ControlApiServer::new(StoreControlApi::new(transport));
+    let api =
+        v1::control_api_server::ControlApiServer::new(StoreControlApi::new(transport.clone()));
     let intercepted = InterceptedService::new(api, auth);
     tokio::spawn(async move {
         let _ = tonic::transport::Server::builder()
@@ -151,6 +176,17 @@ async fn mcp_service_and_host_tools_read_the_running_store() {
         .expect("text");
     assert!(text.contains("host-1"), "{text}");
     assert!(text.contains("agent-1"), "{text}");
+
+    // Prometheus exposition combines tenant service gauges with transport
+    // counters and leaks nothing across tenants.
+    let metrics = ops_control::StoreMetrics::new(transport.clone(), "tenant-a").render_prometheus();
+    assert!(metrics.contains("agent_sessions_connected"));
+    assert!(metrics.contains("agent_jobs_pending 0"));
+    assert!(metrics.contains("service_rss_kib{"));
+    assert!(metrics.contains("agent_results_accepted_total 0"));
+    assert!(!metrics.contains("tenant-b"));
+    let other = ops_control::StoreMetrics::new(transport.clone(), "tenant-b").render_prometheus();
+    assert!(!other.contains("service_rss_kib{"));
 
     // Mutating RPCs are explicitly unavailable on this subset.
     let mut client = v1::control_api_client::ControlApiClient::new(

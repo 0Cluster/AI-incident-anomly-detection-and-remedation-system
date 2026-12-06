@@ -294,6 +294,68 @@ struct SessionHandle {
     sender: mpsc::Sender<Result<ServerMessage, Status>>,
 }
 
+/// Process-local transport counters exported through Prometheus.
+#[derive(Debug, Default)]
+pub struct TransportMetrics {
+    sessions_opened: std::sync::atomic::AtomicU64,
+    sessions_closed: std::sync::atomic::AtomicU64,
+    heartbeats: std::sync::atomic::AtomicU64,
+    heartbeat_latency_sum_ms: std::sync::atomic::AtomicU64,
+    heartbeat_latency_max_ms: std::sync::atomic::AtomicU64,
+    heartbeat_latency_samples: std::sync::atomic::AtomicU64,
+    assignments_sent: std::sync::atomic::AtomicU64,
+    results_accepted: std::sync::atomic::AtomicU64,
+    results_rejected: std::sync::atomic::AtomicU64,
+    dispatch_failures: std::sync::atomic::AtomicU64,
+}
+
+/// Point-in-time copy of [`TransportMetrics`] plus the connected gauge.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TransportMetricsSnapshot {
+    pub sessions_connected: u64,
+    pub sessions_opened_total: u64,
+    pub sessions_closed_total: u64,
+    pub heartbeats_total: u64,
+    pub heartbeat_latency_ms_sum: u64,
+    pub heartbeat_latency_ms_max: u64,
+    pub heartbeat_latency_samples: u64,
+    pub assignments_sent_total: u64,
+    pub results_accepted_total: u64,
+    pub results_rejected_total: u64,
+    pub dispatch_failures_total: u64,
+}
+
+impl TransportMetrics {
+    fn increment(counter: &std::sync::atomic::AtomicU64) {
+        counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn observe_latency(&self, latency_ms: u64) {
+        self.heartbeat_latency_sum_ms
+            .fetch_add(latency_ms, std::sync::atomic::Ordering::Relaxed);
+        self.heartbeat_latency_max_ms
+            .fetch_max(latency_ms, std::sync::atomic::Ordering::Relaxed);
+        Self::increment(&self.heartbeat_latency_samples);
+    }
+
+    fn snapshot(&self, sessions_connected: u64) -> TransportMetricsSnapshot {
+        use std::sync::atomic::Ordering::Relaxed;
+        TransportMetricsSnapshot {
+            sessions_connected,
+            sessions_opened_total: self.sessions_opened.load(Relaxed),
+            sessions_closed_total: self.sessions_closed.load(Relaxed),
+            heartbeats_total: self.heartbeats.load(Relaxed),
+            heartbeat_latency_ms_sum: self.heartbeat_latency_sum_ms.load(Relaxed),
+            heartbeat_latency_ms_max: self.heartbeat_latency_max_ms.load(Relaxed),
+            heartbeat_latency_samples: self.heartbeat_latency_samples.load(Relaxed),
+            assignments_sent_total: self.assignments_sent.load(Relaxed),
+            results_accepted_total: self.results_accepted.load(Relaxed),
+            results_rejected_total: self.results_rejected.load(Relaxed),
+            dispatch_failures_total: self.dispatch_failures.load(Relaxed),
+        }
+    }
+}
+
 struct Inner {
     authority: Mutex<EnrollmentSource>,
     journal: Mutex<Journal>,
@@ -302,6 +364,7 @@ struct Inner {
     dispatch_policy: Mutex<DispatchFailurePolicy>,
     certificate_authority: Mutex<Option<Arc<Mutex<CertificateAuthority>>>>,
     session_config: Mutex<SessionConfig>,
+    metrics: TransportMetrics,
 }
 
 /// Cloneable gRPC service and control-side handle.
@@ -332,6 +395,7 @@ impl TransportService {
                 dispatch_policy: Mutex::new(DispatchFailurePolicy::default()),
                 certificate_authority: Mutex::new(None),
                 session_config: Mutex::new(SessionConfig::default()),
+                metrics: TransportMetrics::default(),
             }),
         }
     }
@@ -431,6 +495,12 @@ impl TransportService {
             .lock()
             .map_err(|_| TransportError::Poisoned)?;
         Ok(journal.get(job_id).map(|record| record.state))
+    }
+
+    /// Process-local counters plus the connected-session gauge.
+    pub fn metrics_snapshot(&self) -> Result<TransportMetricsSnapshot, TransportError> {
+        let connected = self.connected_sessions()? as u64;
+        Ok(self.inner.metrics.snapshot(connected))
     }
 
     pub fn connected_sessions(&self) -> Result<usize, TransportError> {
@@ -574,6 +644,7 @@ impl TransportService {
                 .send(Ok(message))
                 .await
                 .map_err(|_| TransportError::SessionClosed(session_id.to_owned()))?;
+            TransportMetrics::increment(&self.inner.metrics.assignments_sent);
         }
         Ok(outcome)
     }
@@ -673,6 +744,7 @@ impl TransportService {
     }
 
     fn post_dispatch_failure(&self, tenant_id: &str, job_id: &str, now_ms: u64) -> DispatchOutcome {
+        TransportMetrics::increment(&self.inner.metrics.dispatch_failures);
         let policy = self
             .inner
             .dispatch_policy
@@ -889,6 +961,7 @@ impl TransportService {
                 if sessions.contains_key(&session_id) {
                     false
                 } else {
+                    TransportMetrics::increment(&self.inner.metrics.sessions_opened);
                     sessions.insert(
                         session_id.clone(),
                         SessionHandle {
@@ -957,6 +1030,15 @@ impl TransportService {
 
         match body {
             agent_message::Body::Heartbeat(heartbeat) => {
+                let now = now_unix_ms();
+                TransportMetrics::increment(&self.inner.metrics.heartbeats);
+                // Clock skew or a zero timestamp is not a latency sample; a
+                // future timestamp is clamped to zero rather than underflowing.
+                if heartbeat.sent_at_unix_ms > 0 {
+                    self.inner
+                        .metrics
+                        .observe_latency(now.saturating_sub(heartbeat.sent_at_unix_ms).min(60_000));
+                }
                 let result = {
                     let mut session = session.lock().ok()?;
                     session.heartbeat(&heartbeat, now_unix_ms())
@@ -1000,6 +1082,11 @@ impl TransportService {
                 // store so the control-plane lifecycle is not journal-only.
                 // A store failure is reported but cannot rewrite the agent's
                 // local result.
+                if outcome.is_ok() {
+                    TransportMetrics::increment(&self.inner.metrics.results_accepted);
+                } else {
+                    TransportMetrics::increment(&self.inner.metrics.results_rejected);
+                }
                 if outcome.is_ok()
                     && let Ok(mut authority) = self.inner.authority.lock()
                     && let EnrollmentSource::Durable(store) = &mut *authority
@@ -1233,8 +1320,10 @@ impl TransportService {
     }
 
     fn remove_session(&self, session_id: &str) {
-        if let Ok(mut sessions) = self.inner.sessions.lock() {
-            sessions.remove(session_id);
+        if let Ok(mut sessions) = self.inner.sessions.lock()
+            && sessions.remove(session_id).is_some()
+        {
+            TransportMetrics::increment(&self.inner.metrics.sessions_closed);
         }
     }
 }

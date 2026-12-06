@@ -21,6 +21,7 @@ tonic.workspace = true
 
 [dev-dependencies]
 agent-authorization.workspace = true
+agent-session.workspace = true
 agent-dispatch.workspace = true
 agent-control.workspace = true
 agent-enrollment.workspace = true
