@@ -410,6 +410,16 @@ failure, and backs off exponentially within bounds. It does not speak ACME or
 EST and does not install the certificate; a renewal takes effect on the next
 reconnect.
 
+#### Operations read API limits
+
+The operations facade paginates `jobs`, `approvals`, and `audit` with a
+default limit of 50, a maximum of 200, and a capped offset, returning
+`next_offset` and `total`. A per-tenant token bucket (600/min, burst 60 by
+default; `OPS_RATE_LIMIT_*`) returns 429 with `Retry-After`, with a bounded
+least-recently-used tenant table. `/metrics` exposes fixed-cardinality
+Prometheus counters (route/status class, in-flight requests, duration,
+rate-limited total) with no tenant or path labels.
+
 #### Operator console
 
 The operations facade serves a small single-page operator console from an

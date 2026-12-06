@@ -28,6 +28,15 @@ import java.util.Map;
 public final class OpsHttpApi {
     private static final Logger LOG = LoggerFactory.getLogger(OpsHttpApi.class);
     private static final int MAX_BODY_BYTES = 64 * 1024;
+
+    private static int intEnv(String name, int fallback) {
+        String value = System.getenv(name);
+        try {
+            return value == null || value.isBlank() ? fallback : Integer.parseInt(value.trim());
+        } catch (NumberFormatException error) {
+            return fallback;
+        }
+    }
     private static final Map<String, String[]> STATIC_ASSETS = Map.of(
             "/", new String[] {"web/index.html", "text/html; charset=utf-8"},
             "/index.html", new String[] {"web/index.html", "text/html; charset=utf-8"},
@@ -39,6 +48,8 @@ public final class OpsHttpApi {
     private final Tracing tracing;
     private final ServiceMetadataApi metadata;
     private final OperatorSession sessions;
+    private final TenantRateLimiter rateLimiter;
+    private final OpsMetrics metrics;
 
     public OpsHttpApi(ObjectMapper mapper, OpsService service) {
         this(mapper, service, null, null, null, null);
@@ -69,6 +80,24 @@ public final class OpsHttpApi {
             Tracing tracing,
             ServiceMetadataRepository metadataRepository,
             OperatorSession sessions) {
+        this(mapper, service, oidc, tracing, metadataRepository, sessions,
+                new TenantRateLimiter(new TenantRateLimiter.Config(
+                        intEnv("OPS_RATE_LIMIT_PER_MINUTE", 600),
+                        intEnv("OPS_RATE_LIMIT_BURST", 60))),
+                new OpsMetrics());
+    }
+
+    OpsHttpApi(
+            ObjectMapper mapper,
+            OpsService service,
+            OidcAuthenticator oidc,
+            Tracing tracing,
+            ServiceMetadataRepository metadataRepository,
+            OperatorSession sessions,
+            TenantRateLimiter rateLimiter,
+            OpsMetrics metrics) {
+        this.rateLimiter = rateLimiter;
+        this.metrics = metrics;
         this.mapper = mapper;
         this.service = service;
         this.oidc = oidc;
@@ -92,6 +121,10 @@ public final class OpsHttpApi {
     }
 
     public void handle(HttpExchange exchange) throws IOException {
+        String route = OpsMetrics.route(
+                exchange.getRequestURI().getPath(), exchange.getRequestMethod());
+        long startedNanos = System.nanoTime();
+        metrics.begin();
         Tracing.Span span = tracing == null
                 ? null
                 : tracing.start(
@@ -150,6 +183,14 @@ public final class OpsHttpApi {
                     return;
                 }
             }
+            TenantRateLimiter.Decision decision =
+                    rateLimiter.acquire(tenant, System.currentTimeMillis());
+            if (!decision.allowed()) {
+                exchange.getResponseHeaders().add(
+                        "Retry-After", Long.toString(decision.retryAfterSeconds()));
+                fail(exchange, 429, "rate_limited");
+                return;
+            }
             if (path.equals("/api/v1/session") && identity != null) {
                 requireMethod(exchange, method, "GET");
                 send(exchange, 200, mapper.writeValueAsBytes(Map.of(
@@ -172,7 +213,8 @@ public final class OpsHttpApi {
                 }
                 case "/api/v1/jobs" -> {
                     if (method.equals("GET")) {
-                        send(exchange, 200, mapper.writeValueAsBytes(Map.of("jobs", service.jobs(tenant))));
+                        send(exchange, 200, mapper.writeValueAsBytes(
+                                Pagination.from(exchange).page(service.jobs(tenant), "jobs")));
                     } else if (method.equals("POST")) {
                         submit(exchange, tenant);
                     } else {
@@ -181,7 +223,9 @@ public final class OpsHttpApi {
                 }
                 case "/api/v1/approvals" -> {
                     requireMethod(exchange, method, "GET");
-                    send(exchange, 200, mapper.writeValueAsBytes(Map.of("approvals", service.approvals(tenant))));
+                    send(exchange, 200, mapper.writeValueAsBytes(
+                            Pagination.from(exchange).page(
+                                    service.approvals(tenant), "approvals")));
                 }
                 case "/api/v1/policies" -> {
                     requireMethod(exchange, method, "GET");
@@ -194,7 +238,8 @@ public final class OpsHttpApi {
                 }
                 case "/api/v1/audit" -> {
                     requireMethod(exchange, method, "GET");
-                    send(exchange, 200, mapper.writeValueAsBytes(Map.of("events", service.audit(tenant))));
+                    send(exchange, 200, mapper.writeValueAsBytes(
+                            Pagination.from(exchange).page(service.audit(tenant), "events")));
                 }
                 default -> {
                     if (metadata == null || !metadata.route(exchange, path, method, tenant)) {
@@ -213,10 +258,12 @@ public final class OpsHttpApi {
             LOG.error("operations request failed", error);
             fail(exchange, 500, "internal_error");
         } finally {
+            Object status = exchange.getAttribute("ops.http.status");
+            int code = status instanceof Integer value ? value : 500;
             if (span != null) {
-                Object status = exchange.getAttribute("ops.http.status");
-                span.finish(status instanceof Integer value ? value : 500);
+                span.finish(code);
             }
+            metrics.end(route, code, System.nanoTime() - startedNanos);
         }
     }
 
@@ -273,7 +320,35 @@ public final class OpsHttpApi {
      * no traversal, no directory listing, and no arbitrary classpath reads.
      */
     private void staticAsset(HttpExchange exchange) throws IOException {
+        String route = OpsMetrics.route(
+                exchange.getRequestURI().getPath(), exchange.getRequestMethod());
+        long startedNanos = System.nanoTime();
+        metrics.begin();
+        try {
+            staticAssetInner(exchange);
+        } finally {
+            Object status = exchange.getAttribute("ops.http.status");
+            metrics.end(
+                    route,
+                    status instanceof Integer value ? value : 500,
+                    System.nanoTime() - startedNanos);
+        }
+    }
+
+    private void staticAssetInner(HttpExchange exchange) throws IOException {
+        if (exchange.getRequestURI().getPath().equals("/metrics")) {
+            byte[] body = metrics.renderPrometheus().getBytes(StandardCharsets.UTF_8);
+            exchange.setAttribute("ops.http.status", 200);
+            exchange.getResponseHeaders().add("Content-Type", "text/plain; version=0.0.4; charset=utf-8");
+            exchange.getResponseHeaders().add("Cache-Control", "no-store");
+            exchange.sendResponseHeaders(200, body.length);
+            try (var output = exchange.getResponseBody()) {
+                output.write(body);
+            }
+            return;
+        }
         if (!exchange.getRequestMethod().equals("GET")) {
+            exchange.setAttribute("ops.http.status", 405);
             exchange.getResponseHeaders().add("Allow", "GET");
             exchange.sendResponseHeaders(405, -1);
             exchange.close();
@@ -281,6 +356,7 @@ public final class OpsHttpApi {
         }
         String[] asset = STATIC_ASSETS.get(exchange.getRequestURI().getPath());
         if (asset == null) {
+            exchange.setAttribute("ops.http.status", 404);
             byte[] body = "not_found".getBytes(StandardCharsets.UTF_8);
             exchange.getResponseHeaders().add("Content-Type", "text/plain; charset=utf-8");
             exchange.sendResponseHeaders(404, body.length);
@@ -291,11 +367,13 @@ public final class OpsHttpApi {
         }
         try (InputStream input = OpsHttpApi.class.getClassLoader().getResourceAsStream(asset[0])) {
             if (input == null) {
+                exchange.setAttribute("ops.http.status", 404);
                 exchange.sendResponseHeaders(404, -1);
                 exchange.close();
                 return;
             }
             byte[] body = input.readAllBytes();
+            exchange.setAttribute("ops.http.status", 200);
             exchange.getResponseHeaders().add("Content-Type", asset[1]);
             exchange.getResponseHeaders().add("Cache-Control", "no-store");
             exchange.getResponseHeaders().add("X-Content-Type-Options", "nosniff");
@@ -356,6 +434,7 @@ public final class OpsHttpApi {
     }
 
     private static void redirect(HttpExchange exchange, String location) throws IOException {
+        exchange.setAttribute("ops.http.status", 302);
         exchange.getResponseHeaders().add("Location", location);
         exchange.getResponseHeaders().add("Cache-Control", "no-store");
         exchange.sendResponseHeaders(302, -1);

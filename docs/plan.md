@@ -263,7 +263,9 @@ tests that exist now, not documentation claims.
       approvals, grants, audit)
 - [x] Service inventory/anomaly tables (V4) with JDBC adapter, tenant-scoped
       REST routes, and bounded retention (integration-tested against MySQL)
-- [ ] Object storage for large outputs; pagination; rate limits; retention
+- [~] Object storage for large outputs and full retention policy remain;
+      bounded offset pagination, per-tenant rate limiting with 429/Retry-After,
+      and a Prometheus endpoint are implemented in the operations facade
 - [ ] Rust control store migrated to MySQL (JSONL today)
 
 ## L. Security and deployment
