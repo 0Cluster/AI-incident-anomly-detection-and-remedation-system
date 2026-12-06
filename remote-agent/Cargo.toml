@@ -20,6 +20,7 @@ members = [
   "crates/agent-observability",
   "crates/agent-pki",
   "crates/agent-keycustody",
+  "crates/agent-authn",
   "crates/agent-helper",
   "crates/agent-redaction",
   "crates/agent-transport",
@@ -53,6 +54,7 @@ agent-mcp = { path = "crates/agent-mcp" }
 agent-observability = { path = "crates/agent-observability" }
 agent-pki = { path = "crates/agent-pki" }
 agent-keycustody = { path = "crates/agent-keycustody" }
+agent-authn = { path = "crates/agent-authn" }
 agent-helper = { path = "crates/agent-helper" }
 agent-redaction = { path = "crates/agent-redaction" }
 agent-core = { path = "crates/agent-core" }

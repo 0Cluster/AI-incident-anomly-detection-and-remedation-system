@@ -44,7 +44,7 @@ and Trino were last verified in earlier increments, not in the service increment
 | 3 Service data plane | [~] local | rich discovery/monitoring/health, metrics/health contracts, bounded control-store history, MCP metrics/health/anomalies, periodic reporting; MySQL V4, Prometheus sink, live AI bridge, acceptance fixture remain |
 | 4 Flink job | [x] local | `ServiceAnomalyJob` + Kafka source/sink schemas + keyed state/cooldown + detector-state refactor; incident consumer and runtime rule table remain |
 | 5 OTel/Langfuse | [~] local | Python OTLP/HTTP + Langfuse batch adapters, redaction, retries, failure isolation, workflow-span export; Java/Rust OTel and compose profile remain |
-| 6 OIDC/JWT | [ ] | |
+| 6 OIDC/JWT | [~] local | Rust `agent-authn` verifier (RS256/ES256, JWKS TTL cache, rotation, stale-while-error, fail-closed) + control-API `OidcAuth`; Java OIDC filter, local issuer fixture, and production IdP remain |
 | 7 Real helper | [ ] | protocol/mock exists |
 | 8 Fleet harness | [ ] | |
 | 9 Frontend | [ ] | |
@@ -185,6 +185,10 @@ tests that exist now, not documentation claims.
 - [~] CA private-key custody: file/memory providers and a mock PKCS#11 token;
       real HSM and CA-key migration remain external
 - [ ] ACME/EST
+- [~] OIDC/JWT bearer verification in the Rust control API (`agent-authn`):
+      RS256/ES256, bounded JWKS cache with TTL/rotation/stale-while-error,
+      issuer/audience/exp/nbf validation; Java operations OIDC filter and a
+      production identity provider remain
 - [ ] Production identity provider and token rotation/revocation
 
 ## H. Policy, approval, and execution authorization

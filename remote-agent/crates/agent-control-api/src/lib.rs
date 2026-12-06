@@ -61,6 +61,10 @@ fn token_hash(token: &str) -> String {
     output
 }
 
+/// The full authenticated principal when an OIDC authenticator is used.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuthenticatedPrincipal(pub agent_authn::Principal);
+
 /// Bearer-token authentication for the control API.
 ///
 /// Only SHA-256 token hashes are retained. A token is bound to exactly one
@@ -135,6 +139,51 @@ impl Interceptor for ApiAuth {
         request
             .extensions_mut()
             .insert(AuthenticatedTenant(tenant.clone()));
+        Ok(request)
+    }
+}
+
+/// OIDC/JWT authentication for the control API.
+///
+/// The verifier owns the bounded JWKS cache; this interceptor only maps a
+/// verified principal into request extensions. Tenant consistency with the
+/// request body is still enforced by the handlers.
+#[derive(Clone)]
+pub struct OidcAuth {
+    verifier: Arc<agent_authn::OidcVerifier>,
+}
+
+impl OidcAuth {
+    pub fn new(verifier: Arc<agent_authn::OidcVerifier>) -> Self {
+        Self { verifier }
+    }
+}
+
+impl fmt::Debug for OidcAuth {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("OidcAuth")
+            .field("verifier", &"<redacted>")
+            .finish()
+    }
+}
+
+impl Interceptor for OidcAuth {
+    fn call(&mut self, mut request: Request<()>) -> Result<Request<()>, Status> {
+        let header = request
+            .metadata()
+            .get("authorization")
+            .and_then(|value| value.to_str().ok());
+        let principal = self
+            .verifier
+            .authenticate(header)
+            .map_err(|error| Status::unauthenticated(error.code()))?;
+        request
+            .extensions_mut()
+            .insert(AuthenticatedTenant(principal.tenant_id.clone()));
+        request
+            .extensions_mut()
+            .insert(AuthenticatedPrincipal(principal));
         Ok(request)
     }
 }
@@ -1598,5 +1647,40 @@ mod tests {
             other.expect_err("tenant mismatch").code(),
             tonic::Code::PermissionDenied
         );
+    }
+
+    #[test]
+    fn oidc_interceptor_maps_verification_failures_to_unauthenticated() {
+        struct NoFetch;
+
+        impl agent_authn::JwksFetcher for NoFetch {
+            fn fetch(&self, _uri: &str) -> Result<Vec<u8>, agent_authn::AuthError> {
+                Err(agent_authn::AuthError::JwksUnavailable)
+            }
+        }
+
+        let config = agent_authn::OidcConfig::new(
+            "https://issuer.test",
+            "control-api",
+            "https://issuer.test/.well-known/jwks.json",
+        )
+        .expect("config");
+        let verifier = Arc::new(agent_authn::OidcVerifier::new(
+            config,
+            Arc::new(NoFetch),
+        ));
+        let mut auth = OidcAuth::new(verifier);
+
+        let error = auth.call(Request::new(())).expect_err("missing token");
+        assert_eq!(error.code(), tonic::Code::Unauthenticated);
+        assert_eq!(error.message(), "token_required");
+
+        let mut request = Request::new(());
+        request
+            .metadata_mut()
+            .insert("authorization", "Bearer not-a-jwt".parse().unwrap());
+        let error = auth.call(request).expect_err("malformed token");
+        assert_eq!(error.code(), tonic::Code::Unauthenticated);
+        assert_eq!(error.message(), "token_malformed");
     }
 }

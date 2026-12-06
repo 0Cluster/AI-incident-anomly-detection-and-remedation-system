@@ -298,6 +298,17 @@ endpoint).
 
 Details: [docs/ARCHITECTURE.md#ai-investigation-workflow](ARCHITECTURE.md#ai-investigation-workflow).
 
+#### OIDC/JWT authentication
+
+The Rust control API can authenticate callers with OIDC/JWT bearer tokens via
+`agent-authn`: RS256/ES256 only, issuer/audience/exp/nbf validation with bounded
+leeway, a TTL JWKS cache with key-id rotation, a minimum refresh interval, and an
+explicit fail-closed (default) or stale-while-error policy. Tokens, keys, and
+config secrets are redacted from `Debug`. The hashed static-token `ApiAuth`
+remains available. The Java operations facade still uses its header test seam;
+a production identity provider, Java OIDC filter, and token revocation are not
+implemented.
+
 #### Service observability foundation
 
 Implemented and tested:
