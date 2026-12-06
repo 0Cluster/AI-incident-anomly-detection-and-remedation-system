@@ -5,8 +5,16 @@
 //! JSON Lines. Every field map passes through `agent-redaction` before it is
 //! stored, so an accidental secret in a code path cannot reach a log or trace.
 //!
-//! No external exporter, hosted backend, sampling policy, or distributed trace
-//! context is implemented.
+//! A bounded OTLP/HTTP JSON trace exporter and W3C trace context live in the
+//! `otlp` module. No hosted backend, sampling policy, or OpenTelemetry SDK is
+//! integrated.
+
+mod otlp;
+
+pub use otlp::{
+    ExportError, ExportStats, MAX_ATTRIBUTES, MAX_ATTRIBUTE_CHARS, MAX_ENDPOINT_CHARS,
+    MAX_NAME_CHARS, MAX_SPANS_PER_BATCH, OtlpHttpExporter, SpanRecord, SpanStatus, TraceContext,
+};
 
 use std::collections::{BTreeMap, VecDeque};
 use std::io::Write;

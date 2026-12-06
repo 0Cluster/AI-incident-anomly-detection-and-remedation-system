@@ -1,0 +1,33 @@
+# Local OTLP/HTTP collector for the "observability" Compose profile.
+# Resource-bounded: the memory limiter refuses data before the container limit.
+receivers:
+  otlp:
+    protocols:
+      http:
+        endpoint: 0.0.0.0:4318
+
+processors:
+  memory_limiter:
+    check_interval: 1s
+    limit_mib: 128
+    spike_limit_mib: 32
+  batch:
+    timeout: 5s
+    send_batch_size: 512
+    send_batch_max_size: 1024
+
+exporters:
+  # The debug exporter is the local default. A deployment replaces it with an
+  # otlphttp exporter for its own backend; no hosted backend is configured here.
+  debug:
+    verbosity: basic
+
+service:
+  telemetry:
+    metrics:
+      address: 0.0.0.0:8888
+  pipelines:
+    traces:
+      receivers: [otlp]
+      processors: [memory_limiter, batch]
+      exporters: [debug]

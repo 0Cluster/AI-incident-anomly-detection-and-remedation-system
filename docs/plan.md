@@ -43,7 +43,7 @@ and Trino were last verified in earlier increments, not in the service increment
 | 2 Certificate lifecycle | [~] local | client CRL cache (pinned-CA verification, TTL, fail-closed/stale policy) and a jittered renewal scheduler with bounded backoff; ACME/EST, server CRL distribution, and TLS-verifier enforcement remain |
 | 3 Service data plane | [~] local | rich discovery/monitoring/health, metrics/health contracts, bounded control-store history, MCP metrics/health/anomalies, periodic reporting, bounded Prometheus sink/endpoint and control-store exposition; MySQL V4, live AI bridge, acceptance fixture remain |
 | 4 Flink job | [x] local | `ServiceAnomalyJob` + Kafka source/sink schemas + keyed state/cooldown + detector-state refactor; incident consumer and runtime rule table remain |
-| 5 OTel/Langfuse | [~] local | Python OTLP/HTTP + Langfuse adapters; Java OTLP/HTTP trace exporter with W3C traceparent propagation, bounded queue, retries, redaction, failure isolation; Rust OTel and compose profile remain |
+| 5 OTel/Langfuse | [x] local | Python OTLP/HTTP + Langfuse adapters; Java OTLP exporter + traceparent; Rust OTLP exporter + W3C context; bounded Prometheus/OTel/Grafana Compose profiles (YAML-validated, not run here) |
 | 6 OIDC/JWT | [~] local | Rust `agent-authn` + control-API `OidcAuth`; Java operations `OidcAuthenticator` (RS256/ES256, bounded JWKS cache, stale-while-error); local issuer fixture and production IdP/session/CSRF remain |
 | 7 Real helper | [ ] | protocol/mock exists |
 | 8 Fleet harness | [x] local | `agent-fleet-tests`: 3 in-process agents with separate identities/enrollments/channels, denied-enrollment isolation, aborted-agent unknown-outcome reconciliation, no blind retry; frame-level fault proxy and control-plane restart remain |
@@ -279,10 +279,13 @@ tests that exist now, not documentation claims.
 - [~] Metrics exposed by AI `/metrics` and ingestion `/healthz` (in-process only)
 - [~] OTLP/HTTP export and Langfuse ingestion from the Python AI service
       (adapters tested against local stubs; no collector deployed)
-- [ ] OpenTelemetry SDK/collector and `observability` Compose profile
+- [x] Local `observability`/`observability-metrics` Compose profiles (OTel
+      collector, Prometheus, Grafana) with bounded resources; runtime not
+      exercised in this environment and no hosted backend is configured
 - [~] Trace correlation in the operations facade (trace id in spans and the
       response `traceparent`); cross-plane incident/job/agent correlation remains
-- [ ] Prometheus/Grafana stack and `observability` Compose profile
+- [x] Prometheus/Grafana Compose profile with provisioned datasource and
+      bounded retention (YAML-validated; images not run here)
 - [ ] Agent connectivity, heartbeat latency, queue delay, approval latency,
       verification-failure metrics
 

@@ -298,6 +298,15 @@ endpoint).
 
 Details: [docs/ARCHITECTURE.md#ai-investigation-workflow](ARCHITECTURE.md#ai-investigation-workflow).
 
+#### Rust trace export and observability profile
+
+`agent-observability` now has a bounded OTLP/HTTP JSON trace exporter (batch
+cap, retries, timeouts, redaction, failure isolation) and W3C trace-context
+parsing/child spans. `compose.yaml` adds optional `observability` (OTel
+collector) and `observability-metrics` (Prometheus + Grafana) profiles with
+memory/CPU caps and 256 MB Prometheus retention. The profiles are YAML-validated
+only; the container images were not run in this environment.
+
 #### Fleet harness
 
 `agent-fleet-tests` runs several real `AgentRunner` tasks against one

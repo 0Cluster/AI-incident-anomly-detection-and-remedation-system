@@ -6,6 +6,8 @@ license.workspace = true
 
 [dependencies]
 agent-redaction.workspace = true
+getrandom.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
+ureq = { version = "=2.12.1", default-features = false, features = ["tls"] }

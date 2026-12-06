@@ -323,6 +323,59 @@ services:
     mem_limit: 1536m
     cpus: 1.5
 
+  # Observability profiles are optional and resource-capped. The collector is
+  # local-only; Langfuse is not bundled because it requires its own database
+  # and clickhouse stack. Prometheus scrapes host services through
+  # host.containers.internal on Podman.
+  otel-collector:
+    image: otel/opentelemetry-collector-contrib:0.121.0
+    profiles: ["observability"]
+    container_name: capstone-otel-collector
+    restart: "no"
+    command: ["--config=/etc/otel/config.yaml"]
+    volumes:
+      - ./deploy/otel/config.yaml:/etc/otel/config.yaml:ro
+    ports:
+      - "127.0.0.1:4318:4318"
+    mem_limit: 256m
+    cpus: 0.5
+
+  prometheus:
+    image: prom/prometheus:v3.1.0
+    profiles: ["observability-metrics"]
+    container_name: capstone-prometheus
+    restart: "no"
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.retention.time=6h
+      - --storage.tsdb.retention.size=256MB
+    volumes:
+      - ./deploy/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - capstone-prometheus-data:/prometheus
+    ports:
+      - "127.0.0.1:9090:9090"
+    mem_limit: 256m
+    cpus: 0.5
+
+  grafana:
+    image: grafana/grafana:11.4.0
+    profiles: ["observability-metrics"]
+    container_name: capstone-grafana
+    restart: "no"
+    environment:
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Viewer
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:-local-only}
+    volumes:
+      - ./deploy/grafana/provisioning:/etc/grafana/provisioning:ro
+      - capstone-grafana-data:/var/lib/grafana
+    ports:
+      - "127.0.0.1:3000:3000"
+    depends_on:
+      - prometheus
+    mem_limit: 256m
+    cpus: 0.5
+
 volumes:
   capstone-mysql-data:
   capstone-kafka-data:
@@ -330,3 +383,5 @@ volumes:
   capstone-minio-data:
   capstone-iceberg-catalog:
   capstone-qdrant-data:
+  capstone-prometheus-data:
+  capstone-grafana-data:
