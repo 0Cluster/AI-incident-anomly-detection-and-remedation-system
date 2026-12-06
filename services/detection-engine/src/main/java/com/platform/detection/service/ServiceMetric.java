@@ -16,8 +16,9 @@ public record ServiceMetric(
         long observedAtUnixMs) {
 
     public static final java.util.Set<String> ALLOWED_METRICS = java.util.Set.of(
-            "cpu.percent", "memory.rss_kib", "threads", "fds", "uptime_ms", "http.latency_ms",
-            "http.error_ratio", "jvm.heap_used_kib", "gc.pause_ms");
+            "cpu.percent", "memory.rss_kib", "memory.vsz_kib", "threads", "fds", "uptime_ms",
+            "io.read_bytes", "io.write_bytes", "restarts", "http.latency_ms", "http.error_ratio",
+            "jvm.heap_used_kib", "gc.pause_ms");
 
     public ServiceMetric {
         requireText(tenantId, "tenantId");

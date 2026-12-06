@@ -326,6 +326,10 @@ Implemented and tested:
   filtering and redacted traces;
 - `ServiceAnomalyDetector` in the Flink module: EWMA + median/MAD, bounded window
   and series state, evidence-carrying anomaly events;
+- `ServiceAnomalyJob`: bounded Kafka `services.metrics.v1` source, keyed
+  per-series state with 24h TTL and emission cooldown, and
+  `services.anomalies.v1` sink. It is a detector only; incident creation is a
+  downstream idempotent consumer;
 - `agent-keycustody` adds file and in-memory key custody with `0700`/`0600`
   permissions, atomic writes, `flock` rotation, versioned metadata, revocation,
   and a mock PKCS#11 token; `GrantIssuer` can sign through a custody provider.

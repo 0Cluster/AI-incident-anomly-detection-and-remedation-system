@@ -42,7 +42,7 @@ and Trino were last verified in earlier increments, not in the service increment
 | 1 Key custody | [x] local | `agent-keycustody` (file/memory/mock-PKCS#11), custody-backed `GrantIssuer` |
 | 2 Certificate lifecycle | [ ] | next |
 | 3 Service data plane | [~] local | rich discovery/monitoring/health, metrics/health contracts, bounded control-store history, MCP metrics/health/anomalies, periodic reporting; MySQL V4, Prometheus sink, live AI bridge, acceptance fixture remain |
-| 4 Flink job | [ ] | detector exists |
+| 4 Flink job | [x] local | `ServiceAnomalyJob` + Kafka source/sink schemas + keyed state/cooldown + detector-state refactor; incident consumer and runtime rule table remain |
 | 5 OTel/Langfuse | [ ] | local exporter exists |
 | 6 OIDC/JWT | [ ] | |
 | 7 Real helper | [ ] | protocol/mock exists |
@@ -92,8 +92,10 @@ tests that exist now, not documentation claims.
 - [x] Iceberg append-only sink, checkpoint commits, Trino verification
 - [~] Service anomaly detector logic: EWMA + median/MAD, bounded window and LRU
       series state, evidence-carrying `ServiceAnomaly` in `detection-engine`
-- [ ] Service anomaly *job*: no Kafka metrics source, no `services.anomalies.v1`
-      sink, no incident creation, no correlation/trend/seasonality
+- [x] Service anomaly job: bounded Kafka metrics source, keyed detector state
+      with TTL and cooldown, `services.anomalies.v1` sink, local Flink test;
+      incident creation, correlation/trend/seasonality, and a runtime rule table
+      remain
 - [ ] Runtime-configurable rules with a durable rule table
 - [ ] Dedup scope documentation and evaluation dataset
 - [ ] High-cardinality label policy and retention
@@ -293,8 +295,9 @@ tests that exist now, not documentation claims.
 - [ ] **C. App observability:** OTel metrics/traces/logs and resource attributes
 - [x] **D. Health:** TCP, HTTP, HTTPS, DNS, timeout/interval, failure/recovery
       thresholds, and periodic reporting; DB/app probes remain
-- [~] **E. Flink engine:** EWMA + median/MAD detector logic only; no job,
-      baseline/trend/seasonality/correlation, durable events, incident wiring
+- [~] **E. Flink engine:** EWMA + median/MAD detector plus a keyed Flink job
+      and Kafka anomaly sink; baseline/trend/seasonality/correlation, durable
+      incident wiring, and runtime rules remain
 - [ ] **F. Time-series storage:** no backend or abstraction
 - [~] **G. AI:** untrusted `ServiceEvidencePort` + fixture endpoint; no live
       MCP/control-API client, no logs/traces/deployments/dependencies
