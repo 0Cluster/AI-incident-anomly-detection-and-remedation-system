@@ -67,6 +67,34 @@ class OpsHttpApiTest {
                 "proposer", proposer));
     }
 
+    private HttpResponse<String> staticRequest(String method, String path) throws Exception {
+        String root = base.substring(0, base.length() - "/api/v1".length());
+        HttpRequest request = HttpRequest.newBuilder(URI.create(root + path))
+                .method(method, HttpRequest.BodyPublishers.noBody()).build();
+        return client.send(request, HttpResponse.BodyHandlers.ofString());
+    }
+
+    @Test
+    void operatorConsoleAssetsAreAllowlistedAndHardened() throws Exception {
+        HttpResponse<String> index = staticRequest("GET", "/");
+        assertThat(index.statusCode()).isEqualTo(200);
+        assertThat(index.headers().firstValue("content-type").orElse(""))
+                .startsWith("text/html");
+        assertThat(index.headers().firstValue("content-security-policy").orElse(""))
+                .contains("frame-ancestors 'none'");
+        assertThat(index.body()).contains("Operations Console");
+
+        assertThat(staticRequest("GET", "/app.js").statusCode()).isEqualTo(200);
+        assertThat(staticRequest("GET", "/styles.css").statusCode()).isEqualTo(200);
+
+        // Exact allowlist: traversal and unknown assets are not served.
+        assertThat(staticRequest("GET", "/../pom.xml").statusCode()).isEqualTo(404);
+        assertThat(staticRequest("GET", "/web/index.html").statusCode()).isEqualTo(404);
+        assertThat(staticRequest("GET", "/missing.js").statusCode()).isEqualTo(404);
+
+        assertThat(staticRequest("POST", "/app.js").statusCode()).isEqualTo(405);
+    }
+
     @Test
     void operations_and_policies_are_versioned() throws Exception {
         JsonNode operations = mapper.readTree(request("GET", "/operations", "tenant-a", null, null).body());

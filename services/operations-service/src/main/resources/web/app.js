@@ -1,0 +1,258 @@
+"use strict";
+
+// Local operator console. It talks only to the same-origin /api/v1 facade.
+// Every server value is inserted with textContent, never innerHTML.
+
+const state = {
+  tenant: "tenant-a",
+  operator: "operator-1",
+  token: "",
+  view: "jobs",
+  timer: null,
+};
+
+const $ = (id) => document.getElementById(id);
+
+function headers(extra) {
+  const result = Object.assign({}, extra || {});
+  if (state.tenant) result["X-Tenant-Id"] = state.tenant;
+  if (state.operator) result["X-Operator-Id"] = state.operator;
+  if (state.token) result["Authorization"] = "Bearer " + state.token;
+  return result;
+}
+
+async function api(path, options) {
+  const settings = Object.assign({ headers: headers() }, options || {});
+  if (settings.body !== undefined && typeof settings.body !== "string") {
+    settings.body = JSON.stringify(settings.body);
+    settings.headers["Content-Type"] = "application/json";
+  }
+  const response = await fetch("/api/v1" + path, settings);
+  const text = await response.text();
+  let data = null;
+  try { data = text ? JSON.parse(text) : null; } catch (_) { data = text; }
+  if (!response.ok) {
+    const error = new Error((data && data.error) || "HTTP " + response.status);
+    error.status = response.status;
+    error.data = data;
+    throw error;
+  }
+  return data;
+}
+
+function setStatus(el, message, kind) {
+  el.textContent = message || "";
+  el.className = "status" + (kind ? " " + kind : "");
+}
+
+function cell(row, text, tag) {
+  const td = document.createElement(tag || "td");
+  td.textContent = text === undefined || text === null ? "" : String(text);
+  row.appendChild(td);
+  return td;
+}
+
+function button(label, className, onClick) {
+  const element = document.createElement("button");
+  element.textContent = label;
+  if (className) element.className = className;
+  element.addEventListener("click", onClick);
+  return element;
+}
+
+function shortId(value) {
+  return value ? String(value).slice(0, 12) : "";
+}
+
+async function loadJobs() {
+  const data = await api("/jobs");
+  const body = $("jobs-body");
+  body.replaceChildren();
+  for (const job of data.jobs || []) {
+    const row = document.createElement("tr");
+    cell(row, shortId(job.job_id)).title = job.job_id;
+    cell(row, job.request ? job.request.operation_id : "");
+    cell(row, job.request ? job.request.host_id : "");
+    cell(row, job.state);
+    cell(row, job.created_at);
+    const actions = cell(row, "");
+    actions.appendChild(button("Details", "", () => showJob(job.job_id)));
+    if (job.state === "CREATED" || job.state === "DISPATCHED") {
+      actions.appendChild(document.createTextNode(" "));
+      actions.appendChild(button("Cancel", "danger", () => cancelJob(job.job_id)));
+    }
+    body.appendChild(row);
+  }
+}
+
+async function showJob(jobId) {
+  const data = await api("/jobs/" + encodeURIComponent(jobId));
+  $("detail-title").textContent = "Job " + jobId;
+  $("detail-body").textContent = JSON.stringify(data, null, 2);
+  $("detail").showModal();
+}
+
+async function cancelJob(jobId) {
+  const reason = window.prompt("Cancellation reason", "operator request");
+  if (reason === null) return;
+  try {
+    await api("/jobs/" + encodeURIComponent(jobId) + "/cancel", {
+      method: "POST",
+      body: { reason },
+    });
+    await refresh();
+  } catch (error) {
+    window.alert("Cancel failed: " + error.message);
+  }
+}
+
+async function loadApprovals() {
+  const data = await api("/approvals");
+  const body = $("approvals-body");
+  body.replaceChildren();
+  for (const approval of data.approvals || []) {
+    const row = document.createElement("tr");
+    cell(row, shortId(approval.approval_id)).title = approval.approval_id;
+    cell(row, shortId(approval.job_id)).title = approval.job_id;
+    cell(row, approval.approver);
+    cell(row, approval.approved ? "approved" : "rejected");
+    cell(row, shortId(approval.digest)).title = approval.digest;
+    const actions = cell(row, "");
+    if (approval.approved === false) {
+      // Already decided; nothing to do.
+    } else {
+      actions.appendChild(button("Approve", "", () => decide(approval, true)));
+      actions.appendChild(document.createTextNode(" "));
+      actions.appendChild(button("Reject", "danger", () => decide(approval, false)));
+    }
+    body.appendChild(row);
+  }
+}
+
+async function decide(approval, approved) {
+  const reason = window.prompt(approved ? "Approval reason" : "Rejection reason", "");
+  if (reason === null) return;
+  const expected = window.prompt("Expected digest (copy from the table)", approval.digest || "");
+  if (expected === null) return;
+  try {
+    await api(
+      "/approvals/" + encodeURIComponent(approval.approval_id) +
+        (approved ? "/approve" : "/reject"),
+      { method: "POST", body: { reason, expected_digest: expected } }
+    );
+    await refresh();
+  } catch (error) {
+    window.alert("Decision failed: " + error.message);
+  }
+}
+
+async function loadAudit() {
+  const data = await api("/audit");
+  const body = $("audit-body");
+  body.replaceChildren();
+  for (const event of (data.events || []).slice().reverse()) {
+    const row = document.createElement("tr");
+    cell(row, event.sequence);
+    cell(row, event.type);
+    cell(row, shortId(event.job_id)).title = event.job_id || "";
+    cell(row, event.detail);
+    cell(row, event.at);
+    body.appendChild(row);
+  }
+}
+
+async function loadOperations() {
+  const data = await api("/operations");
+  const body = $("operations-body");
+  const select = $("job-operation");
+  body.replaceChildren();
+  select.replaceChildren();
+  for (const operation of data.operations || []) {
+    const row = document.createElement("tr");
+    cell(row, operation.operation_id);
+    cell(row, operation.version);
+    cell(row, operation.risk_class);
+    cell(row, operation.capability);
+    cell(row, operation.approval_required ? "required" : "automatic");
+    body.appendChild(row);
+
+    const option = document.createElement("option");
+    option.value = operation.operation_id + "|" + operation.version;
+    option.textContent = operation.operation_id + " v" + operation.version +
+      " (" + operation.risk_class + ")";
+    select.appendChild(option);
+  }
+  const policy = await api("/policies");
+  $("policy-version").textContent = policy.policy_version;
+}
+
+async function submitJob(event) {
+  event.preventDefault();
+  const status = $("job-submit-status");
+  const [operationId, version] = $("job-operation").value.split("|");
+  try {
+    const result = await api("/jobs", {
+      method: "POST",
+      body: {
+        host_id: $("job-host").value,
+        agent_id: $("job-agent").value,
+        operation_id: operationId,
+        operation_version: Number(version || $("job-operation-version").value),
+        parameter_hash: $("job-parameter-hash").value,
+        playbook_version: Number($("job-playbook-version").value),
+        proposer: $("job-proposer").value,
+      },
+    });
+    setStatus(status, "Submitted " + result.job.job_id, "ok");
+    await refresh();
+  } catch (error) {
+    setStatus(status, error.message, "error");
+  }
+}
+
+async function refresh() {
+  const status = $("status");
+  try {
+    if (state.view === "jobs") await loadJobs();
+    if (state.view === "approvals") await loadApprovals();
+    if (state.view === "audit") await loadAudit();
+    if (state.view === "operations") await loadOperations();
+    setStatus(status, "Updated " + new Date().toLocaleTimeString(), "ok");
+  } catch (error) {
+    setStatus(status, error.message + (error.status ? " (" + error.status + ")" : ""), "error");
+  }
+}
+
+function show(view) {
+  state.view = view;
+  for (const section of document.querySelectorAll(".view")) {
+    section.classList.toggle("hidden", section.id !== "view-" + view);
+  }
+  for (const tab of document.querySelectorAll(".tabs button")) {
+    tab.classList.toggle("active", tab.dataset.view === view);
+  }
+  refresh();
+}
+
+function connect() {
+  state.tenant = $("tenant").value.trim();
+  state.operator = $("operator").value.trim();
+  state.token = $("token").value.trim();
+  refresh();
+}
+
+function schedule() {
+  if (state.timer) clearInterval(state.timer);
+  state.timer = $("auto").checked ? setInterval(refresh, 5000) : null;
+}
+
+$("connect").addEventListener("click", connect);
+$("auto").addEventListener("change", schedule);
+$("job-form").addEventListener("submit", submitJob);
+$("detail-close").addEventListener("click", () => $("detail").close());
+for (const tab of document.querySelectorAll(".tabs button")) {
+  tab.addEventListener("click", () => show(tab.dataset.view));
+}
+
+connect();
+schedule();

@@ -1,0 +1,101 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Operations Console</title>
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <header>
+    <h1>Operations Console</h1>
+    <p class="muted">Local read/approval facade. The AI cannot approve or execute operations.</p>
+  </header>
+
+  <section class="panel" aria-label="Connection">
+    <div class="grid">
+      <label>Tenant <input id="tenant" value="tenant-a" autocomplete="off"></label>
+      <label>Operator <input id="operator" value="operator-1" autocomplete="off"></label>
+      <label class="wide">Bearer token (OIDC mode) <input id="token" type="password" autocomplete="off"></label>
+    </div>
+    <div class="row">
+      <button id="connect">Connect</button>
+      <label class="inline"><input id="auto" type="checkbox" checked> Auto-refresh (5 s)</label>
+      <span id="status" class="status" role="status"></span>
+    </div>
+  </section>
+
+  <nav class="tabs" aria-label="Views">
+    <button data-view="jobs" class="active">Jobs</button>
+    <button data-view="approvals">Approvals</button>
+    <button data-view="audit">Audit</button>
+    <button data-view="operations">Operations</button>
+  </nav>
+
+  <main>
+    <section id="view-jobs" class="view">
+      <div class="panel">
+        <h2>Submit a job</h2>
+        <form id="job-form">
+          <div class="grid">
+            <label>Operation <select id="job-operation"></select></label>
+            <label>Operation version <input id="job-operation-version" type="number" min="1" value="1"></label>
+            <label>Host <input id="job-host" value="host-1"></label>
+            <label>Agent <input id="job-agent" value="agent-1"></label>
+            <label class="wide">Parameter hash <input id="job-parameter-hash" value="44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a"></label>
+            <label>Playbook version <input id="job-playbook-version" type="number" min="1" value="1"></label>
+            <label>Proposer <input id="job-proposer" value="operator-console"></label>
+          </div>
+          <div class="row"><button type="submit">Submit</button><span id="job-submit-status" class="status"></span></div>
+        </form>
+      </div>
+      <div class="panel">
+        <h2>Jobs</h2>
+        <table>
+          <thead><tr><th>Job</th><th>Operation</th><th>Host</th><th>State</th><th>Created</th><th></th></tr></thead>
+          <tbody id="jobs-body"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <section id="view-approvals" class="view hidden">
+      <div class="panel">
+        <h2>Approvals</h2>
+        <table>
+          <thead><tr><th>Approval</th><th>Job</th><th>Approver</th><th>Decision</th><th>Digest</th><th></th></tr></thead>
+          <tbody id="approvals-body"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <section id="view-audit" class="view hidden">
+      <div class="panel">
+        <h2>Audit</h2>
+        <table>
+          <thead><tr><th>#</th><th>Type</th><th>Job</th><th>Detail</th><th>At</th></tr></thead>
+          <tbody id="audit-body"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <section id="view-operations" class="view hidden">
+      <div class="panel">
+        <h2>Registered operations</h2>
+        <table>
+          <thead><tr><th>Operation</th><th>Version</th><th>Risk</th><th>Capability</th><th>Approval</th></tr></thead>
+          <tbody id="operations-body"></tbody>
+        </table>
+        <p class="muted">Policy version: <span id="policy-version">-</span></p>
+      </div>
+    </section>
+  </main>
+
+  <dialog id="detail">
+    <h2 id="detail-title">Job</h2>
+    <pre id="detail-body"></pre>
+    <div class="row"><button id="detail-close">Close</button></div>
+  </dialog>
+
+  <script src="/app.js"></script>
+</body>
+</html>

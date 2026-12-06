@@ -298,6 +298,15 @@ endpoint).
 
 Details: [docs/ARCHITECTURE.md#ai-investigation-workflow](ARCHITECTURE.md#ai-investigation-workflow).
 
+#### Operator console
+
+The operations facade serves a small single-page operator console from an
+exact allowlist (`/`, `/index.html`, `/app.js`, `/styles.css`) with a strict
+Content-Security-Policy, `nosniff`, and `no-store`. It lists and submits jobs,
+cancels jobs, approves or rejects with the expected digest, and shows audit and
+registered operations. All server values are inserted with `textContent`. There
+is no login page, session, CSRF token, or role-based UI yet.
+
 #### OIDC/JWT authentication
 
 The Rust control API can authenticate callers with OIDC/JWT bearer tokens via

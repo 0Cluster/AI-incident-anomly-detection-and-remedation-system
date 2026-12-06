@@ -11,6 +11,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.io.IOException;
+import java.io.InputStream;
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
 import java.util.Map;
@@ -25,6 +26,11 @@ import java.util.Map;
 public final class OpsHttpApi {
     private static final Logger LOG = LoggerFactory.getLogger(OpsHttpApi.class);
     private static final int MAX_BODY_BYTES = 64 * 1024;
+    private static final Map<String, String[]> STATIC_ASSETS = Map.of(
+            "/", new String[] {"web/index.html", "text/html; charset=utf-8"},
+            "/index.html", new String[] {"web/index.html", "text/html; charset=utf-8"},
+            "/app.js", new String[] {"web/app.js", "text/javascript; charset=utf-8"},
+            "/styles.css", new String[] {"web/styles.css", "text/css; charset=utf-8"});
     private final ObjectMapper mapper;
     private final OpsService service;
     private final OidcAuthenticator oidc;
@@ -42,6 +48,7 @@ public final class OpsHttpApi {
     public HttpServer createServer(int port) throws IOException {
         HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", port), 0);
         server.createContext("/api/v1/", this::handle);
+        server.createContext("/", this::staticAsset);
         server.setExecutor(null);
         return server;
     }
@@ -162,6 +169,47 @@ public final class OpsHttpApi {
         requireMethod(exchange, method, "GET");
         String digest = service.digestFor(tenant, id);
         send(exchange, 200, mapper.writeValueAsBytes(Map.of("job", job, "request_digest", digest == null ? "" : digest)));
+    }
+
+    /**
+     * Serve the allowlisted operator console assets. Exact path matching means
+     * no traversal, no directory listing, and no arbitrary classpath reads.
+     */
+    private void staticAsset(HttpExchange exchange) throws IOException {
+        if (!exchange.getRequestMethod().equals("GET")) {
+            exchange.getResponseHeaders().add("Allow", "GET");
+            exchange.sendResponseHeaders(405, -1);
+            exchange.close();
+            return;
+        }
+        String[] asset = STATIC_ASSETS.get(exchange.getRequestURI().getPath());
+        if (asset == null) {
+            byte[] body = "not_found".getBytes(StandardCharsets.UTF_8);
+            exchange.getResponseHeaders().add("Content-Type", "text/plain; charset=utf-8");
+            exchange.sendResponseHeaders(404, body.length);
+            try (var output = exchange.getResponseBody()) {
+                output.write(body);
+            }
+            return;
+        }
+        try (InputStream input = OpsHttpApi.class.getClassLoader().getResourceAsStream(asset[0])) {
+            if (input == null) {
+                exchange.sendResponseHeaders(404, -1);
+                exchange.close();
+                return;
+            }
+            byte[] body = input.readAllBytes();
+            exchange.getResponseHeaders().add("Content-Type", asset[1]);
+            exchange.getResponseHeaders().add("Cache-Control", "no-store");
+            exchange.getResponseHeaders().add("X-Content-Type-Options", "nosniff");
+            exchange.getResponseHeaders().add(
+                    "Content-Security-Policy",
+                    "default-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'");
+            exchange.sendResponseHeaders(200, body.length);
+            try (var output = exchange.getResponseBody()) {
+                output.write(body);
+            }
+        }
     }
 
     private void submit(HttpExchange exchange, String tenant) throws IOException {

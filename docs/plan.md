@@ -47,7 +47,7 @@ and Trino were last verified in earlier increments, not in the service increment
 | 6 OIDC/JWT | [~] local | Rust `agent-authn` + control-API `OidcAuth`; Java operations `OidcAuthenticator` (RS256/ES256, bounded JWKS cache, stale-while-error); local issuer fixture and production IdP/session/CSRF remain |
 | 7 Real helper | [ ] | protocol/mock exists |
 | 8 Fleet harness | [ ] | |
-| 9 Frontend | [ ] | |
+| 9 Frontend | [~] local | allowlisted single-page operator console served by the operations facade (jobs/approvals/audit/operations, no external assets); OIDC login/session/CSRF and richer read APIs remain |
 | 10 Acceptance/docs | [ ] | |
 
 ## Hard constraints (unchanged)
