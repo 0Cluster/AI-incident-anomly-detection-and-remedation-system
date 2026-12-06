@@ -423,6 +423,15 @@ returned real store data through the MCP JSON-RPC boundary. The Python AI servic
 bounded `services.list` snapshot and feeds it to the workflow as untrusted
 service evidence, degrading to no evidence on failure.
 
+#### Control-store hash chain
+
+Every control-store record now carries a SHA-256 chain hash over the schema,
+sequence, timestamp, previous hash, and event. Replay verifies the chain and
+fails closed on an edit or deletion; records written before chaining are
+accepted as a legacy prefix but are pinned by the first chained record after
+them. The chain is not anchored outside the host, so it detects tampering with
+the file, not an attacker who can rewrite it consistently.
+
 #### MCP tool audit
 
 `agent-mcp` can attach a durable tool-invocation audit sink. The file sink is

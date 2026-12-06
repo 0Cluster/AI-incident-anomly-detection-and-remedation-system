@@ -591,6 +591,7 @@ pub struct ControlStore {
     path: PathBuf,
     state: State,
     next_seq: u64,
+    chain_head: String,
 }
 
 impl ControlStore {
@@ -615,7 +616,7 @@ impl ControlStore {
             .truncate(false)
             .open(&path)?;
         lock_exclusive(&file, &path)?;
-        let (state, next_seq, torn_tail) = replay(&file)?;
+        let (state, next_seq, torn_tail, chain_head) = replay(&file)?;
         if let Some(valid_len) = torn_tail {
             file.set_len(valid_len)?;
             file.sync_data()?;
@@ -628,6 +629,7 @@ impl ControlStore {
             path,
             state,
             next_seq,
+            chain_head,
         })
     }
 
@@ -1623,11 +1625,19 @@ impl ControlStore {
             return Err(ControlError::StoreTooLarge);
         }
         self.state.validate_event(&event)?;
+        let chain_hash = chain_hash(
+            CONTROL_SCHEMA_VERSION,
+            self.next_seq,
+            now_ms,
+            &self.chain_head,
+            &event,
+        )?;
         let entry = LogEntry {
             schema_version: CONTROL_SCHEMA_VERSION,
             seq: self.next_seq,
             recorded_at_unix_ms: now_ms,
             event,
+            chain_hash: Some(chain_hash.clone()),
         };
         let mut line = serde_json::to_vec(&entry)?;
         if line.len() > MAX_LINE_BYTES {
@@ -1640,6 +1650,7 @@ impl ControlStore {
         self.file.sync_data()?;
         self.state.apply_event(&entry.event)?;
         self.next_seq += 1;
+        self.chain_head = chain_hash;
         Ok(())
     }
 }
@@ -1650,6 +1661,32 @@ struct LogEntry {
     seq: u64,
     recorded_at_unix_ms: u64,
     event: Event,
+    /// SHA-256 chain over the canonical record and the previous hash. Absent
+    /// only in records written before chaining existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    chain_hash: Option<String>,
+}
+
+const GENESIS_CHAIN_HASH: &str = "0000000000000000000000000000000000000000000000000000000000000000";
+
+/// Canonical chain hash: schema, seq, timestamp, previous hash, and event.
+fn chain_hash(
+    schema_version: u32,
+    seq: u64,
+    recorded_at_unix_ms: u64,
+    previous: &str,
+    event: &Event,
+) -> Result<String, ControlError> {
+    let canonical = serde_json::json!([schema_version, seq, recorded_at_unix_ms, previous, event,]);
+    let bytes = serde_json::to_vec(&canonical)?;
+    use sha2::Digest as _;
+    let digest = sha2::Sha256::digest(&bytes);
+    let mut output = String::with_capacity(64);
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut output, "{byte:02x}");
+    }
+    Ok(output)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2927,7 +2964,7 @@ impl SessionResumer for ControlStore {
     }
 }
 
-fn replay(file: &File) -> Result<(State, u64, Option<u64>), ControlError> {
+fn replay(file: &File) -> Result<(State, u64, Option<u64>, String), ControlError> {
     let mut reader = BufReader::new(file.try_clone()?);
     let mut state = State::default();
     let mut next_seq = 0u64;
@@ -2935,6 +2972,7 @@ fn replay(file: &File) -> Result<(State, u64, Option<u64>), ControlError> {
     let mut valid_len = 0u64;
     let mut line_number = 0usize;
     let mut buffer = Vec::new();
+    let mut chain_head = GENESIS_CHAIN_HASH.to_owned();
 
     loop {
         match read_bounded_line(&mut reader, &mut buffer)? {
@@ -2944,7 +2982,7 @@ fn replay(file: &File) -> Result<(State, u64, Option<u64>), ControlError> {
                 let length = buffer.len() as u64;
                 if !complete {
                     // A trailing partial record is a torn append. Discard it.
-                    return Ok((state, next_seq, Some(valid_len)));
+                    return Ok((state, next_seq, Some(valid_len), chain_head));
                 }
                 offset += length;
                 let content = &buffer[..buffer.len().saturating_sub(1)];
@@ -2966,6 +3004,23 @@ fn replay(file: &File) -> Result<(State, u64, Option<u64>), ControlError> {
                     )));
                 }
                 validate_timestamp(entry.recorded_at_unix_ms)?;
+                let expected = chain_hash(
+                    entry.schema_version,
+                    entry.seq,
+                    entry.recorded_at_unix_ms,
+                    &chain_head,
+                    &entry.event,
+                )?;
+                match &entry.chain_hash {
+                    Some(recorded) if recorded != &expected => {
+                        return Err(ControlError::Corrupt(format!(
+                            "line {line_number}: hash chain mismatch"
+                        )));
+                    }
+                    // Legacy records are accepted, but the chain continues from
+                    // their content so any later record pins them.
+                    Some(_) | None => chain_head = expected,
+                }
                 state.validate_event(&entry.event).map_err(|error| {
                     ControlError::Corrupt(format!(
                         "line {line_number}: {} ({})",
@@ -2979,7 +3034,7 @@ fn replay(file: &File) -> Result<(State, u64, Option<u64>), ControlError> {
             }
         }
     }
-    Ok((state, next_seq, None))
+    Ok((state, next_seq, None, chain_head))
 }
 
 enum LineRead {
@@ -3896,6 +3951,9 @@ mod tests {
         let mut entry: serde_json::Value =
             serde_json::from_str(raw.trim_end()).expect("parse line");
         entry["seq"] = serde_json::json!(1);
+        // Written as a pre-chain legacy record so replay tests event
+        // idempotency rather than rejecting the edited hash.
+        entry.as_object_mut().expect("object").remove("chain_hash");
         let mut duplicate = serde_json::to_string(&entry).expect("serialize");
         duplicate.push('\n');
         std::fs::write(&path, format!("{raw}{duplicate}")).expect("write duplicate");
@@ -4804,5 +4862,49 @@ mod tests {
 
         assert_eq!(store.metric_sample_count(), 0);
         assert_eq!(store.health_check_count(), 0);
+    }
+
+    #[test]
+    fn the_store_hash_chain_detects_edits_and_deletions() {
+        let dir = TempDir::new();
+        let path = dir.store_path();
+        {
+            let mut store = ControlStore::open(&path).expect("open");
+            store
+                .register_host("tenant-a", "host-1", "prod", NOW)
+                .expect("host");
+            store
+                .register_agent("tenant-a", "host-1", "agent-1", "ab".repeat(32), NOW)
+                .expect("agent");
+        }
+        let original = std::fs::read_to_string(&path).expect("read");
+        let lines: Vec<&str> = original.lines().collect();
+        assert_eq!(lines.len(), 2);
+        for line in &lines {
+            let entry: serde_json::Value = serde_json::from_str(line).expect("json");
+            assert_eq!(entry["chain_hash"].as_str().map(str::len), Some(64));
+        }
+        let store = ControlStore::open(&path).expect("clean reopen");
+        assert_eq!(store.last_sequence(), 2);
+        drop(store);
+
+        // Editing a stored value breaks the chain at the next record.
+        let mut edited: serde_json::Value = serde_json::from_str(lines[0]).expect("json");
+        edited["event"]["data"]["environment"] = serde_json::json!("staging");
+        std::fs::write(&path, format!("{edited}\n{}\n", lines[1])).expect("write");
+        assert!(matches!(
+            ControlStore::open(&path).expect_err("edited"),
+            ControlError::Corrupt(_)
+        ));
+
+        // Removing a middle record breaks both the sequence and the chain.
+        std::fs::write(&path, format!("{}\n{}\n", lines[1], lines[1])).expect("write");
+        assert!(matches!(
+            ControlStore::open(&path).expect_err("reordered"),
+            ControlError::Corrupt(_)
+        ));
+
+        std::fs::write(&path, original).expect("restore");
+        assert!(ControlStore::open(&path).is_ok());
     }
 }

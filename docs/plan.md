@@ -308,8 +308,8 @@ tests that exist now, not documentation claims.
 - [x] seccomp/Landlock profile for the helper (applied and tested
       unprivileged; host-root verification remains external)
 - [ ] Production deployment (containers, TLS provisioning, operator auth)
-- [~] Hash-chained helper audit is tamper-evident on reopen; the control
-      store audit is not chained
+- [~] Hash-chained helper audit and hash-chained control-store records are
+      tamper-evident on reopen; neither chain is anchored outside the host
 
 ## M. Platform observability
 
