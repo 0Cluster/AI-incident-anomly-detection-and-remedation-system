@@ -35,9 +35,14 @@ mvn -pl services/operations-service -am test -Dtest='*RepositoryIntegrationTest'
 # start the compose "ai"/"db" profiles, then re-run pytest
 ```
 
-Live dependency runs: with disposable Qdrant 1.20.3 and Redis 7.4.2 containers
-(rootless Podman), `pytest tests/integration` reported **4 passed, 1 skipped**
-(the skipped one is the credential-gated live provider test).
+Live dependency runs (rootless Podman, containers removed afterwards):
+
+- Qdrant 1.20.3 + Redis 7.4.2: `pytest tests/integration` reported
+  **4 passed, 1 skipped** (the skipped one is the credential-gated live
+  provider test).
+- Kafka 3.9.0 (single KRaft broker with replication factors 1):
+  `OPS_KAFKA_IT=true mvn ... -Dtest=KafkaOutboxPublisherIntegrationTest,OutboxConsumerIntegrationTest`
+  reported **2 passed** (outbox publish round trip and outbox consumer).
 
 ## Verified results
 

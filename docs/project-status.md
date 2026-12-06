@@ -423,12 +423,13 @@ returned real store data through the MCP JSON-RPC boundary. The Python AI servic
 bounded `services.list` snapshot and feeds it to the workflow as untrusted
 service evidence, degrading to no evidence on failure.
 
-#### Live Qdrant and Redis verification
+#### Live Qdrant, Redis, and Kafka verification
 
-With disposable Qdrant 1.20.3 and Redis 7.4.2 containers, the previously
-skipped Python integration tests (Qdrant ingest/schema and the Redis quota
-adapter) pass: 4 passed, 1 skipped (the live hosted-provider test).
-The containers were removed afterwards.
+With disposable containers, the previously skipped integration tests pass:
+Qdrant 1.20.3 + Redis 7.4.2 gave 4 passed, 1 skipped (the live hosted-provider
+test) for the Python suite, and a single-node Kafka 3.9.0 KRaft broker gave
+2 passed for the Java outbox publisher and consumer tests. The containers were
+removed afterwards.
 
 #### Control-store hash chain
 
