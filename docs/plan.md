@@ -6,8 +6,8 @@ increment instead of asking for a status report.
 
 **Repository:** `/home/cluster/Documents/project/capstone`
 **HEAD at audit:** `6cf2a57 feat(services): bounded service discovery, monitoring, and MCP evidence`
-**HEAD at this update:** `cf2a8da feat(ai): provider-independent hosted LLM gateway`
-**Last updated:** 2026-12-06 (after the LLM gateway increment)
+**HEAD at this update:** `725077e feat(observability): approval latency and grant-verification failure metrics`
+**Last updated:** 2026-12-07
 **Mode note:** this file lives in `/home/cluster/.opencode/plan` because Plan
 mode only permits plan files there. A build agent should mirror it to
 `docs/plan.md` when implementation starts.
