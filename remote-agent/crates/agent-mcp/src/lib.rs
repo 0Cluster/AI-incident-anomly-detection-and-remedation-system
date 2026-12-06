@@ -43,6 +43,7 @@ pub const TOOLS: &[&str] = &[
     "services.inspect",
     "services.metrics",
     "services.health",
+    "services.check_health",
     "services.anomalies",
     "hosts.list",
     "hosts.get",
@@ -727,6 +728,58 @@ impl McpGateway {
                     "method": "median/absolute-deviation, bounded output"
                 }))
             }
+            "services.check_health" => {
+                let service_id = Self::text(args, "service_id")
+                    .ok_or(McpError::InvalidArguments("service_id"))?;
+                let max_age_ms: u64 = args
+                    .get("max_age_ms")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(60_000)
+                    .min(24 * 60 * 60 * 1_000);
+                let now = Self::now_ms(args);
+                let response = client
+                    .get_service(self.authed(v1::GetServiceRequest {
+                        api_version: 1,
+                        tenant_id: self.tenant.clone(),
+                        service_id: service_id.clone(),
+                    }))
+                    .await
+                    .map_err(status_error)?
+                    .into_inner();
+                let view = response
+                    .service
+                    .as_ref()
+                    .ok_or_else(|| McpError::Control("service_not_found".to_owned()))?;
+                let checks: Vec<Value> = view
+                    .health
+                    .iter()
+                    .map(|check| {
+                        let age_ms = now.saturating_sub(check.observed_at_unix_ms);
+                        let fresh = check.observed_at_unix_ms > 0 && age_ms <= max_age_ms;
+                        json!({
+                            "check_id": check.check_id,
+                            "status": if fresh { check.status.as_str() } else { "unknown" },
+                            "fresh": fresh,
+                            "age_ms": age_ms,
+                            "consecutive_failures": check.consecutive_failures,
+                            "consecutive_successes": check.consecutive_successes,
+                            "error_code": check.error_code,
+                        })
+                    })
+                    .collect();
+                let current = checks.iter().any(|check| {
+                    check["fresh"].as_bool() == Some(true)
+                        && check["status"].as_str() == Some("down")
+                });
+                Ok(json!({
+                    "service_id": service_id,
+                    "checked_at_unix_ms": now,
+                    "max_age_ms": max_age_ms,
+                    "health": checks,
+                    "current": current,
+                    "note": "reads stored health evidence; performs no network probe"
+                }))
+            }
             "services.get" | "services.inspect" => {
                 let service_id = Self::text(args, "service_id")
                     .ok_or(McpError::InvalidArguments("service_id"))?;
@@ -1095,6 +1148,9 @@ fn tool_definitions() -> Vec<Value> {
                 "services.inspect" => "Read one service with inventory, metrics, and health.",
                 "services.metrics" => "Read the bounded metric history for one service.",
                 "services.health" => "Read the latest thresholded health checks for one service.",
+                "services.check_health" => {
+                    "Read stored health for one service with a freshness bound; never probes."
+                }
                 "services.anomalies" => "Flag robust metric outliers for one service.",
                 "hosts.list" => "List registered hosts and their agents for the tenant.",
                 "hosts.get" => "Read one registered host and its agents.",
@@ -1237,6 +1293,7 @@ mod tests {
                 "agent-1",
                 NOW + 20,
                 vec![agent_control::ManagedHealthCheck {
+                    observed_at_unix_ms: NOW + 20,
                     check_id: "tcp".to_owned(),
                     service_id: "unit:worker".to_owned(),
                     status: "up".to_owned(),
@@ -1519,6 +1576,50 @@ mod tests {
             .expect("text");
         assert!(text.contains("unit:worker"));
         assert!(text.contains("inst-1"));
+
+        // check_health reports freshness instead of treating stale evidence
+        // as a current observation.
+        let checked: Value = serde_json::from_str(
+            &gateway
+                .handle_line(&tool_call(
+                    "services.check_health",
+                    json!({
+                        "service_id": "unit:worker",
+                        "now_ms": 1_700_000_000_050u64,
+                    }),
+                ))
+                .await,
+        )
+        .expect("check_health");
+        let text = checked["result"]["content"][0]["text"]
+            .as_str()
+            .expect("text");
+        let report: Value = serde_json::from_str(text).expect("json");
+        assert_eq!(report["service_id"], "unit:worker");
+        assert_eq!(report["current"], false);
+        assert_eq!(report["health"][0]["fresh"], true);
+        assert_eq!(report["health"][0]["status"], "up");
+        assert_eq!(report["health"][0]["age_ms"], 30);
+
+        let stale: Value = serde_json::from_str(
+            &gateway
+                .handle_line(&tool_call(
+                    "services.check_health",
+                    json!({
+                        "service_id": "unit:worker",
+                        "now_ms": 1_700_000_100_000u64,
+                        "max_age_ms": 1_000,
+                    }),
+                ))
+                .await,
+        )
+        .expect("stale check");
+        let text = stale["result"]["content"][0]["text"]
+            .as_str()
+            .expect("text");
+        let report: Value = serde_json::from_str(text).expect("json");
+        assert_eq!(report["health"][0]["fresh"], false);
+        assert_eq!(report["health"][0]["status"], "unknown");
 
         let listed_hosts: Value = serde_json::from_str(
             &gateway

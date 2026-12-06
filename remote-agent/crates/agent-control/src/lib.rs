@@ -380,6 +380,9 @@ pub struct ManagedMetricSample {
 /// Latest thresholded health state for one check.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ManagedHealthCheck {
+    /// When the check was observed (filled from the report snapshot).
+    #[serde(default)]
+    pub observed_at_unix_ms: u64,
     pub check_id: String,
     pub service_id: String,
     pub status: String,
@@ -2922,7 +2925,13 @@ impl State {
                             check.service_id.clone(),
                             check.check_id.clone(),
                         ),
-                        check.clone(),
+                        {
+                            let mut stamped = check.clone();
+                            if stamped.observed_at_unix_ms == 0 {
+                                stamped.observed_at_unix_ms = snapshot.observed_at_unix_ms;
+                            }
+                            stamped
+                        },
                     );
                 }
             }
@@ -5016,6 +5025,7 @@ mod tests {
 
     fn health_check(check_id: &str, status: &str) -> ManagedHealthCheck {
         ManagedHealthCheck {
+            observed_at_unix_ms: NOW,
             check_id: check_id.to_owned(),
             service_id: "unit:worker".to_owned(),
             status: status.to_owned(),

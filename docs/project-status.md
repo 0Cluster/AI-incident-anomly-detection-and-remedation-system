@@ -517,6 +517,15 @@ accepted as a legacy prefix but are pinned by the first chained record after
 them. The chain is not anchored outside the host, so it detects tampering with
 the file, not an attacker who can rewrite it consistently.
 
+#### MCP freshness-aware health
+
+`services.check_health` reads stored health checks for one service and applies
+a caller-supplied age bound (default 60 s, max 24 h). Checks older than the
+bound are reported as `fresh:false` and `status:"unknown"`, so stale evidence
+is never presented as a current observation. The tool performs no network
+probe. Observation timestamps are threaded from the agent report through the
+contract, control store, and protobuf view.
+
 #### MCP tool audit
 
 `agent-mcp` can attach a durable tool-invocation audit sink. The file sink is

@@ -332,6 +332,7 @@ fn health_view(check: &ManagedHealthCheck) -> v1::ServiceHealthView {
         latency_ms: check.latency_ms,
         status_code: check.status_code.unwrap_or(0),
         error_code: check.error_code.clone(),
+        observed_at_unix_ms: check.observed_at_unix_ms,
     }
 }
 

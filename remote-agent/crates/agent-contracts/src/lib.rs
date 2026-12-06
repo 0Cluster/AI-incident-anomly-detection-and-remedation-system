@@ -601,6 +601,7 @@ mod tests {
                 latency_ms: 4,
                 status_code: Some(200),
                 error_code: String::new(),
+                observed_at_unix_ms: 1_000,
             }],
         };
         assert!(validate_service_health(&report).is_ok());

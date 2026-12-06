@@ -263,7 +263,9 @@ tests that exist now, not documentation claims.
 - [x] Redacted results; bounded arguments
 - [x] Service tools: `services.list`, `services.get`, `services.inspect`,
       `services.metrics`, `services.health`, `services.anomalies`
-- [ ] `services.logs`, `services.traces`, `services.check_health`
+- [x] `services.check_health`: bounded freshness-aware read of stored health
+      evidence (never a network probe); `services.logs` and `services.traces`
+      remain unimplemented because the control plane has no log/trace store
 - [x] Host inspection tools (`hosts.list`, `hosts.get`) backed by
       `control.v1 ListHosts`/`GetHost`; deeper host inspection remains
 - [ ] Full MCP framing/resources/prompts; deployed MCP service

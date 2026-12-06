@@ -215,6 +215,7 @@ message ServiceHealthCheck {
   uint64 latency_ms = 7;
   optional uint32 status_code = 8;
   string error_code = 9;
+  uint64 observed_at_unix_ms = 10;
 }
 
 message ServiceHealthReport {

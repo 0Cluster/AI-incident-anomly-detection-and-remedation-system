@@ -656,6 +656,7 @@ async fn send_tick(
                             .as_ref()
                             .is_some_and(|o| o.success),
                         latency_ms: outcome.map(|outcome| outcome.latency_ms).unwrap_or(0),
+                        observed_at_unix_ms: now_unix_ms(),
                         status_code: outcome
                             .and_then(|outcome| outcome.status_code)
                             .map(u32::from),

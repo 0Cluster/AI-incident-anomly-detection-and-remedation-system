@@ -1351,6 +1351,7 @@ impl TransportService {
                     .checks
                     .iter()
                     .map(|check| agent_control::ManagedHealthCheck {
+                        observed_at_unix_ms: check.observed_at_unix_ms,
                         check_id: check.check_id.clone(),
                         service_id: check.service_id.clone(),
                         status: check.status.clone(),
