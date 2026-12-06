@@ -89,3 +89,16 @@ tokio-stream = { version = "=0.1.19", features = ["net"] }
 tonic = { version = "=0.14.9", features = ["tls-ring"] }
 tonic-prost = "=0.14.9"
 tonic-prost-build = "=0.14.9"
+
+
+[build]
+jobs = 2
+incremental = false
+
+[profile.dev]
+debug = 1
+incremental = false
+
+[profile.test]
+debug = 1
+incremental = false
