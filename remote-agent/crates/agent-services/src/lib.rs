@@ -11,15 +11,20 @@
 //!   thresholds.
 //!
 //! It never invokes a shell, never writes to a managed process, and has no
-//! privileged operation. HTTPS checks, systemd D-Bus discovery, and container
-//! runtime APIs are not implemented in this increment.
+//! privileged operation. systemd units are enumerated from unit directories and
+//! correlated with cgroups; container metadata is read through the Docker/Podman
+//! Unix-socket HTTP API. systemd D-Bus properties and HTTPS health checks are
+//! not implemented in this increment.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use rustls::pki_types::ServerName;
+use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -31,6 +36,16 @@ pub const MAX_TEXT_CHARS: usize = 256;
 pub const MAX_CGROUP_CHARS: usize = 512;
 pub const MAX_OUTPUT_BYTES: usize = 64 * 1024;
 pub const MAX_HEALTH_BODY_BYTES: usize = 8 * 1024;
+pub const MAX_CONTAINERS: usize = 128;
+pub const MAX_SYSTEMD_UNITS: usize = 512;
+pub const MAX_LISTENING_PORTS: usize = 64;
+pub const MAX_MANUAL_SERVICES: usize = 256;
+pub const MAX_MANUAL_BYTES: usize = 256 * 1024;
+pub const MAX_CONTAINER_BYTES: usize = 512 * 1024;
+pub const MAX_PRESSURE_BYTES: usize = 4 * 1024;
+pub const MAX_NET_BYTES: usize = 1024 * 1024;
+pub const MIN_MONITOR_INTERVAL_MS: u64 = 1_000;
+pub const MAX_MONITOR_INTERVAL_MS: u64 = 10 * 60 * 1_000;
 pub const MIN_CHECK_INTERVAL_MS: u64 = 1_000;
 pub const MAX_CHECK_INTERVAL_MS: u64 = 10 * 60 * 1_000;
 pub const MIN_CHECK_TIMEOUT_MS: u64 = 50;
@@ -87,7 +102,7 @@ impl ProcessState {
 }
 
 /// One discovered process instance, bounded and serializable.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ServiceInstance {
     pub service_id: String,
     pub instance_id: String,
@@ -104,8 +119,64 @@ pub struct ServiceInstance {
     pub start_time_ticks: u64,
     pub cpu_ticks: u64,
     pub uptime_ms: u64,
+    #[serde(default)]
+    pub vsz_kib: u64,
+    #[serde(default)]
+    pub io_read_bytes: u64,
+    #[serde(default)]
+    pub io_write_bytes: u64,
+    #[serde(default)]
+    pub listening_ports: Vec<u16>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cgroup_limits: Option<CgroupLimits>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pressure: Option<PressureStats>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub container_id: Option<String>,
+}
+
+/// Bounded pressure-stall information, when cgroup v2 PSI is available.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PressureStats {
+    pub cpu_some_avg10: Option<f64>,
+    pub memory_some_avg10: Option<f64>,
+    pub io_some_avg10: Option<f64>,
+}
+
+/// A systemd unit correlated with discovered instances.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SystemdUnit {
+    pub unit: String,
+    pub description: String,
+    pub state: String,
+    pub instances: usize,
+}
+
+/// Container metadata from the Docker/Podman HTTP API.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContainerSummary {
+    pub container_id: String,
+    pub service_id: String,
+    pub name: String,
+    pub image: String,
+    pub state: String,
+}
+
+/// A manually registered logical service. It is an inventory annotation, not a
+/// fabricated process.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RegisteredService {
+    pub service_id: String,
+    pub display_name: String,
+    #[serde(default)]
+    pub description: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ManualServiceConfig {
+    pub schema_version: u32,
+    #[serde(default)]
+    pub services: Vec<RegisteredService>,
 }
 
 /// cgroup v2 limits and CPU throttling counters, when readable.
@@ -119,7 +190,7 @@ pub struct CgroupLimits {
 }
 
 /// A bounded discovery snapshot.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ServiceInventory {
     pub schema_version: u32,
     pub generated_at_unix_ms: u64,
@@ -127,6 +198,12 @@ pub struct ServiceInventory {
     pub services: usize,
     pub truncated: bool,
     pub instances: Vec<ServiceInstance>,
+    #[serde(default)]
+    pub systemd_units: Vec<SystemdUnit>,
+    #[serde(default)]
+    pub containers: Vec<ContainerSummary>,
+    #[serde(default)]
+    pub registered_services: Vec<RegisteredService>,
 }
 
 impl ServiceInventory {
@@ -190,6 +267,14 @@ pub struct DiscoveryConfig {
     pub max_services: usize,
     pub collect_fds: bool,
     pub collect_cgroup_limits: bool,
+    pub collect_io: bool,
+    pub collect_pressure: bool,
+    pub collect_ports: bool,
+    pub systemd_unit_roots: Vec<PathBuf>,
+    pub max_systemd_units: usize,
+    pub container_socket: Option<PathBuf>,
+    pub max_containers: usize,
+    pub manual_services_path: Option<PathBuf>,
 }
 
 impl Default for DiscoveryConfig {
@@ -201,8 +286,32 @@ impl Default for DiscoveryConfig {
             max_services: MAX_SERVICES,
             collect_fds: true,
             collect_cgroup_limits: true,
+            collect_io: true,
+            collect_pressure: true,
+            collect_ports: true,
+            systemd_unit_roots: vec![
+                PathBuf::from("/run/systemd/system"),
+                PathBuf::from("/etc/systemd/system"),
+                PathBuf::from("/usr/lib/systemd/system"),
+            ],
+            max_systemd_units: MAX_SYSTEMD_UNITS,
+            container_socket: default_container_socket(),
+            max_containers: MAX_CONTAINERS,
+            manual_services_path: None,
         }
     }
+}
+
+fn default_container_socket() -> Option<PathBuf> {
+    let uid = unsafe { libc::geteuid() };
+    [
+        PathBuf::from(format!("/run/user/{uid}/podman/podman.sock")),
+        PathBuf::from("/run/podman/podman.sock"),
+        PathBuf::from("/var/run/docker.sock"),
+        PathBuf::from("/run/docker.sock"),
+    ]
+    .into_iter()
+    .find(|path| path.exists())
 }
 
 impl DiscoveryConfig {
@@ -219,6 +328,12 @@ impl DiscoveryConfig {
         }
         if self.max_services == 0 || self.max_services > MAX_SERVICES {
             return Err(ServiceError::InvalidField("max_services"));
+        }
+        if self.max_systemd_units > MAX_SYSTEMD_UNITS {
+            return Err(ServiceError::InvalidField("max_systemd_units"));
+        }
+        if self.max_containers == 0 || self.max_containers > MAX_CONTAINERS {
+            return Err(ServiceError::InvalidField("max_containers"));
         }
         Ok(())
     }
@@ -247,6 +362,11 @@ pub fn discover(config: &DiscoveryConfig) -> Result<ServiceInventory, ServiceErr
     let truncated = pids.len() > config.max_processes;
     pids.truncate(config.max_processes);
 
+    let port_map = if config.collect_ports {
+        read_listening_ports(&config.proc_root)
+    } else {
+        BTreeMap::new()
+    };
     let mut instances = Vec::new();
     let mut services: BTreeSet<String> = BTreeSet::new();
     let scanned = pids.len();
@@ -264,10 +384,34 @@ pub fn discover(config: &DiscoveryConfig) -> Result<ServiceInventory, ServiceErr
         if is_kernel_thread(pid, stat.ppid, &executable, &cgroup) {
             continue;
         }
-        let fd_count = if config.collect_fds {
-            count_fds(&root, MAX_FD_SCAN)
+        let (fd_count, socket_inodes) = if config.collect_fds {
+            scan_fds(&root, MAX_FD_SCAN)
         } else {
-            0
+            (0, Vec::new())
+        };
+        let (io_read_bytes, io_write_bytes) = if config.collect_io {
+            read_process_io(&root)
+        } else {
+            (0, 0)
+        };
+        let mut listening_ports = Vec::new();
+        if config.collect_ports {
+            for inode in socket_inodes {
+                if let Some(ports) = port_map.get(&inode) {
+                    for port in ports {
+                        if !listening_ports.contains(port) {
+                            listening_ports.push(*port);
+                        }
+                    }
+                }
+            }
+            listening_ports.sort_unstable();
+            listening_ports.truncate(MAX_LISTENING_PORTS);
+        }
+        let pressure = if config.collect_pressure && !cgroup.is_empty() {
+            read_pressure(&config.cgroup_root, &cgroup)
+        } else {
+            None
         };
         let cgroup_limits = if config.collect_cgroup_limits && !cgroup.is_empty() {
             read_cgroup_limits(&config.cgroup_root, &cgroup)
@@ -275,6 +419,7 @@ pub fn discover(config: &DiscoveryConfig) -> Result<ServiceInventory, ServiceErr
             None
         };
         let service_id = service_id(&cgroup, &executable, &stat.name);
+        let container_id = service_id.strip_prefix("container:").map(str::to_owned);
         if !services.contains(&service_id) {
             if services.len() >= config.max_services {
                 continue;
@@ -303,7 +448,13 @@ pub fn discover(config: &DiscoveryConfig) -> Result<ServiceInventory, ServiceErr
             start_time_ticks: stat.start_time_ticks,
             cpu_ticks: stat.utime + stat.stime,
             uptime_ms,
+            vsz_kib: stat.vsize / 1024,
+            io_read_bytes,
+            io_write_bytes,
+            listening_ports,
             cgroup_limits,
+            pressure,
+            container_id,
         });
     }
     instances.sort_by(|left, right| {
@@ -311,13 +462,31 @@ pub fn discover(config: &DiscoveryConfig) -> Result<ServiceInventory, ServiceErr
             .cmp(&right.service_id)
             .then_with(|| left.pid.cmp(&right.pid))
     });
+    let systemd_units = discover_systemd_units(
+        &config.systemd_unit_roots,
+        &instances,
+        config.max_systemd_units,
+    );
+    let containers = config
+        .container_socket
+        .as_deref()
+        .and_then(|socket| discover_containers(socket, config.max_containers).ok())
+        .unwrap_or_default();
+    let registered_services = match &config.manual_services_path {
+        Some(path) => load_manual_services(path)?,
+        None => Vec::new(),
+    };
+    let services = services.len();
     Ok(ServiceInventory {
         schema_version: SERVICES_SCHEMA_VERSION,
         generated_at_unix_ms: now_ms,
         processes_scanned: scanned,
-        services: services.len(),
+        services,
         truncated,
         instances,
+        systemd_units,
+        containers,
+        registered_services,
     })
 }
 
@@ -481,6 +650,9 @@ pub enum Metric {
     Threads,
     Fds,
     Uptime,
+    Vsz,
+    Io,
+    Pressure,
 }
 
 #[derive(Debug, Clone)]
@@ -498,6 +670,9 @@ impl Default for MonitorConfig {
                 Metric::Threads,
                 Metric::Fds,
                 Metric::Uptime,
+                Metric::Vsz,
+                Metric::Io,
+                Metric::Pressure,
             ]),
             max_samples: MAX_SERVICES,
         }
@@ -515,6 +690,14 @@ pub struct ServiceSample {
     pub threads: Option<u32>,
     pub fd_count: Option<u32>,
     pub uptime_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vsz_kib: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub io_read_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub io_write_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pressure: Option<PressureStats>,
 }
 
 /// Samples process metrics and computes CPU percent from the delta between
@@ -586,6 +769,27 @@ impl ProcessSampler {
                     .enabled
                     .contains(&Metric::Uptime)
                     .then_some(instance.uptime_ms),
+                vsz_kib: self
+                    .config
+                    .enabled
+                    .contains(&Metric::Vsz)
+                    .then_some(instance.vsz_kib),
+                io_read_bytes: self
+                    .config
+                    .enabled
+                    .contains(&Metric::Io)
+                    .then_some(instance.io_read_bytes),
+                io_write_bytes: self
+                    .config
+                    .enabled
+                    .contains(&Metric::Io)
+                    .then_some(instance.io_write_bytes),
+                pressure: self
+                    .config
+                    .enabled
+                    .contains(&Metric::Pressure)
+                    .then_some(instance.pressure.clone())
+                    .flatten(),
             });
         }
         self.previous = current;
@@ -604,7 +808,18 @@ pub enum HealthStatus {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum HealthCheckKind {
     Tcp,
-    Http { path: String, expected_status: u16 },
+    Http {
+        path: String,
+        expected_status: u16,
+    },
+    Https {
+        path: String,
+        expected_status: u16,
+    },
+    Dns {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_ip: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -653,7 +868,17 @@ impl HealthCheckConfig {
         if self.recovery_threshold == 0 || self.recovery_threshold > 20 {
             return Err(ServiceError::InvalidField("recovery_threshold"));
         }
+        if let HealthCheckKind::Dns { expected_ip } = &self.kind
+            && let Some(expected_ip) = expected_ip
+            && expected_ip.parse::<std::net::IpAddr>().is_err()
+        {
+            return Err(ServiceError::InvalidField("expected_ip"));
+        }
         if let HealthCheckKind::Http {
+            path,
+            expected_status,
+        }
+        | HealthCheckKind::Https {
             path,
             expected_status,
         } = &self.kind
@@ -725,21 +950,59 @@ impl HealthCheckState {
 /// Run one bounded probe. TCP and plain HTTP are implemented; HTTPS returns a
 /// typed failure because no verified TLS client is wired here.
 pub fn probe(config: &HealthCheckConfig) -> ProbeOutcome {
+    probe_with_roots(config, native_roots())
+}
+
+/// Probe with an explicit trust store. Callers that pin a private CA use this;
+/// `probe` uses the platform certificate store.
+pub fn probe_with_roots(config: &HealthCheckConfig, roots: Option<RootCertStore>) -> ProbeOutcome {
     let started = Instant::now();
     if let Err(error) = config.validate() {
         return failure(started, error.code().to_owned(), None);
     }
-    let address = match (config.host.as_str(), config.port).to_socket_addrs() {
-        Ok(mut addresses) => match addresses.next() {
-            Some(address) => address,
-            None => return failure(started, "dns_no_address".to_owned(), None),
-        },
+    let addresses = match (config.host.as_str(), config.port).to_socket_addrs() {
+        Ok(addresses) => addresses.collect::<Vec<_>>(),
         Err(_) => return failure(started, "dns_failed".to_owned(), None),
     };
+    if addresses.is_empty() {
+        return failure(started, "dns_no_address".to_owned(), None);
+    }
+    if let HealthCheckKind::Dns { expected_ip } = &config.kind {
+        return match expected_ip {
+            Some(expected_ip) => {
+                let expected: std::net::IpAddr = match expected_ip.parse() {
+                    Ok(expected) => expected,
+                    Err(_) => return failure(started, "dns_invalid_expected".to_owned(), None),
+                };
+                if addresses.iter().any(|address| address.ip() == expected) {
+                    ProbeOutcome {
+                        success: true,
+                        latency_ms: elapsed_ms(started),
+                        status_code: None,
+                        error_code: None,
+                    }
+                } else {
+                    failure(started, "dns_unexpected_address".to_owned(), None)
+                }
+            }
+            None => ProbeOutcome {
+                success: true,
+                latency_ms: elapsed_ms(started),
+                status_code: None,
+                error_code: None,
+            },
+        };
+    }
     let timeout = Duration::from_millis(config.timeout_ms);
-    let mut stream = match TcpStream::connect_timeout(&address, timeout) {
-        Ok(stream) => stream,
-        Err(_) => return failure(started, "connect_failed".to_owned(), None),
+    let mut stream = None;
+    for address in &addresses {
+        if let Ok(connected) = TcpStream::connect_timeout(address, timeout) {
+            stream = Some(connected);
+            break;
+        }
+    }
+    let Some(mut stream) = stream else {
+        return failure(started, "connect_failed".to_owned(), None);
     };
     if stream.set_read_timeout(Some(timeout)).is_err()
         || stream.set_write_timeout(Some(timeout)).is_err()
@@ -803,7 +1066,83 @@ pub fn probe(config: &HealthCheckConfig) -> ProbeOutcome {
                 None => failure(started, "response_invalid".to_owned(), None),
             }
         }
+        HealthCheckKind::Https {
+            path,
+            expected_status,
+        } => {
+            let Some(roots) = roots else {
+                return failure(started, "tls_roots_unavailable".to_owned(), None);
+            };
+            let tls_config = ClientConfig::builder()
+                .with_root_certificates(roots)
+                .with_no_client_auth();
+            let server_name = match ServerName::try_from(config.host.clone()) {
+                Ok(server_name) => server_name,
+                Err(_) => return failure(started, "tls_server_name_invalid".to_owned(), None),
+            };
+            let connection = match ClientConnection::new(Arc::new(tls_config), server_name) {
+                Ok(connection) => connection,
+                Err(_) => return failure(started, "tls_config_failed".to_owned(), None),
+            };
+            let mut tls = StreamOwned::new(connection, stream);
+            let request = format!(
+                "GET {path} HTTP/1.1\r\nHost: {}\r\nUser-Agent: ops-agent-health\r\nAccept: */*\r\nConnection: close\r\n\r\n",
+                config.host
+            );
+            use std::io::Write as _;
+            if tls.write_all(request.as_bytes()).is_err() {
+                return failure(started, "tls_request_write_failed".to_owned(), None);
+            }
+            let mut buffer = Vec::new();
+            let mut chunk = [0u8; 1024];
+            loop {
+                match tls.read(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(read) => {
+                        buffer.extend_from_slice(&chunk[..read]);
+                        if buffer.len() > MAX_HEALTH_BODY_BYTES
+                            || buffer.windows(4).any(|window| window == b"\r\n\r\n")
+                        {
+                            break;
+                        }
+                    }
+                    Err(_) => return failure(started, "tls_response_read_failed".to_owned(), None),
+                }
+            }
+            let text = String::from_utf8_lossy(&buffer);
+            let status = text
+                .lines()
+                .next()
+                .and_then(|line| line.split_whitespace().nth(1))
+                .and_then(|value| value.parse::<u16>().ok());
+            match status {
+                Some(code) if code == *expected_status => ProbeOutcome {
+                    success: true,
+                    latency_ms: elapsed_ms(started),
+                    status_code: Some(code),
+                    error_code: None,
+                },
+                Some(code) => ProbeOutcome {
+                    success: false,
+                    latency_ms: elapsed_ms(started),
+                    status_code: Some(code),
+                    error_code: Some("unexpected_status".to_owned()),
+                },
+                None => failure(started, "tls_response_invalid".to_owned(), None),
+            }
+        }
+        HealthCheckKind::Dns { .. } => unreachable!("DNS is handled before connect"),
     }
+}
+
+fn native_roots() -> Option<RootCertStore> {
+    let result = rustls_native_certs::load_native_certs();
+    if result.certs.is_empty() {
+        return None;
+    }
+    let mut store = RootCertStore::empty();
+    let (added, _) = store.add_parsable_certificates(result.certs);
+    (added > 0).then_some(store)
 }
 
 fn failure(started: Instant, code: String, status: Option<u16>) -> ProbeOutcome {
@@ -819,6 +1158,152 @@ fn elapsed_ms(started: Instant) -> u64 {
     started.elapsed().as_millis() as u64
 }
 
+/// Configuration for a bounded discovery/monitoring loop.
+#[derive(Debug, Clone)]
+pub struct MonitorOptions {
+    pub discovery: DiscoveryConfig,
+    pub interval_ms: u64,
+    pub health_checks: Vec<HealthCheckConfig>,
+    pub max_health_checks: usize,
+}
+
+impl Default for MonitorOptions {
+    fn default() -> Self {
+        Self {
+            discovery: DiscoveryConfig::default(),
+            interval_ms: 15_000,
+            health_checks: Vec::new(),
+            max_health_checks: 64,
+        }
+    }
+}
+
+impl MonitorOptions {
+    fn validate(&self) -> Result<(), ServiceError> {
+        if !(MIN_MONITOR_INTERVAL_MS..=MAX_MONITOR_INTERVAL_MS).contains(&self.interval_ms) {
+            return Err(ServiceError::InvalidField("interval_ms"));
+        }
+        if self.health_checks.len() > self.max_health_checks || self.health_checks.len() > 256 {
+            return Err(ServiceError::InvalidField("health_checks"));
+        }
+        let mut seen = BTreeSet::new();
+        for check in &self.health_checks {
+            check.validate()?;
+            if !seen.insert(check.check_id.clone()) {
+                return Err(ServiceError::InvalidField("duplicate_check_id"));
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HealthReport {
+    pub config: HealthCheckConfig,
+    pub state: HealthCheckState,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MonitorTick {
+    pub inventory: ServiceInventory,
+    pub samples: Vec<ServiceSample>,
+    pub changes: Vec<ServiceChange>,
+    pub health: Vec<HealthReport>,
+}
+
+#[derive(Debug)]
+struct HealthEntry {
+    config: HealthCheckConfig,
+    state: HealthCheckState,
+    last_run_ms: u64,
+}
+
+/// A bounded, caller-driven monitor. One [`ServiceMonitor::tick`] performs one
+/// discovery, one sample batch, one change comparison, and any due health
+/// probes. It never sleeps or spawns an unbounded loop.
+#[derive(Debug)]
+pub struct ServiceMonitor {
+    options: MonitorOptions,
+    sampler: ProcessSampler,
+    tracker: ServiceTracker,
+    health: BTreeMap<String, HealthEntry>,
+    cycles: u64,
+}
+
+impl ServiceMonitor {
+    pub fn new(options: MonitorOptions) -> Result<Self, ServiceError> {
+        options.validate()?;
+        let max_services = options.discovery.max_services;
+        let mut health = BTreeMap::new();
+        for check in &options.health_checks {
+            health.insert(
+                check.check_id.clone(),
+                HealthEntry {
+                    config: check.clone(),
+                    state: HealthCheckState::new(&check.check_id),
+                    last_run_ms: 0,
+                },
+            );
+        }
+        Ok(Self {
+            options,
+            sampler: ProcessSampler::new(MonitorConfig::default()),
+            tracker: ServiceTracker::new(max_services),
+            health,
+            cycles: 0,
+        })
+    }
+
+    pub fn cycles(&self) -> u64 {
+        self.cycles
+    }
+
+    /// Run one bounded cycle. Health probes run only when their interval has
+    /// elapsed; a probe never declares an outage or recovery by itself.
+    pub fn tick(&mut self) -> Result<MonitorTick, ServiceError> {
+        let inventory = discover(&self.options.discovery)?;
+        let samples = self.sampler.sample(&inventory);
+        let changes = self.tracker.observe(&inventory);
+        let now = inventory.generated_at_unix_ms;
+        for entry in self.health.values_mut() {
+            if now.saturating_sub(entry.last_run_ms) >= entry.config.interval_ms {
+                let outcome = probe(&entry.config);
+                entry.state.apply(outcome, &entry.config);
+                entry.last_run_ms = now;
+            }
+        }
+        self.cycles = self.cycles.saturating_add(1);
+        let health = self
+            .health
+            .values()
+            .map(|entry| HealthReport {
+                config: entry.config.clone(),
+                state: entry.state.clone(),
+            })
+            .collect();
+        Ok(MonitorTick {
+            inventory,
+            samples,
+            changes,
+            health,
+        })
+    }
+
+    /// Run a fixed number of cycles for tests and bounded jobs. This does not
+    /// sleep; a long-running caller supplies its own interval.
+    pub fn run_bounded(&mut self, cycles: usize) -> Result<Vec<MonitorTick>, ServiceError> {
+        let mut ticks = Vec::with_capacity(cycles.min(1_024));
+        for _ in 0..cycles {
+            ticks.push(self.tick()?);
+        }
+        Ok(ticks)
+    }
+
+    pub fn health_state(&self, check_id: &str) -> Option<&HealthCheckState> {
+        self.health.get(check_id).map(|entry| &entry.state)
+    }
+}
+
 // ---------------------------------------------------------------------------
 // /proc parsing
 // ---------------------------------------------------------------------------
@@ -830,6 +1315,7 @@ struct ProcStat {
     utime: u64,
     stime: u64,
     start_time_ticks: u64,
+    vsize: u64,
 }
 
 struct ProcStatus {
@@ -858,6 +1344,7 @@ fn read_stat(root: &Path) -> Result<Option<ProcStat>, ServiceError> {
     let utime = rest[11].parse().map_err(|_| ServiceError::Invalid)?;
     let stime = rest[12].parse().map_err(|_| ServiceError::Invalid)?;
     let start_time_ticks = rest[19].parse().map_err(|_| ServiceError::Invalid)?;
+    let vsize = rest[20].parse().unwrap_or(0);
     Ok(Some(ProcStat {
         name,
         state,
@@ -865,6 +1352,7 @@ fn read_stat(root: &Path) -> Result<Option<ProcStat>, ServiceError> {
         utime,
         stime,
         start_time_ticks,
+        vsize,
     }))
 }
 
@@ -971,16 +1459,308 @@ fn parse_cgroup_number(value: &str) -> Option<u64> {
     }
 }
 
-fn count_fds(root: &Path, max: usize) -> u32 {
-    match std::fs::read_dir(root.join("fd")) {
-        Ok(entries) => entries
-            .take(max)
-            .filter(|entry| entry.is_ok())
-            .count()
-            .try_into()
-            .unwrap_or(u32::MAX),
-        Err(_) => 0,
+fn scan_fds(root: &Path, max: usize) -> (u32, Vec<u64>) {
+    let mut count = 0u32;
+    let mut socket_inodes = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(root.join("fd")) {
+        for entry in entries.take(max) {
+            let Ok(entry) = entry else { continue };
+            count = count.saturating_add(1);
+            let Ok(target) = std::fs::read_link(entry.path()) else {
+                continue;
+            };
+            let target = target.to_string_lossy();
+            if let Some(rest) = target.strip_prefix("socket:[")
+                && let Some(inode) = rest.strip_suffix(']').and_then(|value| value.parse().ok())
+            {
+                socket_inodes.push(inode);
+            }
+        }
     }
+    (count, socket_inodes)
+}
+
+fn read_process_io(root: &Path) -> (u64, u64) {
+    let Ok(text) = read_bounded(&root.join("io"), 4 * 1024) else {
+        return (0, 0);
+    };
+    let mut read_bytes = 0;
+    let mut write_bytes = 0;
+    for line in text.lines() {
+        if let Some(value) = line.strip_prefix("read_bytes:") {
+            read_bytes = value.trim().parse().unwrap_or(0);
+        } else if let Some(value) = line.strip_prefix("write_bytes:") {
+            write_bytes = value.trim().parse().unwrap_or(0);
+        }
+    }
+    (read_bytes, write_bytes)
+}
+
+fn read_pressure(cgroup_root: &Path, cgroup: &str) -> Option<PressureStats> {
+    let root = cgroup_root.join(cgroup.trim_start_matches('/'));
+    if !root.is_dir() {
+        return None;
+    }
+    let cpu = read_pressure_file(&root.join("cpu.pressure"));
+    let memory = read_pressure_file(&root.join("memory.pressure"));
+    let io = read_pressure_file(&root.join("io.pressure"));
+    if cpu.is_none() && memory.is_none() && io.is_none() {
+        return None;
+    }
+    Some(PressureStats {
+        cpu_some_avg10: cpu,
+        memory_some_avg10: memory,
+        io_some_avg10: io,
+    })
+}
+
+fn read_pressure_file(path: &Path) -> Option<f64> {
+    let text = read_bounded(path, MAX_PRESSURE_BYTES).ok()?;
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("some ") {
+            for field in rest.split_whitespace() {
+                if let Some(value) = field.strip_prefix("avg10=") {
+                    return value.parse().ok();
+                }
+            }
+        }
+    }
+    None
+}
+
+fn read_listening_ports(proc_root: &Path) -> BTreeMap<u64, BTreeSet<u16>> {
+    let mut map: BTreeMap<u64, BTreeSet<u16>> = BTreeMap::new();
+    for (name, require_listen) in [
+        ("tcp", true),
+        ("tcp6", true),
+        ("udp", false),
+        ("udp6", false),
+    ] {
+        let Ok(text) = read_bounded(&proc_root.join("net").join(name), MAX_NET_BYTES) else {
+            continue;
+        };
+        for line in text.lines().skip(1) {
+            let fields: Vec<&str> = line.split_whitespace().collect();
+            if fields.len() < 10 {
+                continue;
+            }
+            let state = fields[3];
+            if require_listen {
+                if state != "0A" {
+                    continue;
+                }
+            } else if state != "07" {
+                continue;
+            }
+            let Some((_, port_hex)) = fields[1].rsplit_once(':') else {
+                continue;
+            };
+            let Ok(port) = u16::from_str_radix(port_hex, 16) else {
+                continue;
+            };
+            if port == 0 {
+                continue;
+            }
+            let Ok(inode) = fields[9].parse::<u64>() else {
+                continue;
+            };
+            if inode != 0 {
+                map.entry(inode).or_default().insert(port);
+            }
+        }
+    }
+    map
+}
+
+fn discover_systemd_units(
+    roots: &[PathBuf],
+    instances: &[ServiceInstance],
+    max: usize,
+) -> Vec<SystemdUnit> {
+    let mut units: BTreeMap<String, String> = BTreeMap::new();
+    for root in roots {
+        let Ok(entries) = std::fs::read_dir(root) else {
+            continue;
+        };
+        for entry in entries.take(max.saturating_mul(4)) {
+            let Ok(entry) = entry else { continue };
+            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            if !(name.ends_with(".service") || name.ends_with(".scope")) {
+                continue;
+            }
+            if units.len() >= max {
+                break;
+            }
+            if units.contains_key(&name) {
+                continue;
+            }
+            let description = read_bounded(&entry.path(), 16 * 1024)
+                .ok()
+                .and_then(|text| {
+                    text.lines()
+                        .find_map(|line| line.strip_prefix("Description="))
+                        .map(|value| sanitize(value, MAX_TEXT_CHARS))
+                })
+                .unwrap_or_default();
+            units.insert(name, description);
+        }
+    }
+    for instance in instances {
+        if let Some(unit) = instance.service_id.strip_prefix("unit:") {
+            let service = format!("{unit}.service");
+            let scope = format!("{unit}.scope");
+            if !units.contains_key(&service) && !units.contains_key(&scope) {
+                units.insert(service, String::new());
+            }
+        }
+    }
+    let mut output: Vec<SystemdUnit> = units
+        .into_iter()
+        .take(max)
+        .map(|(unit, description)| {
+            let stem = unit
+                .strip_suffix(".service")
+                .or_else(|| unit.strip_suffix(".scope"))
+                .unwrap_or(&unit);
+            let service_id = format!("unit:{stem}");
+            let count = instances
+                .iter()
+                .filter(|instance| instance.service_id == service_id)
+                .count();
+            SystemdUnit {
+                unit,
+                description,
+                state: if count > 0 { "active" } else { "inactive" }.to_owned(),
+                instances: count,
+            }
+        })
+        .collect();
+    output.sort_by(|left, right| left.unit.cmp(&right.unit));
+    output
+}
+
+fn load_manual_services(path: &Path) -> Result<Vec<RegisteredService>, ServiceError> {
+    if !path.exists() {
+        return Ok(Vec::new());
+    }
+    let text = read_bounded(path, MAX_MANUAL_BYTES)?;
+    let config: ManualServiceConfig =
+        serde_json::from_str(&text).map_err(|_| ServiceError::Invalid)?;
+    if config.schema_version != SERVICES_SCHEMA_VERSION
+        || config.services.len() > MAX_MANUAL_SERVICES
+    {
+        return Err(ServiceError::Invalid);
+    }
+    let mut seen = BTreeSet::new();
+    let mut services = Vec::new();
+    for service in config.services {
+        if !valid_service_id(&service.service_id)
+            || service.display_name.is_empty()
+            || service.display_name.chars().count() > MAX_TEXT_CHARS
+            || !seen.insert(service.service_id.clone())
+        {
+            return Err(ServiceError::Invalid);
+        }
+        services.push(RegisteredService {
+            service_id: service.service_id,
+            display_name: sanitize(&service.display_name, MAX_TEXT_CHARS),
+            description: sanitize(&service.description, MAX_TEXT_CHARS),
+        });
+    }
+    Ok(services)
+}
+
+fn valid_service_id(value: &str) -> bool {
+    !value.is_empty()
+        && value.chars().count() <= MAX_TEXT_CHARS
+        && value
+            .chars()
+            .all(|character| character.is_ascii_alphanumeric() || "-_.:".contains(character))
+}
+
+fn discover_containers(socket: &Path, max: usize) -> Result<Vec<ContainerSummary>, ServiceError> {
+    let body = unix_http_get(socket, &format!("/containers/json?limit={max}"))?;
+    if body.len() > MAX_CONTAINER_BYTES {
+        return Err(ServiceError::TooLarge);
+    }
+    let parsed: serde_json::Value =
+        serde_json::from_slice(&body).map_err(|_| ServiceError::Invalid)?;
+    let Some(items) = parsed.as_array() else {
+        return Err(ServiceError::Invalid);
+    };
+    let mut containers = Vec::new();
+    for item in items.iter().take(max) {
+        let Some(id) = item.get("Id").and_then(|value| value.as_str()) else {
+            continue;
+        };
+        let id = sanitize(id, 64);
+        if id.len() < 12 || !id.chars().all(|character| character.is_ascii_hexdigit()) {
+            continue;
+        }
+        let name = item
+            .get("Names")
+            .and_then(|value| value.as_array())
+            .and_then(|names| names.first())
+            .and_then(|value| value.as_str())
+            .map(|value| sanitize(value.trim_start_matches('/'), MAX_TEXT_CHARS))
+            .unwrap_or_default();
+        let image = item
+            .get("Image")
+            .and_then(|value| value.as_str())
+            .map(|value| sanitize(value, MAX_TEXT_CHARS))
+            .unwrap_or_default();
+        let state = item
+            .get("State")
+            .and_then(|value| value.as_str())
+            .map(|value| sanitize(value, 32))
+            .unwrap_or_default();
+        let short = &id[..12];
+        containers.push(ContainerSummary {
+            container_id: short.to_owned(),
+            service_id: format!("container:{short}"),
+            name,
+            image,
+            state,
+        });
+    }
+    Ok(containers)
+}
+
+fn unix_http_get(socket: &Path, path: &str) -> Result<Vec<u8>, ServiceError> {
+    use std::io::Write as _;
+    use std::os::unix::net::UnixStream;
+
+    let mut stream = UnixStream::connect(socket).map_err(|_| ServiceError::Unavailable)?;
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(2_000)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(2_000)));
+    let request = format!(
+        "GET {path} HTTP/1.1\r\nHost: localhost\r\nAccept: application/json\r\nConnection: close\r\n\r\n"
+    );
+    stream
+        .write_all(request.as_bytes())
+        .map_err(|_| ServiceError::Unavailable)?;
+    let mut buffer = Vec::new();
+    std::io::Read::by_ref(&mut stream)
+        .take((MAX_CONTAINER_BYTES + 64 * 1024) as u64)
+        .read_to_end(&mut buffer)
+        .map_err(|_| ServiceError::Unavailable)?;
+    let header_end = buffer
+        .windows(4)
+        .position(|window| window == b"\r\n\r\n")
+        .ok_or(ServiceError::Invalid)?;
+    let head = String::from_utf8_lossy(&buffer[..header_end]);
+    let status = head
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .and_then(|value| value.parse::<u16>().ok())
+        .ok_or(ServiceError::Invalid)?;
+    if status != 200 {
+        return Err(ServiceError::Unavailable);
+    }
+    Ok(buffer[header_end + 4..].to_vec())
 }
 
 fn read_bounded(path: &Path, max: usize) -> Result<String, ServiceError> {
@@ -1180,7 +1960,11 @@ mod tests {
             1,
             1,
         );
-        (dir, DiscoveryConfig::with_proc_root(root))
+        let mut config = DiscoveryConfig::with_proc_root(root);
+        config.container_socket = None;
+        config.systemd_unit_roots = Vec::new();
+        config.manual_services_path = None;
+        (dir, config)
     }
 
     #[test]
@@ -1466,5 +2250,311 @@ mod tests {
                 .iter()
                 .all(|instance| instance.cgroup_limits.is_none())
         );
+    }
+    #[test]
+    fn listening_ports_and_io_are_attributed_to_instances() {
+        let (dir, mut config) = fixture();
+        let root = dir.proc_root();
+        std::fs::create_dir_all(root.join("net")).expect("net dir");
+        std::fs::write(
+            root.join("net/tcp"),
+            "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n   0: 0100007F:1F90 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 12345 1 0 0 10 0\n   1: 0100007F:0050 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 99999 1 0 0 10 0\n",
+        )
+        .expect("tcp");
+        std::fs::write(
+            root.join("10/io"),
+            "rchar: 1\nwchar: 2\nsyscr: 3\nsyscw: 4\nread_bytes: 111\nwrite_bytes: 222\n",
+        )
+        .expect("io");
+        std::os::unix::fs::symlink("socket:[12345]", root.join("10/fd/9")).expect("socket fd");
+
+        let inventory = discover(&config).expect("discover");
+        let worker = inventory
+            .instances
+            .iter()
+            .find(|instance| instance.pid == 10)
+            .expect("pid 10");
+        assert_eq!(worker.listening_ports, vec![8080]);
+        assert_eq!(worker.io_read_bytes, 111);
+        assert_eq!(worker.io_write_bytes, 222);
+
+        config.collect_ports = false;
+        config.collect_io = false;
+        let inventory = discover(&config).expect("discover");
+        let worker = inventory
+            .instances
+            .iter()
+            .find(|instance| instance.pid == 10)
+            .expect("pid 10");
+        assert!(worker.listening_ports.is_empty());
+        assert_eq!(worker.io_read_bytes, 0);
+    }
+
+    #[test]
+    fn pressure_is_read_from_the_instance_cgroup() {
+        let (dir, mut config) = fixture();
+        config.cgroup_root = dir.0.join("cgroup");
+        let unit = config.cgroup_root.join("system.slice/worker.service");
+        std::fs::create_dir_all(&unit).expect("cgroup");
+        std::fs::write(
+            unit.join("cpu.pressure"),
+            "some avg10=1.25 avg60=0.50 avg300=0.10 total=5\n",
+        )
+        .expect("cpu pressure");
+        std::fs::write(
+            unit.join("memory.pressure"),
+            "some avg10=2.50 avg60=0.25 avg300=0.05 total=9\n",
+        )
+        .expect("mem pressure");
+        std::fs::write(
+            unit.join("io.pressure"),
+            "some avg10=0.00 avg60=0.00 avg300=0.00 total=0\n",
+        )
+        .expect("io pressure");
+
+        let inventory = discover(&config).expect("discover");
+        let worker = inventory
+            .instances
+            .iter()
+            .find(|instance| instance.pid == 10)
+            .expect("pid 10");
+        let pressure = worker.pressure.as_ref().expect("pressure");
+        assert_eq!(pressure.cpu_some_avg10, Some(1.25));
+        assert_eq!(pressure.memory_some_avg10, Some(2.50));
+        assert_eq!(pressure.io_some_avg10, Some(0.0));
+
+        config.collect_pressure = false;
+        let inventory = discover(&config).expect("discover");
+        assert!(
+            inventory
+                .instances
+                .iter()
+                .all(|instance| instance.pressure.is_none())
+        );
+    }
+
+    #[test]
+    fn systemd_units_are_enumerated_and_correlated() {
+        let (dir, mut config) = fixture();
+        let units = dir.0.join("units");
+        std::fs::create_dir_all(&units).expect("units");
+        std::fs::write(
+            units.join("worker.service"),
+            "[Unit]\nDescription=Example worker\n\n[Service]\nExecStart=/usr/bin/worker\n",
+        )
+        .expect("unit");
+        std::fs::write(units.join("idle.service"), "[Unit]\nDescription=Idle\n").expect("unit");
+        config.systemd_unit_roots = vec![units];
+
+        let inventory = discover(&config).expect("discover");
+        let worker = inventory
+            .systemd_units
+            .iter()
+            .find(|unit| unit.unit == "worker.service")
+            .expect("worker unit");
+        assert_eq!(worker.description, "Example worker");
+        assert_eq!(worker.state, "active");
+        assert_eq!(worker.instances, 2);
+        let idle = inventory
+            .systemd_units
+            .iter()
+            .find(|unit| unit.unit == "idle.service")
+            .expect("idle unit");
+        assert_eq!(idle.state, "inactive");
+        assert_eq!(idle.instances, 0);
+    }
+
+    #[test]
+    fn containers_are_discovered_over_a_unix_socket() {
+        use std::io::{Read as _, Write as _};
+        use std::os::unix::net::UnixListener;
+
+        let (dir, mut config) = fixture();
+        let socket = dir.0.join("containers.sock");
+        let listener = UnixListener::bind(&socket).expect("bind");
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let mut request = [0u8; 512];
+            let _ = stream.read(&mut request);
+            let body = r#"[
+                {"Id":"0123456789abcdef0123456789abcdef","Names":["/payments"],"Image":"example/payments:1","State":"running"},
+                {"Id":"bad","Names":["/ignored"],"Image":"x","State":"running"}
+            ]"#;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            stream.write_all(response.as_bytes()).expect("write");
+        });
+        config.container_socket = Some(socket);
+        let inventory = discover(&config).expect("discover");
+        server.join().expect("server");
+        assert_eq!(inventory.containers.len(), 1);
+        let container = &inventory.containers[0];
+        assert_eq!(container.container_id, "0123456789ab");
+        assert_eq!(container.service_id, "container:0123456789ab");
+        assert_eq!(container.name, "payments");
+        assert_eq!(container.image, "example/payments:1");
+        assert_eq!(container.state, "running");
+    }
+
+    #[test]
+    fn manual_service_registration_is_validated_and_merged() {
+        let (dir, mut config) = fixture();
+        let path = dir.0.join("manual.json");
+        std::fs::write(
+            &path,
+            r#"{"schema_version":1,"services":[
+                {"service_id":"logical:payments","display_name":"Payments","description":"Logical group"},
+                {"service_id":"logical:search","display_name":"Search"}
+            ]}"#,
+        )
+        .expect("manual");
+        config.manual_services_path = Some(path.clone());
+        let inventory = discover(&config).expect("discover");
+        assert_eq!(inventory.registered_services.len(), 2);
+        assert_eq!(
+            inventory.registered_services[0].service_id,
+            "logical:payments"
+        );
+        assert_eq!(
+            inventory.registered_services[0].description,
+            "Logical group"
+        );
+
+        std::fs::write(
+            &path,
+            r#"{"schema_version":1,"services":[
+                {"service_id":"logical:payments","display_name":"Payments"},
+                {"service_id":"logical:payments","display_name":"Duplicate"}
+            ]}"#,
+        )
+        .expect("manual");
+        assert!(matches!(discover(&config), Err(ServiceError::Invalid)));
+    }
+
+    #[test]
+    fn monitor_runs_bounded_cycles_and_health_checks() {
+        use std::net::TcpListener;
+
+        let (dir, config) = fixture();
+        let listener = TcpListener::bind("127.0.0.1:0").expect("listener");
+        let port = listener.local_addr().expect("addr").port();
+        let health = HealthCheckConfig {
+            check_id: "worker-tcp".to_owned(),
+            service_id: "unit:worker".to_owned(),
+            host: "127.0.0.1".to_owned(),
+            port,
+            kind: HealthCheckKind::Tcp,
+            interval_ms: 1_000,
+            timeout_ms: 500,
+            failure_threshold: 1,
+            recovery_threshold: 1,
+        };
+        let options = MonitorOptions {
+            discovery: config,
+            interval_ms: 1_000,
+            health_checks: vec![health],
+            max_health_checks: 4,
+        };
+        let mut monitor = ServiceMonitor::new(options).expect("monitor");
+        let ticks = monitor.run_bounded(2).expect("ticks");
+        assert_eq!(ticks.len(), 2);
+        assert_eq!(monitor.cycles(), 2);
+        assert_eq!(ticks[0].inventory.instances.len(), 4);
+        assert!(!ticks[0].samples.is_empty());
+        assert!(!ticks[0].changes.is_empty());
+        assert_eq!(ticks[0].health.len(), 1);
+        assert_eq!(ticks[0].health[0].state.status, HealthStatus::Up);
+        assert_eq!(
+            monitor.health_state("worker-tcp").expect("state").status,
+            HealthStatus::Up
+        );
+        drop(listener);
+        let _ = dir;
+    }
+    #[test]
+    fn dns_probe_checks_resolution_and_expected_address() {
+        let config = HealthCheckConfig {
+            check_id: "dns".to_owned(),
+            service_id: "unit:worker".to_owned(),
+            host: "localhost".to_owned(),
+            port: 80,
+            kind: HealthCheckKind::Dns {
+                expected_ip: Some("127.0.0.1".to_owned()),
+            },
+            interval_ms: 1_000,
+            timeout_ms: 500,
+            failure_threshold: 1,
+            recovery_threshold: 1,
+        };
+        assert!(probe(&config).success);
+        let config = HealthCheckConfig {
+            kind: HealthCheckKind::Dns {
+                expected_ip: Some("192.0.2.1".to_owned()),
+            },
+            ..config
+        };
+        let outcome = probe(&config);
+        assert!(!outcome.success);
+        assert_eq!(
+            outcome.error_code.as_deref(),
+            Some("dns_unexpected_address")
+        );
+    }
+
+    #[test]
+    fn https_probe_verifies_a_pinned_certificate() {
+        use rcgen::generate_simple_self_signed;
+        use rustls::ServerConfig;
+        use rustls::pki_types::PrivatePkcs8KeyDer;
+        use std::io::Write as _;
+        use std::net::TcpListener;
+
+        let certified = generate_simple_self_signed(vec!["localhost".to_owned()]).expect("cert");
+        let certificate = certified.cert.der().clone();
+        let key = PrivatePkcs8KeyDer::from(certified.signing_key.serialize_der());
+        let server_config = ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(vec![certificate.clone()], key.into())
+            .expect("server config");
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().expect("accept");
+            let connection =
+                rustls::ServerConnection::new(Arc::new(server_config)).expect("connection");
+            let mut tls = rustls::StreamOwned::new(connection, stream);
+            let mut buffer = [0u8; 1024];
+            let _ = tls.read(&mut buffer);
+            tls.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .expect("write");
+        });
+
+        let config = HealthCheckConfig {
+            check_id: "https".to_owned(),
+            service_id: "unit:worker".to_owned(),
+            host: "localhost".to_owned(),
+            port,
+            kind: HealthCheckKind::Https {
+                path: "/health".to_owned(),
+                expected_status: 200,
+            },
+            interval_ms: 3_000,
+            timeout_ms: 2_000,
+            failure_threshold: 1,
+            recovery_threshold: 1,
+        };
+        let mut roots = RootCertStore::empty();
+        roots.add(certificate).expect("root");
+        let outcome = probe_with_roots(&config, Some(roots));
+        assert!(outcome.success, "{outcome:?}");
+        assert_eq!(outcome.status_code, Some(200));
+        server.join().expect("server");
+
+        // Without the pinned root, verification fails closed.
+        let outcome = probe_with_roots(&config, Some(RootCertStore::empty()));
+        assert!(!outcome.success);
     }
 }

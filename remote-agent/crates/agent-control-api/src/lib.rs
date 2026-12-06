@@ -24,7 +24,10 @@ use std::sync::{Arc, Mutex};
 
 use agent_authorization::{Approval, AuthorizationError, GrantEnvelope};
 use agent_contracts::{JobAssignment, MAX_MESSAGE_BYTES, ResultStatus, validate_id};
-use agent_control::{ControlJob, ManagedService, ReconciliationResolution};
+use agent_control::{
+    ControlJob, InventoryMetadata, ManagedHealthCheck, ManagedMetricSample, ManagedService,
+    ReconciliationResolution,
+};
 use agent_control_plane::{ControlPlane, ControlPlaneError, JobSubmission};
 use agent_dispatch::{
     DispatchError, DispatchFailurePolicy, DispatchPlan as SharedPlan, mark_dispatched,
@@ -232,7 +235,55 @@ fn job_view(job: &ControlJob) -> v1::JobView {
     }
 }
 
-fn service_view(service: &ManagedService) -> v1::ServiceView {
+fn pressure_view(pressure: &agent_control::ManagedPressure) -> v1::ServicePressureView {
+    v1::ServicePressureView {
+        cpu_some_avg10: pressure.cpu_some_avg10.unwrap_or(0.0),
+        memory_some_avg10: pressure.memory_some_avg10.unwrap_or(0.0),
+        io_some_avg10: pressure.io_some_avg10.unwrap_or(0.0),
+        cpu_present: pressure.cpu_some_avg10.is_some(),
+        memory_present: pressure.memory_some_avg10.is_some(),
+        io_present: pressure.io_some_avg10.is_some(),
+    }
+}
+
+fn metric_view(sample: &ManagedMetricSample) -> v1::ServiceMetricView {
+    v1::ServiceMetricView {
+        instance_id: sample.instance_id.clone(),
+        pid: sample.pid,
+        sampled_at_unix_ms: sample.sampled_at_unix_ms,
+        cpu_percent: sample.cpu_percent.unwrap_or(0.0),
+        cpu_measured: sample.cpu_percent.is_some(),
+        rss_kib: sample.rss_kib.unwrap_or(0),
+        threads: sample.threads.unwrap_or(0),
+        fd_count: sample.fd_count.unwrap_or(0),
+        uptime_ms: sample.uptime_ms.unwrap_or(0),
+        vsz_kib: sample.vsz_kib.unwrap_or(0),
+        io_read_bytes: sample.io_read_bytes.unwrap_or(0),
+        io_write_bytes: sample.io_write_bytes.unwrap_or(0),
+        pressure: sample.pressure.as_ref().map(pressure_view),
+    }
+}
+
+fn health_view(check: &ManagedHealthCheck) -> v1::ServiceHealthView {
+    v1::ServiceHealthView {
+        check_id: check.check_id.clone(),
+        service_id: check.service_id.clone(),
+        status: check.status.clone(),
+        consecutive_failures: check.consecutive_failures,
+        consecutive_successes: check.consecutive_successes,
+        last_success: check.last_success,
+        latency_ms: check.latency_ms,
+        status_code: check.status_code.unwrap_or(0),
+        error_code: check.error_code.clone(),
+    }
+}
+
+fn service_view(
+    service: &ManagedService,
+    metadata: Option<&InventoryMetadata>,
+    metrics: &[ManagedMetricSample],
+    health: &[ManagedHealthCheck],
+) -> v1::ServiceView {
     v1::ServiceView {
         tenant_id: service.tenant_id.clone(),
         host_id: service.host_id.clone(),
@@ -260,8 +311,46 @@ fn service_view(service: &ManagedService) -> v1::ServiceView {
                 uptime_ms: instance.uptime_ms,
                 cpu_percent: instance.cpu_percent.unwrap_or(0.0),
                 cpu_measured: instance.cpu_percent.is_some(),
+                vsz_kib: instance.vsz_kib,
+                io_read_bytes: instance.io_read_bytes,
+                io_write_bytes: instance.io_write_bytes,
+                listening_ports: instance.listening_ports.clone(),
+                pressure: instance.pressure.as_ref().map(pressure_view),
+                container_id: instance.container_id.clone(),
             })
             .collect(),
+        systemd_units: metadata
+            .into_iter()
+            .flat_map(|metadata| &metadata.systemd_units)
+            .map(|unit| v1::SystemdUnitView {
+                unit: unit.unit.clone(),
+                description: unit.description.clone(),
+                state: unit.state.clone(),
+                instances: unit.instances,
+            })
+            .collect(),
+        containers: metadata
+            .into_iter()
+            .flat_map(|metadata| &metadata.containers)
+            .map(|container| v1::ContainerView {
+                container_id: container.container_id.clone(),
+                service_id: container.service_id.clone(),
+                name: container.name.clone(),
+                image: container.image.clone(),
+                state: container.state.clone(),
+            })
+            .collect(),
+        registered_services: metadata
+            .into_iter()
+            .flat_map(|metadata| &metadata.registered_services)
+            .map(|service| v1::RegisteredServiceView {
+                service_id: service.service_id.clone(),
+                display_name: service.display_name.clone(),
+                description: service.description.clone(),
+            })
+            .collect(),
+        metrics: metrics.iter().map(metric_view).collect(),
+        health: health.iter().map(health_view).collect(),
     }
 }
 
@@ -637,7 +726,10 @@ impl v1::control_api_server::ControlApi for ControlApi {
         let services = lock(&self.control)?.store().services(&message.tenant_id);
         Ok(Response::new(v1::ListServicesResponse {
             api_version: API_VERSION,
-            services: services.iter().map(service_view).collect(),
+            services: services
+                .iter()
+                .map(|service| service_view(service, None, &[], &[]))
+                .collect(),
         }))
     }
 
@@ -653,7 +745,16 @@ impl v1::control_api_server::ControlApi for ControlApi {
             .store()
             .service(&message.tenant_id, &message.service_id)
             .ok_or_else(|| Status::not_found("service_not_found"))?;
-        let view = service_view(service);
+        let store = control.store();
+        let metadata = store
+            .inventory_metadata(&message.tenant_id)
+            .into_iter()
+            .find(|metadata| {
+                metadata.host_id == service.host_id && metadata.agent_id == service.agent_id
+            });
+        let metrics = store.service_metrics(&message.tenant_id, &message.service_id);
+        let health = store.service_health(&message.tenant_id, &message.service_id);
+        let view = service_view(service, metadata.as_ref(), &metrics, &health);
         Ok(Response::new(v1::ServiceResponse {
             api_version: API_VERSION,
             service: Some(view),
@@ -1423,6 +1524,12 @@ mod tests {
                         fd_count: 9,
                         uptime_ms: 60_000,
                         cpu_percent: Some(3.5),
+                        vsz_kib: 4_096,
+                        io_read_bytes: 0,
+                        io_write_bytes: 0,
+                        listening_ports: Vec::new(),
+                        pressure: None,
+                        container_id: String::new(),
                     }],
                 }],
             )

@@ -1000,6 +1000,18 @@ impl TransportService {
                             fd_count: instance.fd_count,
                             uptime_ms: instance.uptime_ms,
                             cpu_percent: instance.cpu_percent,
+                            vsz_kib: instance.vsz_kib,
+                            io_read_bytes: instance.io_read_bytes,
+                            io_write_bytes: instance.io_write_bytes,
+                            listening_ports: instance.listening_ports.clone(),
+                            pressure: instance.pressure.as_ref().map(|pressure| {
+                                agent_control::ManagedPressure {
+                                    cpu_some_avg10: pressure.cpu_some_avg10,
+                                    memory_some_avg10: pressure.memory_some_avg10,
+                                    io_some_avg10: pressure.io_some_avg10,
+                                }
+                            }),
+                            container_id: instance.container_id.clone(),
                         });
                 }
                 let services: Vec<ManagedService> = grouped
@@ -1014,17 +1026,150 @@ impl TransportService {
                         instances,
                     })
                     .collect();
+                let systemd_units = report
+                    .systemd_units
+                    .iter()
+                    .map(|unit| agent_control::ManagedSystemdUnit {
+                        unit: unit.unit.clone(),
+                        description: unit.description.clone(),
+                        state: unit.state.clone(),
+                        instances: unit.instances,
+                    })
+                    .collect();
+                let containers = report
+                    .containers
+                    .iter()
+                    .map(|container| agent_control::ManagedContainer {
+                        container_id: container.container_id.clone(),
+                        service_id: container.service_id.clone(),
+                        name: container.name.clone(),
+                        image: container.image.clone(),
+                        state: container.state.clone(),
+                    })
+                    .collect();
+                let registered_services = report
+                    .registered_services
+                    .iter()
+                    .map(|service| agent_control::ManagedRegisteredService {
+                        service_id: service.service_id.clone(),
+                        display_name: service.display_name.clone(),
+                        description: service.description.clone(),
+                    })
+                    .collect();
                 let mut authority = self.inner.authority.lock().ok()?;
                 let EnrollmentSource::Durable(store) = &mut *authority else {
                     return Some(server_error("service_inventory_requires_durable_store", ""));
                 };
-                match store.record_service_inventory(
+                match store.record_service_inventory_with_metadata(
                     &identity.0,
                     &identity.1,
                     &identity.2,
                     report.generated_at_unix_ms,
                     report.truncated,
                     services,
+                    systemd_units,
+                    containers,
+                    registered_services,
+                ) {
+                    Ok(_) => None,
+                    Err(error) => Some(server_error(error.code(), "")),
+                }
+            }
+            agent_message::Body::ServiceMetrics(report) => {
+                if agent_contracts::validate_service_metrics(&report).is_err() {
+                    return Some(server_error("invalid_service_metrics", ""));
+                }
+                let observed = report
+                    .samples
+                    .iter()
+                    .map(|sample| sample.sampled_at_unix_ms)
+                    .max()?;
+                let identity = {
+                    let session = session.lock().ok()?;
+                    (
+                        session.tenant_id().to_owned(),
+                        session.host_id().to_owned(),
+                        session.agent_id().to_owned(),
+                    )
+                };
+                let samples = report
+                    .samples
+                    .iter()
+                    .map(|sample| agent_control::ManagedMetricSample {
+                        service_id: sample.service_id.clone(),
+                        instance_id: sample.instance_id.clone(),
+                        pid: sample.pid,
+                        sampled_at_unix_ms: sample.sampled_at_unix_ms,
+                        cpu_percent: sample.cpu_percent,
+                        rss_kib: sample.rss_kib,
+                        threads: sample.threads,
+                        fd_count: sample.fd_count,
+                        uptime_ms: sample.uptime_ms,
+                        vsz_kib: sample.vsz_kib,
+                        io_read_bytes: sample.io_read_bytes,
+                        io_write_bytes: sample.io_write_bytes,
+                        pressure: sample.pressure.as_ref().map(|pressure| {
+                            agent_control::ManagedPressure {
+                                cpu_some_avg10: pressure.cpu_some_avg10,
+                                memory_some_avg10: pressure.memory_some_avg10,
+                                io_some_avg10: pressure.io_some_avg10,
+                            }
+                        }),
+                    })
+                    .collect();
+                let mut authority = self.inner.authority.lock().ok()?;
+                let EnrollmentSource::Durable(store) = &mut *authority else {
+                    return Some(server_error("service_metrics_requires_durable_store", ""));
+                };
+                match store.record_service_metrics(
+                    &identity.0,
+                    &identity.1,
+                    &identity.2,
+                    observed,
+                    samples,
+                ) {
+                    Ok(_) => None,
+                    Err(error) => Some(server_error(error.code(), "")),
+                }
+            }
+            agent_message::Body::ServiceHealth(report) => {
+                if agent_contracts::validate_service_health(&report).is_err() {
+                    return Some(server_error("invalid_service_health", ""));
+                }
+                let identity = {
+                    let session = session.lock().ok()?;
+                    (
+                        session.tenant_id().to_owned(),
+                        session.host_id().to_owned(),
+                        session.agent_id().to_owned(),
+                    )
+                };
+                let checks = report
+                    .checks
+                    .iter()
+                    .map(|check| agent_control::ManagedHealthCheck {
+                        check_id: check.check_id.clone(),
+                        service_id: check.service_id.clone(),
+                        status: check.status.clone(),
+                        consecutive_failures: check.consecutive_failures,
+                        consecutive_successes: check.consecutive_successes,
+                        last_success: check.last_success,
+                        latency_ms: check.latency_ms,
+                        status_code: check.status_code,
+                        error_code: check.error_code.clone(),
+                    })
+                    .collect();
+                let observed = now_unix_ms();
+                let mut authority = self.inner.authority.lock().ok()?;
+                let EnrollmentSource::Durable(store) = &mut *authority else {
+                    return Some(server_error("service_health_requires_durable_store", ""));
+                };
+                match store.record_service_health(
+                    &identity.0,
+                    &identity.1,
+                    &identity.2,
+                    observed,
+                    checks,
                 ) {
                     Ok(_) => None,
                     Err(error) => Some(server_error(error.code(), "")),
@@ -2354,7 +2499,21 @@ mod tests {
                 fd_count: 7,
                 uptime_ms: 60_000,
                 cpu_percent: Some(2.5),
+                vsz_kib: 4096,
+                io_read_bytes: 10,
+                io_write_bytes: 20,
+                listening_ports: vec![8080],
+                pressure: None,
+                container_id: String::new(),
             }],
+            systemd_units: vec![agent_contracts::SystemdUnitReport {
+                unit: "worker.service".to_owned(),
+                description: "Worker".to_owned(),
+                state: "active".to_owned(),
+                instances: 1,
+            }],
+            containers: Vec::new(),
+            registered_services: Vec::new(),
         }
     }
 

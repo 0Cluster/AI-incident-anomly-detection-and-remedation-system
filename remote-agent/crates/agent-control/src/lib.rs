@@ -19,7 +19,7 @@
 //! that boundary exists. Plaintext enrollment tokens are returned once and are
 //! never written to the log; only SHA-256 hashes and public keys are stored.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Seek, SeekFrom, Write};
@@ -277,6 +277,18 @@ pub struct ManagedServiceInstance {
     pub fd_count: u32,
     pub uptime_ms: u64,
     pub cpu_percent: Option<f64>,
+    #[serde(default)]
+    pub vsz_kib: u64,
+    #[serde(default)]
+    pub io_read_bytes: u64,
+    #[serde(default)]
+    pub io_write_bytes: u64,
+    #[serde(default)]
+    pub listening_ports: Vec<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pressure: Option<ManagedPressure>,
+    #[serde(default)]
+    pub container_id: String,
 }
 
 /// A service reported by one agent on one host. Inventory and point-in-time
@@ -309,6 +321,87 @@ impl ManagedService {
     }
 }
 
+/// Bounded pressure-stall information for one metric sample.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ManagedPressure {
+    pub cpu_some_avg10: Option<f64>,
+    pub memory_some_avg10: Option<f64>,
+    pub io_some_avg10: Option<f64>,
+}
+
+/// One point-in-time metric sample retained in a bounded in-memory history.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ManagedMetricSample {
+    pub service_id: String,
+    pub instance_id: String,
+    pub pid: u32,
+    pub sampled_at_unix_ms: u64,
+    pub cpu_percent: Option<f64>,
+    pub rss_kib: Option<u64>,
+    pub threads: Option<u32>,
+    pub fd_count: Option<u32>,
+    pub uptime_ms: Option<u64>,
+    pub vsz_kib: Option<u64>,
+    pub io_read_bytes: Option<u64>,
+    pub io_write_bytes: Option<u64>,
+    pub pressure: Option<ManagedPressure>,
+}
+
+/// Latest thresholded health state for one check.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ManagedHealthCheck {
+    pub check_id: String,
+    pub service_id: String,
+    pub status: String,
+    pub consecutive_failures: u32,
+    pub consecutive_successes: u32,
+    pub last_success: bool,
+    pub latency_ms: u64,
+    pub status_code: Option<u32>,
+    pub error_code: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ManagedSystemdUnit {
+    pub unit: String,
+    pub description: String,
+    pub state: String,
+    pub instances: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ManagedContainer {
+    pub container_id: String,
+    pub service_id: String,
+    pub name: String,
+    pub image: String,
+    pub state: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ManagedRegisteredService {
+    pub service_id: String,
+    pub display_name: String,
+    pub description: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InventoryMetadata {
+    pub tenant_id: String,
+    pub host_id: String,
+    pub agent_id: String,
+    pub observed_at_unix_ms: u64,
+    pub systemd_units: Vec<ManagedSystemdUnit>,
+    pub containers: Vec<ManagedContainer>,
+    pub registered_services: Vec<ManagedRegisteredService>,
+}
+
+pub const MAX_METRIC_HISTORY: usize = 32;
+pub const MAX_METRIC_SERIES: usize = 4_096;
+pub const MAX_METRICS_PER_REPORT: usize = 1_024;
+pub const MAX_HEALTH_CHECKS_PER_REPORT: usize = 256;
+pub const MAX_STORED_HEALTH_CHECKS: usize = 4_096;
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 struct ServiceInventorySnapshot {
     tenant_id: String,
@@ -317,6 +410,30 @@ struct ServiceInventorySnapshot {
     observed_at_unix_ms: u64,
     truncated: bool,
     services: Vec<ManagedService>,
+    #[serde(default)]
+    systemd_units: Vec<ManagedSystemdUnit>,
+    #[serde(default)]
+    containers: Vec<ManagedContainer>,
+    #[serde(default)]
+    registered_services: Vec<ManagedRegisteredService>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct ServiceMetricsSnapshot {
+    tenant_id: String,
+    host_id: String,
+    agent_id: String,
+    observed_at_unix_ms: u64,
+    samples: Vec<ManagedMetricSample>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct ServiceHealthSnapshot {
+    tenant_id: String,
+    host_id: String,
+    agent_id: String,
+    observed_at_unix_ms: u64,
+    checks: Vec<ManagedHealthCheck>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -461,6 +578,9 @@ struct State {
     session_tokens: BTreeMap<String, String>,
     reconciliations: BTreeMap<(String, String), Vec<ReconciliationRecord>>,
     services: BTreeMap<(String, String), ManagedService>,
+    inventory_metadata: BTreeMap<(String, String, String), InventoryMetadata>,
+    metrics: BTreeMap<(String, String, String), VecDeque<ManagedMetricSample>>,
+    health: BTreeMap<(String, String, String), ManagedHealthCheck>,
 }
 
 /// File-backed control-plane store. Dropping it releases the exclusive lock.
@@ -1129,6 +1249,33 @@ impl ControlStore {
         truncated: bool,
         services: Vec<ManagedService>,
     ) -> Result<usize, ControlError> {
+        self.record_service_inventory_with_metadata(
+            tenant_id,
+            host_id,
+            agent_id,
+            observed_at_unix_ms,
+            truncated,
+            services,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        )
+    }
+
+    /// Replace one agent's inventory and its bounded metadata annotations.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_service_inventory_with_metadata(
+        &mut self,
+        tenant_id: &str,
+        host_id: &str,
+        agent_id: &str,
+        observed_at_unix_ms: u64,
+        truncated: bool,
+        services: Vec<ManagedService>,
+        systemd_units: Vec<ManagedSystemdUnit>,
+        containers: Vec<ManagedContainer>,
+        registered_services: Vec<ManagedRegisteredService>,
+    ) -> Result<usize, ControlError> {
         let count = services.len();
         self.append(
             Event::ServiceInventoryReported(Box::new(ServiceInventorySnapshot {
@@ -1138,6 +1285,56 @@ impl ControlStore {
                 observed_at_unix_ms,
                 truncated,
                 services,
+                systemd_units,
+                containers,
+                registered_services,
+            })),
+            observed_at_unix_ms,
+        )?;
+        Ok(count)
+    }
+
+    /// Record a bounded batch of metric samples. Samples are kept in a bounded
+    /// in-memory history and are never written to MySQL by this layer.
+    pub fn record_service_metrics(
+        &mut self,
+        tenant_id: &str,
+        host_id: &str,
+        agent_id: &str,
+        observed_at_unix_ms: u64,
+        samples: Vec<ManagedMetricSample>,
+    ) -> Result<usize, ControlError> {
+        let count = samples.len();
+        self.append(
+            Event::ServiceMetricsReported(Box::new(ServiceMetricsSnapshot {
+                tenant_id: tenant_id.to_owned(),
+                host_id: host_id.to_owned(),
+                agent_id: agent_id.to_owned(),
+                observed_at_unix_ms,
+                samples,
+            })),
+            observed_at_unix_ms,
+        )?;
+        Ok(count)
+    }
+
+    /// Record the latest thresholded health state for one agent.
+    pub fn record_service_health(
+        &mut self,
+        tenant_id: &str,
+        host_id: &str,
+        agent_id: &str,
+        observed_at_unix_ms: u64,
+        checks: Vec<ManagedHealthCheck>,
+    ) -> Result<usize, ControlError> {
+        let count = checks.len();
+        self.append(
+            Event::ServiceHealthReported(Box::new(ServiceHealthSnapshot {
+                tenant_id: tenant_id.to_owned(),
+                host_id: host_id.to_owned(),
+                agent_id: agent_id.to_owned(),
+                observed_at_unix_ms,
+                checks,
             })),
             observed_at_unix_ms,
         )?;
@@ -1161,6 +1358,46 @@ impl ControlStore {
 
     pub fn service_count(&self) -> usize {
         self.state.services.len()
+    }
+
+    pub fn inventory_metadata(&self, tenant_id: &str) -> Vec<InventoryMetadata> {
+        self.state
+            .inventory_metadata
+            .values()
+            .filter(|metadata| metadata.tenant_id == tenant_id)
+            .cloned()
+            .collect()
+    }
+
+    /// Bounded metric history for one service, oldest first.
+    pub fn service_metrics(&self, tenant_id: &str, service_id: &str) -> Vec<ManagedMetricSample> {
+        let mut samples = Vec::new();
+        for ((tenant, service, _), history) in &self.state.metrics {
+            if tenant == tenant_id && service == service_id {
+                samples.extend(history.iter().cloned());
+            }
+        }
+        samples.sort_by_key(|sample| sample.sampled_at_unix_ms);
+        samples.truncate(MAX_METRIC_HISTORY * 64);
+        samples
+    }
+
+    /// Latest health check state for one service.
+    pub fn service_health(&self, tenant_id: &str, service_id: &str) -> Vec<ManagedHealthCheck> {
+        self.state
+            .health
+            .iter()
+            .filter(|((tenant, service, _), _)| tenant == tenant_id && service == service_id)
+            .map(|(_, check)| check.clone())
+            .collect()
+    }
+
+    pub fn metric_sample_count(&self) -> usize {
+        self.state.metrics.values().map(VecDeque::len).sum()
+    }
+
+    pub fn health_check_count(&self) -> usize {
+        self.state.health.len()
     }
 
     /// Resolve a dispatched job whose delivery outcome is uncertain.
@@ -1336,6 +1573,8 @@ enum Event {
     JobStateChanged(JobTransition),
     JobReconciled(ReconciliationRecord),
     ServiceInventoryReported(Box<ServiceInventorySnapshot>),
+    ServiceMetricsReported(Box<ServiceMetricsSnapshot>),
+    ServiceHealthReported(Box<ServiceHealthSnapshot>),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1803,6 +2042,8 @@ impl State {
                 Ok(())
             }
             Event::ServiceInventoryReported(snapshot) => self.validate_service_snapshot(snapshot),
+            Event::ServiceMetricsReported(snapshot) => self.validate_service_metrics(snapshot),
+            Event::ServiceHealthReported(snapshot) => self.validate_service_health(snapshot),
         }
     }
 
@@ -1870,9 +2111,170 @@ impl State {
                     || instance
                         .cpu_percent
                         .is_some_and(|cpu| !cpu.is_finite() || cpu < 0.0 || cpu > 102_400.0)
+                    || instance.vsz_kib > 1 << 50
+                    || instance.io_read_bytes > 1 << 50
+                    || instance.io_write_bytes > 1 << 50
+                    || instance.listening_ports.len() > 64
+                    || instance.listening_ports.contains(&0)
+                    || instance.container_id.chars().count() > 128
                 {
                     return Err(ControlError::InvalidField("instance"));
                 }
+                if let Some(pressure) = &instance.pressure {
+                    for value in [
+                        pressure.cpu_some_avg10,
+                        pressure.memory_some_avg10,
+                        pressure.io_some_avg10,
+                    ] {
+                        if value.is_some_and(|value| {
+                            !value.is_finite() || !(0.0..=100_000.0).contains(&value)
+                        }) {
+                            return Err(ControlError::InvalidField("pressure"));
+                        }
+                    }
+                }
+            }
+        }
+        if snapshot.systemd_units.len() > 512 {
+            return Err(ControlError::InvalidField("systemd_units"));
+        }
+        for unit in &snapshot.systemd_units {
+            validate_id(&unit.unit, "unit").map_err(|_| ControlError::InvalidField("unit"))?;
+            if unit.description.chars().count() > 512
+                || unit.description.chars().any(char::is_control)
+                || unit.state.chars().count() > 32
+            {
+                return Err(ControlError::InvalidField("unit"));
+            }
+        }
+        if snapshot.containers.len() > 128 {
+            return Err(ControlError::InvalidField("containers"));
+        }
+        for container in &snapshot.containers {
+            validate_id(&container.container_id, "container_id")
+                .map_err(|_| ControlError::InvalidField("container_id"))?;
+            validate_id(&container.service_id, "service_id")
+                .map_err(|_| ControlError::InvalidField("service_id"))?;
+        }
+        if snapshot.registered_services.len() > 256 {
+            return Err(ControlError::InvalidField("registered_services"));
+        }
+        for service in &snapshot.registered_services {
+            validate_id(&service.service_id, "service_id")
+                .map_err(|_| ControlError::InvalidField("service_id"))?;
+            validate_id(&service.display_name, "display_name")
+                .map_err(|_| ControlError::InvalidField("display_name"))?;
+        }
+        Ok(())
+    }
+
+    fn validate_agent_binding(
+        &self,
+        tenant_id: &str,
+        host_id: &str,
+        agent_id: &str,
+    ) -> Result<(), ControlError> {
+        validate_id(tenant_id, "tenant_id").map_err(|_| ControlError::InvalidField("tenant_id"))?;
+        validate_id(host_id, "host_id").map_err(|_| ControlError::InvalidField("host_id"))?;
+        validate_id(agent_id, "agent_id").map_err(|_| ControlError::InvalidField("agent_id"))?;
+        let agent = self
+            .agents
+            .get(&(tenant_id.to_owned(), agent_id.to_owned()))
+            .ok_or_else(|| ControlError::NotFound {
+                kind: "agent",
+                id: agent_id.to_owned(),
+            })?;
+        if agent.host_id != host_id {
+            return Err(ControlError::InvalidField("host_id"));
+        }
+        Ok(())
+    }
+
+    fn validate_service_metrics(
+        &self,
+        snapshot: &ServiceMetricsSnapshot,
+    ) -> Result<(), ControlError> {
+        self.validate_agent_binding(&snapshot.tenant_id, &snapshot.host_id, &snapshot.agent_id)?;
+        validate_timestamp(snapshot.observed_at_unix_ms)?;
+        if snapshot.samples.len() > MAX_METRICS_PER_REPORT {
+            return Err(ControlError::InvalidField("service_metrics"));
+        }
+        for sample in &snapshot.samples {
+            validate_id(&sample.service_id, "service_id")
+                .map_err(|_| ControlError::InvalidField("service_id"))?;
+            validate_id(&sample.instance_id, "instance_id")
+                .map_err(|_| ControlError::InvalidField("instance_id"))?;
+            if sample.pid == 0 || sample.sampled_at_unix_ms == 0 {
+                return Err(ControlError::InvalidField("sample"));
+            }
+            if sample
+                .cpu_percent
+                .is_some_and(|cpu| !cpu.is_finite() || !(0.0..=102_400.0).contains(&cpu))
+            {
+                return Err(ControlError::InvalidField("cpu_percent"));
+            }
+            if sample.rss_kib.unwrap_or(0) > 1 << 40
+                || sample.vsz_kib.unwrap_or(0) > 1 << 50
+                || sample.io_read_bytes.unwrap_or(0) > 1 << 50
+                || sample.io_write_bytes.unwrap_or(0) > 1 << 50
+                || sample.fd_count.unwrap_or(0) > 1_000_000
+            {
+                return Err(ControlError::InvalidField("sample"));
+            }
+            if sample
+                .threads
+                .is_some_and(|threads| threads == 0 || threads > 65_536)
+            {
+                return Err(ControlError::InvalidField("threads"));
+            }
+            if let Some(pressure) = &sample.pressure {
+                for value in [
+                    pressure.cpu_some_avg10,
+                    pressure.memory_some_avg10,
+                    pressure.io_some_avg10,
+                ] {
+                    if value.is_some_and(|value| {
+                        !value.is_finite() || !(0.0..=100_000.0).contains(&value)
+                    }) {
+                        return Err(ControlError::InvalidField("pressure"));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_service_health(
+        &self,
+        snapshot: &ServiceHealthSnapshot,
+    ) -> Result<(), ControlError> {
+        self.validate_agent_binding(&snapshot.tenant_id, &snapshot.host_id, &snapshot.agent_id)?;
+        validate_timestamp(snapshot.observed_at_unix_ms)?;
+        if snapshot.checks.len() > MAX_HEALTH_CHECKS_PER_REPORT {
+            return Err(ControlError::InvalidField("service_health"));
+        }
+        let mut seen = BTreeSet::new();
+        for check in &snapshot.checks {
+            validate_id(&check.check_id, "check_id")
+                .map_err(|_| ControlError::InvalidField("check_id"))?;
+            validate_id(&check.service_id, "service_id")
+                .map_err(|_| ControlError::InvalidField("service_id"))?;
+            if !seen.insert((&check.service_id, &check.check_id)) {
+                return Err(ControlError::InvalidField("check_id"));
+            }
+            if !matches!(check.status.as_str(), "unknown" | "up" | "down") {
+                return Err(ControlError::InvalidField("status"));
+            }
+            if check.error_code.chars().count() > 128
+                || check.error_code.chars().any(char::is_control)
+            {
+                return Err(ControlError::InvalidField("error_code"));
+            }
+            if check
+                .status_code
+                .is_some_and(|code| !(100..=599).contains(&code))
+            {
+                return Err(ControlError::InvalidField("status_code"));
             }
         }
         Ok(())
@@ -1991,6 +2393,59 @@ impl State {
                     self.services.insert(
                         (service.tenant_id.clone(), service.service_id.clone()),
                         service.clone(),
+                    );
+                }
+                self.inventory_metadata.insert(
+                    (
+                        snapshot.tenant_id.clone(),
+                        snapshot.host_id.clone(),
+                        snapshot.agent_id.clone(),
+                    ),
+                    InventoryMetadata {
+                        tenant_id: snapshot.tenant_id.clone(),
+                        host_id: snapshot.host_id.clone(),
+                        agent_id: snapshot.agent_id.clone(),
+                        observed_at_unix_ms: snapshot.observed_at_unix_ms,
+                        systemd_units: snapshot.systemd_units.clone(),
+                        containers: snapshot.containers.clone(),
+                        registered_services: snapshot.registered_services.clone(),
+                    },
+                );
+            }
+            Event::ServiceMetricsReported(snapshot) => {
+                for sample in &snapshot.samples {
+                    let key = (
+                        snapshot.tenant_id.clone(),
+                        sample.service_id.clone(),
+                        sample.instance_id.clone(),
+                    );
+                    if !self.metrics.contains_key(&key) && self.metrics.len() >= MAX_METRIC_SERIES {
+                        continue;
+                    }
+                    let history = self.metrics.entry(key).or_default();
+                    history.push_back(sample.clone());
+                    while history.len() > MAX_METRIC_HISTORY {
+                        history.pop_front();
+                    }
+                }
+            }
+            Event::ServiceHealthReported(snapshot) => {
+                for check in &snapshot.checks {
+                    if !self.health.contains_key(&(
+                        snapshot.tenant_id.clone(),
+                        check.service_id.clone(),
+                        check.check_id.clone(),
+                    )) && self.health.len() >= MAX_STORED_HEALTH_CHECKS
+                    {
+                        continue;
+                    }
+                    self.health.insert(
+                        (
+                            snapshot.tenant_id.clone(),
+                            check.service_id.clone(),
+                            check.check_id.clone(),
+                        ),
+                        check.clone(),
                     );
                 }
             }
@@ -3881,6 +4336,12 @@ mod tests {
                 fd_count: 3,
                 uptime_ms: 5_000,
                 cpu_percent: Some(1.5),
+                vsz_kib: 8_192,
+                io_read_bytes: 0,
+                io_write_bytes: 0,
+                listening_ports: vec![8080],
+                pressure: None,
+                container_id: String::new(),
             }],
         }
     }
@@ -4005,5 +4466,219 @@ mod tests {
             .expect_err("unknown agent");
         assert!(matches!(error, ControlError::NotFound { .. }));
         assert_eq!(store.service_count(), 0);
+    }
+    fn metric_sample(service_id: &str, instance_id: &str, at: u64) -> ManagedMetricSample {
+        ManagedMetricSample {
+            service_id: service_id.to_owned(),
+            instance_id: instance_id.to_owned(),
+            pid: 10,
+            sampled_at_unix_ms: at,
+            cpu_percent: Some(1.25),
+            rss_kib: Some(2_048),
+            threads: Some(4),
+            fd_count: Some(7),
+            uptime_ms: Some(60_000),
+            vsz_kib: Some(4_096),
+            io_read_bytes: Some(100),
+            io_write_bytes: Some(200),
+            pressure: Some(ManagedPressure {
+                cpu_some_avg10: Some(0.5),
+                memory_some_avg10: None,
+                io_some_avg10: Some(1.0),
+            }),
+        }
+    }
+
+    fn health_check(check_id: &str, status: &str) -> ManagedHealthCheck {
+        ManagedHealthCheck {
+            check_id: check_id.to_owned(),
+            service_id: "unit:worker".to_owned(),
+            status: status.to_owned(),
+            consecutive_failures: 0,
+            consecutive_successes: 1,
+            last_success: status == "up",
+            latency_ms: 3,
+            status_code: Some(200),
+            error_code: String::new(),
+        }
+    }
+
+    #[test]
+    fn inventory_metadata_is_stored_and_replaced() {
+        let dir = TempDir::new();
+        let path = dir.store_path();
+        {
+            let mut store = ControlStore::open(&path).expect("open");
+            seed(&mut store);
+            store
+                .record_service_inventory_with_metadata(
+                    "tenant-a",
+                    "host-1",
+                    "agent-1",
+                    NOW + 50,
+                    false,
+                    vec![managed_service("unit:worker", "inst-1", 10)],
+                    vec![ManagedSystemdUnit {
+                        unit: "worker.service".to_owned(),
+                        description: "Worker".to_owned(),
+                        state: "active".to_owned(),
+                        instances: 1,
+                    }],
+                    vec![ManagedContainer {
+                        container_id: "0123456789ab".to_owned(),
+                        service_id: "container:0123456789ab".to_owned(),
+                        name: "payments".to_owned(),
+                        image: "example/payments:1".to_owned(),
+                        state: "running".to_owned(),
+                    }],
+                    vec![ManagedRegisteredService {
+                        service_id: "logical:payments".to_owned(),
+                        display_name: "Payments".to_owned(),
+                        description: String::new(),
+                    }],
+                )
+                .expect("record");
+            let metadata = store.inventory_metadata("tenant-a");
+            assert_eq!(metadata.len(), 1);
+            assert_eq!(metadata[0].systemd_units[0].unit, "worker.service");
+            assert_eq!(metadata[0].containers[0].container_id, "0123456789ab");
+            assert_eq!(
+                metadata[0].registered_services[0].service_id,
+                "logical:payments"
+            );
+            assert!(store.inventory_metadata("tenant-b").is_empty());
+
+            store
+                .record_service_inventory_with_metadata(
+                    "tenant-a",
+                    "host-1",
+                    "agent-1",
+                    NOW + 60,
+                    false,
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                )
+                .expect("replace");
+            let metadata = store.inventory_metadata("tenant-a");
+            assert_eq!(metadata.len(), 1);
+            assert!(metadata[0].systemd_units.is_empty());
+        }
+        let store = ControlStore::open(&path).expect("reopen");
+        assert_eq!(store.inventory_metadata("tenant-a").len(), 1);
+    }
+
+    #[test]
+    fn service_metrics_keep_a_bounded_ordered_history() {
+        let dir = TempDir::new();
+        let path = dir.store_path();
+        {
+            let mut store = ControlStore::open(&path).expect("open");
+            seed(&mut store);
+            let samples: Vec<_> = (0..MAX_METRIC_HISTORY as u64 + 4)
+                .map(|index| metric_sample("unit:worker", "inst-1", NOW + 100 + index))
+                .collect();
+            store
+                .record_service_metrics("tenant-a", "host-1", "agent-1", NOW + 200, samples)
+                .expect("metrics");
+            let history = store.service_metrics("tenant-a", "unit:worker");
+            assert_eq!(history.len(), MAX_METRIC_HISTORY);
+            assert!(
+                history
+                    .windows(2)
+                    .all(|pair| pair[0].sampled_at_unix_ms <= pair[1].sampled_at_unix_ms)
+            );
+            assert_eq!(
+                history.last().expect("last").sampled_at_unix_ms,
+                NOW + 100 + MAX_METRIC_HISTORY as u64 + 3
+            );
+            assert!(store.service_metrics("tenant-b", "unit:worker").is_empty());
+            assert_eq!(store.metric_sample_count(), MAX_METRIC_HISTORY);
+        }
+        let store = ControlStore::open(&path).expect("reopen");
+        assert_eq!(
+            store.service_metrics("tenant-a", "unit:worker").len(),
+            MAX_METRIC_HISTORY
+        );
+    }
+
+    #[test]
+    fn service_health_upserts_latest_state_and_is_bounded() {
+        let dir = TempDir::new();
+        let mut store = ControlStore::open(dir.store_path()).expect("open");
+        seed(&mut store);
+        store
+            .record_service_health(
+                "tenant-a",
+                "host-1",
+                "agent-1",
+                NOW + 50,
+                vec![health_check("tcp", "down")],
+            )
+            .expect("health");
+        let checks = store.service_health("tenant-a", "unit:worker");
+        assert_eq!(checks.len(), 1);
+        assert_eq!(checks[0].status, "down");
+        store
+            .record_service_health(
+                "tenant-a",
+                "host-1",
+                "agent-1",
+                NOW + 60,
+                vec![health_check("tcp", "up")],
+            )
+            .expect("health");
+        let checks = store.service_health("tenant-a", "unit:worker");
+        assert_eq!(checks.len(), 1);
+        assert_eq!(checks[0].status, "up");
+        assert!(store.service_health("tenant-b", "unit:worker").is_empty());
+        assert_eq!(store.health_check_count(), 1);
+    }
+
+    #[test]
+    fn malformed_service_metrics_and_health_are_rejected() {
+        let dir = TempDir::new();
+        let mut store = ControlStore::open(dir.store_path()).expect("open");
+        seed(&mut store);
+
+        let mut bad = metric_sample("unit:worker", "inst-1", NOW + 100);
+        bad.cpu_percent = Some(f64::NAN);
+        let error = store
+            .record_service_metrics("tenant-a", "host-1", "agent-1", NOW + 100, vec![bad])
+            .expect_err("nan cpu");
+        assert!(matches!(error, ControlError::InvalidField("cpu_percent")));
+
+        let too_many: Vec<_> = (0..MAX_METRICS_PER_REPORT + 1)
+            .map(|index| metric_sample("unit:worker", "inst-1", NOW + index as u64))
+            .collect();
+        let error = store
+            .record_service_metrics("tenant-a", "host-1", "agent-1", NOW + 100, too_many)
+            .expect_err("too many");
+        assert!(matches!(
+            error,
+            ControlError::InvalidField("service_metrics")
+        ));
+
+        let error = store
+            .record_service_metrics(
+                "tenant-a",
+                "host-1",
+                "agent-9",
+                NOW + 100,
+                vec![metric_sample("unit:worker", "inst-1", NOW + 100)],
+            )
+            .expect_err("unknown agent");
+        assert!(matches!(error, ControlError::NotFound { .. }));
+
+        let mut bad_status = health_check("tcp", "up");
+        bad_status.status = "maybe".to_owned();
+        let error = store
+            .record_service_health("tenant-a", "host-1", "agent-1", NOW + 100, vec![bad_status])
+            .expect_err("bad status");
+        assert!(matches!(error, ControlError::InvalidField("status")));
+
+        assert_eq!(store.metric_sample_count(), 0);
+        assert_eq!(store.health_check_count(), 0);
     }
 }

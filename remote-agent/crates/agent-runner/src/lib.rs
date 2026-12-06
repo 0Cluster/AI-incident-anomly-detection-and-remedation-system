@@ -7,7 +7,8 @@
 //! caller-supplied number of accepted results so a test or supervisor can
 //! bound the run.
 
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use agent_authorization::GrantVerifier;
 use agent_contracts::v1::agent_message;
@@ -17,7 +18,9 @@ use agent_contracts::{AgentMessage, JobResult, PROTOCOL_VERSION, ResultStatus};
 use agent_core::AgentRuntime;
 use agent_gate::{AuthorizedExecutor, GateError, SessionBinding};
 use agent_protocol::OperationStatus;
-use agent_services::{DiscoveryConfig, MonitorConfig, ProcessSampler, ServiceError, discover};
+use agent_services::{
+    DiscoveryConfig, HealthCheckConfig, HealthStatus, MonitorOptions, ServiceError, ServiceMonitor,
+};
 use serde_json::Value;
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
@@ -25,6 +28,8 @@ use tonic::transport::Channel;
 
 pub const MAX_RESULT_PAYLOAD_BYTES: usize = 64 * 1024;
 pub const SESSION_CHANNEL_CAPACITY: usize = 8;
+pub const MIN_SERVICE_REPORT_INTERVAL_MS: u64 = 1_000;
+pub const MAX_SERVICE_REPORT_INTERVAL_MS: u64 = 10 * 60 * 1_000;
 
 #[derive(Debug, thiserror::Error)]
 pub enum RunnerError {
@@ -109,6 +114,8 @@ pub struct AgentRunner {
     session_id: Option<String>,
     binding: Option<(String, String, String)>,
     service_reporting: Option<DiscoveryConfig>,
+    service_health_checks: Vec<HealthCheckConfig>,
+    service_report_interval: Option<Duration>,
 }
 
 impl AgentRunner {
@@ -119,6 +126,8 @@ impl AgentRunner {
             session_id: None,
             binding: None,
             service_reporting: None,
+            service_health_checks: Vec::new(),
+            service_report_interval: None,
         }
     }
 
@@ -126,6 +135,24 @@ impl AgentRunner {
     /// Discovery failure never drops the session; it is recorded in the summary.
     pub fn with_service_reporting(mut self, config: DiscoveryConfig) -> Self {
         self.service_reporting = Some(config);
+        self
+    }
+
+    /// Add bounded, thresholded TCP/HTTP/HTTPS/DNS health checks to the
+    /// periodic service report. Checks are never executed as shell commands.
+    pub fn with_service_health_checks(mut self, checks: Vec<HealthCheckConfig>) -> Self {
+        self.service_health_checks = checks;
+        self
+    }
+
+    /// Periodically repeat the service inventory/metrics/health report. An
+    /// interval outside `[1s, 10min]` disables periodic reporting.
+    pub fn with_service_report_interval(mut self, interval: Duration) -> Self {
+        let millis = interval.as_millis() as u64;
+        self.service_report_interval = (MIN_SERVICE_REPORT_INTERVAL_MS
+            ..=MAX_SERVICE_REPORT_INTERVAL_MS)
+            .contains(&millis)
+            .then_some(interval);
         self
     }
 
@@ -216,10 +243,32 @@ impl AgentRunner {
         };
         let mut services_reported = 0usize;
         let mut service_report_error: Option<String> = None;
+        let mut service_reporter: Option<tokio::task::JoinHandle<()>> = None;
         if let Some(discovery) = &self.service_reporting {
-            match report_services(&sender, discovery).await {
-                Ok(count) => services_reported = count,
-                Err(error) => service_report_error = Some(error.to_owned()),
+            let options = MonitorOptions {
+                discovery: discovery.clone(),
+                health_checks: self.service_health_checks.clone(),
+                ..MonitorOptions::default()
+            };
+            match ServiceMonitor::new(options) {
+                Ok(monitor) => {
+                    let monitor = Arc::new(Mutex::new(monitor));
+                    match tick_monitor(&monitor).await {
+                        Ok(tick) => match send_tick(&sender, &tick).await {
+                            Ok(count) => services_reported = count,
+                            Err(error) => service_report_error = Some(error.to_owned()),
+                        },
+                        Err(error) => service_report_error = Some(error.to_owned()),
+                    }
+                    if let Some(interval) = self.service_report_interval {
+                        service_reporter = Some(tokio::spawn(service_report_loop(
+                            sender.clone(),
+                            monitor,
+                            interval,
+                        )));
+                    }
+                }
+                Err(error) => service_report_error = Some(error.code().to_owned()),
             }
         }
 
@@ -285,6 +334,9 @@ impl AgentRunner {
         if let Some(task) = heartbeat_task {
             task.abort();
         }
+        if let Some(task) = service_reporter {
+            task.abort();
+        }
         if results_accepted < max_results {
             return Err(RunnerError::Incomplete(results_accepted));
         }
@@ -347,14 +399,27 @@ pub fn payload_value(result: &JobResult) -> Result<Value, RunnerError> {
     serde_json::from_slice(&result.payload_json).map_err(|_| RunnerError::Serialization)
 }
 
-async fn report_services(
+async fn tick_monitor(
+    monitor: &Arc<Mutex<ServiceMonitor>>,
+) -> Result<agent_services::MonitorTick, &'static str> {
+    // Discovery reads /proc, cgroup, union sockets and optional DNS/TLS. Run it
+    // off the async worker so heartbeats and cancellation stay responsive.
+    let monitor = monitor.clone();
+    tokio::task::spawn_blocking(move || {
+        let mut guard = monitor.lock().map_err(|_| "service_monitor_poisoned")?;
+        guard.tick().map_err(|error: ServiceError| error.code())
+    })
+    .await
+    .map_err(|_| "service_discovery_task_failed")?
+}
+
+async fn send_tick(
     sender: &mpsc::Sender<AgentMessage>,
-    config: &DiscoveryConfig,
+    tick: &agent_services::MonitorTick,
 ) -> Result<usize, &'static str> {
-    let inventory = discover(config).map_err(|error: ServiceError| error.code())?;
-    let mut sampler = ProcessSampler::new(MonitorConfig::default());
-    let samples = sampler.sample(&inventory);
-    let cpu: std::collections::BTreeMap<&str, f64> = samples
+    let inventory = &tick.inventory;
+    let cpu: std::collections::BTreeMap<&str, f64> = tick
+        .samples
         .iter()
         .filter_map(|sample| {
             sample
@@ -380,12 +445,59 @@ async fn report_services(
             fd_count: instance.fd_count,
             uptime_ms: instance.uptime_ms,
             cpu_percent: cpu.get(instance.instance_id.as_str()).copied(),
+            vsz_kib: instance.vsz_kib,
+            io_read_bytes: instance.io_read_bytes,
+            io_write_bytes: instance.io_write_bytes,
+            listening_ports: instance
+                .listening_ports
+                .iter()
+                .map(|port| u32::from(*port))
+                .collect(),
+            pressure: instance
+                .pressure
+                .as_ref()
+                .map(|pressure| agent_contracts::ServicePressure {
+                    cpu_some_avg10: pressure.cpu_some_avg10,
+                    memory_some_avg10: pressure.memory_some_avg10,
+                    io_some_avg10: pressure.io_some_avg10,
+                }),
+            container_id: instance.container_id.clone().unwrap_or_default(),
         })
         .collect();
     let report = agent_contracts::ServiceInventoryReport {
         generated_at_unix_ms: inventory.generated_at_unix_ms,
         truncated: inventory.truncated,
         instances,
+        systemd_units: inventory
+            .systemd_units
+            .iter()
+            .map(|unit| agent_contracts::SystemdUnitReport {
+                unit: unit.unit.clone(),
+                description: unit.description.clone(),
+                state: unit.state.clone(),
+                instances: unit.instances as u32,
+            })
+            .collect(),
+        containers: inventory
+            .containers
+            .iter()
+            .map(|container| agent_contracts::ContainerReport {
+                container_id: container.container_id.clone(),
+                service_id: container.service_id.clone(),
+                name: container.name.clone(),
+                image: container.image.clone(),
+                state: container.state.clone(),
+            })
+            .collect(),
+        registered_services: inventory
+            .registered_services
+            .iter()
+            .map(|service| agent_contracts::RegisteredServiceReport {
+                service_id: service.service_id.clone(),
+                display_name: service.display_name.clone(),
+                description: service.description.clone(),
+            })
+            .collect(),
     };
     agent_contracts::validate_service_inventory(&report)
         .map_err(|_| "invalid_service_inventory")?;
@@ -396,7 +508,120 @@ async fn report_services(
         })
         .await
         .map_err(|_| "service_inventory_send_failed")?;
+
+    let metrics = agent_contracts::ServiceMetricsReport {
+        samples: tick
+            .samples
+            .iter()
+            .take(agent_contracts::MAX_SERVICE_METRICS)
+            .map(|sample| agent_contracts::ServiceMetricSample {
+                service_id: sample.service_id.clone(),
+                instance_id: sample.instance_id.clone(),
+                pid: sample.pid,
+                sampled_at_unix_ms: sample.sampled_at_unix_ms,
+                cpu_percent: sample.cpu_percent,
+                rss_kib: sample.rss_kib,
+                threads: sample.threads,
+                fd_count: sample.fd_count,
+                uptime_ms: sample.uptime_ms,
+                vsz_kib: sample.vsz_kib,
+                io_read_bytes: sample.io_read_bytes,
+                io_write_bytes: sample.io_write_bytes,
+                pressure: sample.pressure.as_ref().map(|pressure| {
+                    agent_contracts::ServicePressure {
+                        cpu_some_avg10: pressure.cpu_some_avg10,
+                        memory_some_avg10: pressure.memory_some_avg10,
+                        io_some_avg10: pressure.io_some_avg10,
+                    }
+                }),
+            })
+            .collect(),
+    };
+    agent_contracts::validate_service_metrics(&metrics).map_err(|_| "invalid_service_metrics")?;
+    sender
+        .send(AgentMessage {
+            protocol_version: PROTOCOL_VERSION,
+            body: Some(agent_message::Body::ServiceMetrics(metrics)),
+        })
+        .await
+        .map_err(|_| "service_metrics_send_failed")?;
+
+    if !tick.health.is_empty() {
+        let health = agent_contracts::ServiceHealthReport {
+            checks: tick
+                .health
+                .iter()
+                .take(agent_contracts::MAX_SERVICE_HEALTH_CHECKS)
+                .map(|report| {
+                    let status = match report.state.status {
+                        HealthStatus::Up => "up",
+                        HealthStatus::Down => "down",
+                        HealthStatus::Unknown => "unknown",
+                    };
+                    let outcome = report.state.last_outcome.as_ref();
+                    agent_contracts::ServiceHealthCheck {
+                        check_id: report.config.check_id.clone(),
+                        service_id: report.config.service_id.clone(),
+                        status: status.to_owned(),
+                        consecutive_failures: report.state.consecutive_failures,
+                        consecutive_successes: report.state.consecutive_successes,
+                        last_success: report
+                            .state
+                            .last_outcome
+                            .as_ref()
+                            .is_some_and(|o| o.success),
+                        latency_ms: outcome.map(|outcome| outcome.latency_ms).unwrap_or(0),
+                        status_code: outcome
+                            .and_then(|outcome| outcome.status_code)
+                            .map(u32::from),
+                        error_code: outcome
+                            .and_then(|outcome| outcome.error_code.clone())
+                            .unwrap_or_default(),
+                    }
+                })
+                .collect(),
+        };
+        agent_contracts::validate_service_health(&health).map_err(|_| "invalid_service_health")?;
+        sender
+            .send(AgentMessage {
+                protocol_version: PROTOCOL_VERSION,
+                body: Some(agent_message::Body::ServiceHealth(health)),
+            })
+            .await
+            .map_err(|_| "service_health_send_failed")?;
+    }
+
     Ok(inventory.services)
+}
+
+async fn service_report_loop(
+    sender: mpsc::Sender<AgentMessage>,
+    monitor: Arc<Mutex<ServiceMonitor>>,
+    interval: Duration,
+) {
+    loop {
+        let jitter = jitter_duration(interval);
+        tokio::time::sleep(interval + jitter).await;
+        let Ok(tick) = tick_monitor(&monitor).await else {
+            break;
+        };
+        if send_tick(&sender, &tick).await.is_err() {
+            break;
+        }
+    }
+}
+
+/// Add up to 10% jitter so a fleet does not report in lockstep.
+fn jitter_duration(interval: Duration) -> Duration {
+    let ceiling = interval.as_millis() as u64 / 10;
+    if ceiling == 0 {
+        return Duration::ZERO;
+    }
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.subsec_nanos() as u64)
+        .unwrap_or(0);
+    Duration::from_millis(nanos % ceiling)
 }
 
 pub fn now_unix_ms() -> u64 {

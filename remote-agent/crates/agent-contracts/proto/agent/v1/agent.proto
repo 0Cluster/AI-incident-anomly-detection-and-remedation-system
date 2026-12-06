@@ -22,6 +22,8 @@ message AgentMessage {
     Capabilities capabilities = 16;
     ResumeHello resume = 17;
     ServiceInventoryReport service_inventory = 18;
+    ServiceMetricsReport service_metrics = 19;
+    ServiceHealthReport service_health = 20;
   }
 }
 
@@ -137,12 +139,86 @@ message ServiceInstanceReport {
   uint64 uptime_ms = 12;
   // Absent on the first sample of a process lifetime.
   optional double cpu_percent = 13;
+  uint64 vsz_kib = 14;
+  uint64 io_read_bytes = 15;
+  uint64 io_write_bytes = 16;
+  repeated uint32 listening_ports = 17;
+  ServicePressure pressure = 18;
+  string container_id = 19;
+}
+
+message ServicePressure {
+  optional double cpu_some_avg10 = 1;
+  optional double memory_some_avg10 = 2;
+  optional double io_some_avg10 = 3;
+}
+
+message SystemdUnitReport {
+  string unit = 1;
+  string description = 2;
+  string state = 3;
+  uint32 instances = 4;
+}
+
+message ContainerReport {
+  string container_id = 1;
+  string service_id = 2;
+  string name = 3;
+  string image = 4;
+  string state = 5;
+}
+
+message RegisteredServiceReport {
+  string service_id = 1;
+  string display_name = 2;
+  string description = 3;
 }
 
 message ServiceInventoryReport {
   uint64 generated_at_unix_ms = 1;
   bool truncated = 2;
   repeated ServiceInstanceReport instances = 3;
+  repeated SystemdUnitReport systemd_units = 4;
+  repeated ContainerReport containers = 5;
+  repeated RegisteredServiceReport registered_services = 6;
+}
+
+// One point-in-time metric sample. The control plane keeps a small bounded
+// history; high-frequency samples are not written to MySQL.
+message ServiceMetricSample {
+  string service_id = 1;
+  string instance_id = 2;
+  uint32 pid = 3;
+  uint64 sampled_at_unix_ms = 4;
+  optional double cpu_percent = 5;
+  optional uint64 rss_kib = 6;
+  optional uint32 threads = 7;
+  optional uint32 fd_count = 8;
+  optional uint64 uptime_ms = 9;
+  optional uint64 vsz_kib = 10;
+  optional uint64 io_read_bytes = 11;
+  optional uint64 io_write_bytes = 12;
+  ServicePressure pressure = 13;
+}
+
+message ServiceMetricsReport {
+  repeated ServiceMetricSample samples = 1;
+}
+
+message ServiceHealthCheck {
+  string check_id = 1;
+  string service_id = 2;
+  string status = 3;
+  uint32 consecutive_failures = 4;
+  uint32 consecutive_successes = 5;
+  bool last_success = 6;
+  uint64 latency_ms = 7;
+  optional uint32 status_code = 8;
+  string error_code = 9;
+}
+
+message ServiceHealthReport {
+  repeated ServiceHealthCheck checks = 1;
 }
 
 message JobProgress {

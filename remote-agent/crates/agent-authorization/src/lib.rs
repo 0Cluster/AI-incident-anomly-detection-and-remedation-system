@@ -21,8 +21,10 @@
 //! inbox/UI, key rotation, revocation, or a privileged helper.
 
 use std::collections::BTreeSet;
+use std::sync::Arc;
 
 use agent_contracts::validate_id;
+use agent_keycustody::KeyCustody;
 use agent_protocol::OperationId;
 use ring::rand::{SecureRandom, SystemRandom};
 use ring::signature::{ED25519, Ed25519KeyPair, KeyPair, UnparsedPublicKey};
@@ -564,9 +566,33 @@ impl GrantEnvelope {
     }
 }
 
+enum IssuerBackend {
+    Local(Ed25519KeyPair),
+    Custody(Arc<dyn KeyCustody>),
+}
+
+impl std::fmt::Debug for IssuerBackend {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Local(_) => formatter.write_str("Local(..)"),
+            Self::Custody(_) => formatter.write_str("Custody(..)"),
+        }
+    }
+}
+
 pub struct GrantIssuer {
-    key_pair: Ed25519KeyPair,
+    backend: IssuerBackend,
     key_id: String,
+    public_key_hex: String,
+}
+
+impl std::fmt::Debug for GrantIssuer {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("GrantIssuer")
+            .field("key_id", &self.key_id)
+            .finish_non_exhaustive()
+    }
 }
 
 impl GrantIssuer {
@@ -578,7 +604,12 @@ impl GrantIssuer {
         validate_id(&key_id, "key_id").map_err(|_| AuthorizationError::InvalidField("key_id"))?;
         let key_pair = Ed25519KeyPair::from_seed_unchecked(&seed)
             .map_err(|_| AuthorizationError::InvalidField("signing_seed"))?;
-        Ok(Self { key_pair, key_id })
+        let public_key_hex = encode_hex(key_pair.public_key().as_ref());
+        Ok(Self {
+            backend: IssuerBackend::Local(key_pair),
+            key_id,
+            public_key_hex,
+        })
     }
 
     pub fn generate(key_id: impl Into<String>) -> Result<Self, AuthorizationError> {
@@ -589,22 +620,67 @@ impl GrantIssuer {
         Self::from_seed(key_id, seed)
     }
 
+    /// Build an issuer whose signing key never enters this process. The
+    /// custody provider signs detached Ed25519 payloads.
+    pub fn from_custody(
+        key_id: impl Into<String>,
+        custody: Arc<dyn KeyCustody>,
+    ) -> Result<Self, AuthorizationError> {
+        let key_id = key_id.into();
+        validate_id(&key_id, "key_id").map_err(|_| AuthorizationError::InvalidField("key_id"))?;
+        let public_key = custody
+            .public_key(&key_id, None)
+            .map_err(|error| AuthorizationError::KeyCustody(error.to_string()))?;
+        if public_key.revoked {
+            return Err(AuthorizationError::KeyCustody("key is revoked".to_owned()));
+        }
+        Ok(Self {
+            backend: IssuerBackend::Custody(custody),
+            key_id,
+            public_key_hex: encode_hex(&public_key.bytes),
+        })
+    }
+
     pub fn key_id(&self) -> &str {
         &self.key_id
     }
 
     pub fn public_key_hex(&self) -> String {
-        encode_hex(self.key_pair.public_key().as_ref())
+        self.public_key_hex.clone()
+    }
+
+    /// Re-read the public key after an out-of-band rotation. The caller should
+    /// republish the returned value to verifiers.
+    pub fn refresh_public_key(&mut self) -> Result<(), AuthorizationError> {
+        if let IssuerBackend::Custody(custody) = &self.backend {
+            let public_key = custody
+                .public_key(&self.key_id, None)
+                .map_err(|error| AuthorizationError::KeyCustody(error.to_string()))?;
+            self.public_key_hex = encode_hex(&public_key.bytes);
+        }
+        Ok(())
     }
 
     pub fn issue(&self, binding: GrantBinding) -> Result<ExecutionGrant, AuthorizationError> {
         binding.validate()?;
-        let signature = self.key_pair.sign(&binding.canonical_bytes()?);
+        let canonical = binding.canonical_bytes()?;
+        let signature_hex = match &self.backend {
+            IssuerBackend::Local(key_pair) => encode_hex(key_pair.sign(&canonical).as_ref()),
+            IssuerBackend::Custody(custody) => {
+                let signature = custody
+                    .sign(&self.key_id, &canonical)
+                    .map_err(|error| AuthorizationError::KeyCustody(error.to_string()))?;
+                let bytes = signature
+                    .bytes()
+                    .map_err(|error| AuthorizationError::KeyCustody(error.to_string()))?;
+                encode_hex(&bytes)
+            }
+        };
         Ok(ExecutionGrant {
             schema_version: AUTHORIZATION_SCHEMA_VERSION,
             binding,
             key_id: self.key_id.clone(),
-            signature_hex: encode_hex(signature.as_ref()),
+            signature_hex,
         })
     }
 }
@@ -884,6 +960,8 @@ pub enum AuthorizationError {
     Serialization(#[from] serde_json::Error),
     #[error("authorization envelope is {0} bytes, above the supported bound")]
     EnvelopeTooLarge(usize),
+    #[error("key custody failed: {0}")]
+    KeyCustody(String),
 }
 
 impl AuthorizationError {
@@ -911,6 +989,7 @@ impl AuthorizationError {
             Self::Randomness => "authorization_randomness_unavailable",
             Self::Serialization(_) => "authorization_serialization_error",
             Self::EnvelopeTooLarge(_) => "authorization_envelope_too_large",
+            Self::KeyCustody(_) => "authorization_key_custody_error",
         }
     }
 }
@@ -1138,6 +1217,29 @@ mod tests {
             .verify(&grant, &request, None, NOW + 1_000)
             .expect("verify");
         assert_eq!(verified.binding.job_id, "job-1");
+    }
+
+    #[test]
+    fn custody_backed_issuer_signs_a_grant_that_verifies() {
+        let custody = Arc::new(agent_keycustody::MemoryKeyCustody::new());
+        custody.generate("key-1").expect("generate");
+        let issuer = GrantIssuer::from_custody("key-1", custody.clone()).expect("issuer");
+        let trusted = TrustedKey::new(issuer.key_id(), issuer.public_key_hex()).expect("trusted");
+        let authorizer = Authorizer::new(policy(PolicyEffect::Allow), issuer);
+        let request = request();
+        let grant = authorizer
+            .authorize(&request, None, NOW, 60_000)
+            .expect("authorize");
+        let mut verifier = GrantVerifier::new(trusted);
+        verifier
+            .verify(&grant, &request, None, NOW + 1_000)
+            .expect("verify");
+
+        custody.revoke("key-1", None).expect("revoke");
+        assert!(matches!(
+            authorizer.authorize(&request, None, NOW + 2_000, 60_000),
+            Err(AuthorizationError::KeyCustody(_))
+        ));
     }
 
     #[test]

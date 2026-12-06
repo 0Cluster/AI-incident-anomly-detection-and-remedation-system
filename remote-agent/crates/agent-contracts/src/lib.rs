@@ -12,10 +12,11 @@ pub mod v1 {
 use prost::Message;
 
 pub use v1::{
-    AgentError, AgentHello, AgentMessage, Capabilities, Heartbeat, HeartbeatAck, JobAssignment,
-    JobCancellation, JobCancellationAck, JobProgress, JobResult, JobResultAck, ResultStatus,
-    ResumeHello, ServerError, ServerHello, ServerMessage, ServiceInstanceReport,
-    ServiceInventoryReport,
+    AgentError, AgentHello, AgentMessage, Capabilities, ContainerReport, Heartbeat, HeartbeatAck,
+    JobAssignment, JobCancellation, JobCancellationAck, JobProgress, JobResult, JobResultAck,
+    RegisteredServiceReport, ResultStatus, ResumeHello, ServerError, ServerHello, ServerMessage,
+    ServiceHealthCheck, ServiceHealthReport, ServiceInstanceReport, ServiceInventoryReport,
+    ServiceMetricSample, ServiceMetricsReport, ServicePressure, SystemdUnitReport,
 };
 
 /// The only wire protocol version this build implements.
@@ -37,6 +38,12 @@ pub const MAX_CAPABILITIES: usize = 32;
 pub const MAX_SERVICE_REPORTS: usize = 256;
 pub const MAX_SERVICE_INSTANCES: usize = 64;
 pub const MAX_SERVICE_TEXT_CHARS: usize = 512;
+pub const MAX_SERVICE_METRICS: usize = 1_024;
+pub const MAX_SERVICE_HEALTH_CHECKS: usize = 256;
+pub const MAX_SERVICE_LISTENING_PORTS: usize = 64;
+pub const MAX_SYSTEMD_UNITS: usize = 512;
+pub const MAX_CONTAINERS: usize = 128;
+pub const MAX_REGISTERED_SERVICES: usize = 256;
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum ContractError {
@@ -203,6 +210,149 @@ pub fn validate_service_inventory(report: &ServiceInventoryReport) -> Result<(),
         {
             return Err(ContractError::InvalidField("cpu_percent"));
         }
+        if instance.vsz_kib > 1 << 50
+            || instance.io_read_bytes > 1 << 50
+            || instance.io_write_bytes > 1 << 50
+        {
+            return Err(ContractError::InvalidField("service_io"));
+        }
+        if instance.listening_ports.len() > MAX_SERVICE_LISTENING_PORTS
+            || instance.listening_ports.contains(&0)
+        {
+            return Err(ContractError::InvalidField("listening_ports"));
+        }
+        if let Some(pressure) = &instance.pressure {
+            validate_pressure(pressure)?;
+        }
+        if !instance.container_id.is_empty()
+            && (instance.container_id.chars().count() > 128
+                || instance.container_id.chars().any(char::is_control))
+        {
+            return Err(ContractError::InvalidField("container_id"));
+        }
+    }
+    if report.systemd_units.len() > MAX_SYSTEMD_UNITS {
+        return Err(ContractError::InvalidField("systemd_units"));
+    }
+    for unit in &report.systemd_units {
+        validate_service_text(&unit.unit, "unit")?;
+        if unit.description.chars().count() > MAX_SERVICE_TEXT_CHARS
+            || unit.description.chars().any(char::is_control)
+        {
+            return Err(ContractError::InvalidField("description"));
+        }
+        if unit.state.chars().count() > 32 || unit.state.chars().any(char::is_control) {
+            return Err(ContractError::InvalidField("unit_state"));
+        }
+    }
+    if report.containers.len() > MAX_CONTAINERS {
+        return Err(ContractError::InvalidField("containers"));
+    }
+    for container in &report.containers {
+        validate_service_text(&container.container_id, "container_id")?;
+        validate_service_text(&container.service_id, "service_id")?;
+        for value in [&container.name, &container.image, &container.state] {
+            if value.chars().count() > MAX_SERVICE_TEXT_CHARS || value.chars().any(char::is_control)
+            {
+                return Err(ContractError::InvalidField("container_text"));
+            }
+        }
+    }
+    if report.registered_services.len() > MAX_REGISTERED_SERVICES {
+        return Err(ContractError::InvalidField("registered_services"));
+    }
+    for service in &report.registered_services {
+        validate_service_text(&service.service_id, "service_id")?;
+        validate_service_text(&service.display_name, "display_name")?;
+        if service.description.chars().count() > MAX_SERVICE_TEXT_CHARS
+            || service.description.chars().any(char::is_control)
+        {
+            return Err(ContractError::InvalidField("description"));
+        }
+    }
+    Ok(())
+}
+
+/// Validate one bounded metrics batch from an agent.
+pub fn validate_service_metrics(report: &ServiceMetricsReport) -> Result<(), ContractError> {
+    if report.samples.len() > MAX_SERVICE_METRICS {
+        return Err(ContractError::InvalidField("service_metrics"));
+    }
+    for sample in &report.samples {
+        validate_service_text(&sample.service_id, "service_id")?;
+        validate_service_text(&sample.instance_id, "instance_id")?;
+        if sample.pid == 0 || sample.sampled_at_unix_ms == 0 {
+            return Err(ContractError::InvalidField("service_metric"));
+        }
+        if let Some(cpu) = sample.cpu_percent
+            && (!cpu.is_finite() || cpu < 0.0 || cpu > 100.0 * 1024.0)
+        {
+            return Err(ContractError::InvalidField("cpu_percent"));
+        }
+        if sample.rss_kib.unwrap_or(0) > 1 << 40
+            || sample.vsz_kib.unwrap_or(0) > 1 << 50
+            || sample.io_read_bytes.unwrap_or(0) > 1 << 50
+            || sample.io_write_bytes.unwrap_or(0) > 1 << 50
+        {
+            return Err(ContractError::InvalidField("service_metric"));
+        }
+        if let Some(threads) = sample.threads
+            && (threads == 0 || threads > 65_536)
+        {
+            return Err(ContractError::InvalidField("threads"));
+        }
+        if sample.fd_count.unwrap_or(0) > 1_000_000 {
+            return Err(ContractError::InvalidField("fd_count"));
+        }
+        if let Some(pressure) = &sample.pressure {
+            validate_pressure(pressure)?;
+        }
+    }
+    Ok(())
+}
+
+/// Validate one bounded health report from an agent.
+pub fn validate_service_health(report: &ServiceHealthReport) -> Result<(), ContractError> {
+    if report.checks.len() > MAX_SERVICE_HEALTH_CHECKS {
+        return Err(ContractError::InvalidField("service_health"));
+    }
+    for check in &report.checks {
+        validate_service_text(&check.check_id, "check_id")?;
+        validate_service_text(&check.service_id, "service_id")?;
+        if !matches!(check.status.as_str(), "unknown" | "up" | "down") {
+            return Err(ContractError::InvalidField("status"));
+        }
+        if check.consecutive_failures > 1_000_000 || check.consecutive_successes > 1_000_000 {
+            return Err(ContractError::InvalidField("consecutive"));
+        }
+        if check.latency_ms > 24 * 60 * 60 * 1_000 {
+            return Err(ContractError::InvalidField("latency_ms"));
+        }
+        if let Some(status) = check.status_code
+            && !(100..=599).contains(&status)
+        {
+            return Err(ContractError::InvalidField("status_code"));
+        }
+        if check.error_code.chars().count() > MAX_ERROR_CODE_CHARS
+            || check.error_code.chars().any(char::is_control)
+        {
+            return Err(ContractError::InvalidField("error_code"));
+        }
+    }
+    Ok(())
+}
+
+fn validate_pressure(pressure: &ServicePressure) -> Result<(), ContractError> {
+    for value in [
+        pressure.cpu_some_avg10,
+        pressure.memory_some_avg10,
+        pressure.io_some_avg10,
+    ] {
+        if let Some(value) = value
+            && (!value.is_finite() || value < 0.0 || value > 100.0 * 1_000.0)
+        {
+            return Err(ContractError::InvalidField("pressure"));
+        }
     }
     Ok(())
 }
@@ -336,5 +486,137 @@ mod tests {
         assert!(validate_message("line\nbreak", "message").is_err());
         assert!(validate_capabilities(&["host.uptime.inspect".to_owned()]).is_ok());
         assert!(validate_capabilities(&["UPPER".to_owned()]).is_err());
+    }
+    fn sample(service_id: &str) -> ServiceMetricSample {
+        ServiceMetricSample {
+            service_id: service_id.to_owned(),
+            instance_id: "inst-1".to_owned(),
+            pid: 10,
+            sampled_at_unix_ms: 1_000,
+            cpu_percent: Some(1.0),
+            rss_kib: Some(1_024),
+            threads: Some(4),
+            fd_count: Some(3),
+            uptime_ms: Some(5_000),
+            vsz_kib: Some(2_048),
+            io_read_bytes: Some(10),
+            io_write_bytes: Some(20),
+            pressure: Some(ServicePressure {
+                cpu_some_avg10: Some(0.5),
+                memory_some_avg10: Some(1.0),
+                io_some_avg10: None,
+            }),
+        }
+    }
+
+    #[test]
+    fn service_inventory_metadata_is_validated() {
+        let report = ServiceInventoryReport {
+            generated_at_unix_ms: 1_000,
+            truncated: false,
+            instances: Vec::new(),
+            systemd_units: vec![SystemdUnitReport {
+                unit: "worker.service".to_owned(),
+                description: "Worker".to_owned(),
+                state: "active".to_owned(),
+                instances: 1,
+            }],
+            containers: vec![ContainerReport {
+                container_id: "0123456789ab".to_owned(),
+                service_id: "container:0123456789ab".to_owned(),
+                name: "payments".to_owned(),
+                image: "example/payments:1".to_owned(),
+                state: "running".to_owned(),
+            }],
+            registered_services: vec![RegisteredServiceReport {
+                service_id: "logical:payments".to_owned(),
+                display_name: "Payments".to_owned(),
+                description: String::new(),
+            }],
+        };
+        assert!(validate_service_inventory(&report).is_ok());
+
+        let mut too_many = report.clone();
+        too_many.containers = (0..=MAX_CONTAINERS)
+            .map(|index| ContainerReport {
+                container_id: format!("{index:012x}"),
+                service_id: format!("container:{index:012x}"),
+                name: String::new(),
+                image: String::new(),
+                state: String::new(),
+            })
+            .collect();
+        assert!(matches!(
+            validate_service_inventory(&too_many),
+            Err(ContractError::InvalidField("containers"))
+        ));
+    }
+
+    #[test]
+    fn service_metrics_are_bounded_and_finite() {
+        let report = ServiceMetricsReport {
+            samples: vec![sample("unit:worker")],
+        };
+        assert!(validate_service_metrics(&report).is_ok());
+
+        let mut nan = report.clone();
+        nan.samples[0].cpu_percent = Some(f64::NAN);
+        assert!(matches!(
+            validate_service_metrics(&nan),
+            Err(ContractError::InvalidField("cpu_percent"))
+        ));
+
+        let mut bad_pressure = report.clone();
+        bad_pressure.samples[0].pressure = Some(ServicePressure {
+            cpu_some_avg10: Some(-1.0),
+            memory_some_avg10: None,
+            io_some_avg10: None,
+        });
+        assert!(matches!(
+            validate_service_metrics(&bad_pressure),
+            Err(ContractError::InvalidField("pressure"))
+        ));
+
+        let too_many = ServiceMetricsReport {
+            samples: (0..=MAX_SERVICE_METRICS)
+                .map(|_| sample("unit:worker"))
+                .collect(),
+        };
+        assert!(matches!(
+            validate_service_metrics(&too_many),
+            Err(ContractError::InvalidField("service_metrics"))
+        ));
+    }
+
+    #[test]
+    fn service_health_is_bounded_and_closed() {
+        let report = ServiceHealthReport {
+            checks: vec![ServiceHealthCheck {
+                check_id: "tcp".to_owned(),
+                service_id: "unit:worker".to_owned(),
+                status: "up".to_owned(),
+                consecutive_failures: 0,
+                consecutive_successes: 2,
+                last_success: true,
+                latency_ms: 4,
+                status_code: Some(200),
+                error_code: String::new(),
+            }],
+        };
+        assert!(validate_service_health(&report).is_ok());
+
+        let mut bad_status = report.clone();
+        bad_status.checks[0].status = "maybe".to_owned();
+        assert!(matches!(
+            validate_service_health(&bad_status),
+            Err(ContractError::InvalidField("status"))
+        ));
+
+        let mut bad_code = report.clone();
+        bad_code.checks[0].status_code = Some(42);
+        assert!(matches!(
+            validate_service_health(&bad_code),
+            Err(ContractError::InvalidField("status_code"))
+        ));
     }
 }

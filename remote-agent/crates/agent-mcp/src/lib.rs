@@ -38,6 +38,9 @@ pub const TOOLS: &[&str] = &[
     "services.list",
     "services.get",
     "services.inspect",
+    "services.metrics",
+    "services.health",
+    "services.anomalies",
 ];
 
 #[derive(Debug, thiserror::Error)]
@@ -400,6 +403,69 @@ impl McpGateway {
                     response.services.iter().map(service_view_json).collect();
                 Ok(json!({"services": services}))
             }
+            "services.metrics" => {
+                let service_id = Self::text(args, "service_id")
+                    .ok_or(McpError::InvalidArguments("service_id"))?;
+                let response = client
+                    .get_service(self.authed(v1::GetServiceRequest {
+                        api_version: 1,
+                        tenant_id: self.tenant.clone(),
+                        service_id,
+                    }))
+                    .await
+                    .map_err(status_error)?
+                    .into_inner();
+                let Some(view) = response.service.as_ref() else {
+                    return Err(McpError::InvalidArguments("service_id"));
+                };
+                Ok(json!({
+                    "service_id": view.service_id,
+                    "metrics": view.metrics.iter().map(metric_view_json).collect::<Vec<_>>()
+                }))
+            }
+            "services.health" => {
+                let service_id = Self::text(args, "service_id")
+                    .ok_or(McpError::InvalidArguments("service_id"))?;
+                let response = client
+                    .get_service(self.authed(v1::GetServiceRequest {
+                        api_version: 1,
+                        tenant_id: self.tenant.clone(),
+                        service_id,
+                    }))
+                    .await
+                    .map_err(status_error)?
+                    .into_inner();
+                let Some(view) = response.service.as_ref() else {
+                    return Err(McpError::InvalidArguments("service_id"));
+                };
+                Ok(json!({
+                    "service_id": view.service_id,
+                    "health": view.health.iter().map(health_view_json).collect::<Vec<_>>()
+                }))
+            }
+            "services.anomalies" => {
+                let service_id = Self::text(args, "service_id")
+                    .ok_or(McpError::InvalidArguments("service_id"))?;
+                let response = client
+                    .get_service(self.authed(v1::GetServiceRequest {
+                        api_version: 1,
+                        tenant_id: self.tenant.clone(),
+                        service_id,
+                    }))
+                    .await
+                    .map_err(status_error)?
+                    .into_inner();
+                let Some(view) = response.service.as_ref() else {
+                    return Err(McpError::InvalidArguments("service_id"));
+                };
+                let anomalies = anomaly_scan(&view.metrics);
+                Ok(json!({
+                    "service_id": view.service_id,
+                    "metrics_examined": view.metrics.len(),
+                    "anomalies": anomalies,
+                    "method": "median/absolute-deviation, bounded output"
+                }))
+            }
             "services.get" | "services.inspect" => {
                 let service_id = Self::text(args, "service_id")
                     .ok_or(McpError::InvalidArguments("service_id"))?;
@@ -546,6 +612,46 @@ fn hex_encode(bytes: &[u8]) -> String {
     output
 }
 
+fn pressure_view_json(pressure: &v1::ServicePressureView) -> Value {
+    json!({
+        "cpu_some_avg10": if pressure.cpu_present { Some(pressure.cpu_some_avg10) } else { None },
+        "memory_some_avg10": if pressure.memory_present { Some(pressure.memory_some_avg10) } else { None },
+        "io_some_avg10": if pressure.io_present { Some(pressure.io_some_avg10) } else { None }
+    })
+}
+
+fn metric_view_json(sample: &v1::ServiceMetricView) -> Value {
+    json!({
+        "instance_id": sample.instance_id,
+        "pid": sample.pid,
+        "sampled_at_unix_ms": sample.sampled_at_unix_ms,
+        "cpu_percent": sample.cpu_percent,
+        "cpu_measured": sample.cpu_measured,
+        "rss_kib": sample.rss_kib,
+        "threads": sample.threads,
+        "fd_count": sample.fd_count,
+        "uptime_ms": sample.uptime_ms,
+        "vsz_kib": sample.vsz_kib,
+        "io_read_bytes": sample.io_read_bytes,
+        "io_write_bytes": sample.io_write_bytes,
+        "pressure": sample.pressure.as_ref().map(pressure_view_json)
+    })
+}
+
+fn health_view_json(check: &v1::ServiceHealthView) -> Value {
+    json!({
+        "check_id": check.check_id,
+        "service_id": check.service_id,
+        "status": check.status,
+        "consecutive_failures": check.consecutive_failures,
+        "consecutive_successes": check.consecutive_successes,
+        "last_success": check.last_success,
+        "latency_ms": check.latency_ms,
+        "status_code": if check.status_code == 0 { None } else { Some(check.status_code) },
+        "error_code": check.error_code
+    })
+}
+
 fn service_view_json(service: &v1::ServiceView) -> Value {
     json!({
         "service_id": service.service_id,
@@ -570,9 +676,111 @@ fn service_view_json(service: &v1::ServiceView) -> Value {
             "fd_count": instance.fd_count,
             "uptime_ms": instance.uptime_ms,
             "cpu_percent": instance.cpu_percent,
-            "cpu_measured": instance.cpu_measured
-        })).collect::<Vec<Value>>()
+            "cpu_measured": instance.cpu_measured,
+            "vsz_kib": instance.vsz_kib,
+            "io_read_bytes": instance.io_read_bytes,
+            "io_write_bytes": instance.io_write_bytes,
+            "listening_ports": instance.listening_ports,
+            "pressure": instance.pressure.as_ref().map(pressure_view_json),
+            "container_id": instance.container_id
+        })).collect::<Vec<Value>>(),
+        "systemd_units": service.systemd_units.iter().map(|unit| json!({
+            "unit": unit.unit,
+            "description": unit.description,
+            "state": unit.state,
+            "instances": unit.instances
+        })).collect::<Vec<Value>>(),
+        "containers": service.containers.iter().map(|container| json!({
+            "container_id": container.container_id,
+            "service_id": container.service_id,
+            "name": container.name,
+            "image": container.image,
+            "state": container.state
+        })).collect::<Vec<Value>>(),
+        "registered_services": service.registered_services.iter().map(|service| json!({
+            "service_id": service.service_id,
+            "display_name": service.display_name,
+            "description": service.description
+        })).collect::<Vec<Value>>(),
+        "metrics": service.metrics.iter().map(metric_view_json).collect::<Vec<Value>>(),
+        "health": service.health.iter().map(health_view_json).collect::<Vec<Value>>()
     })
+}
+
+fn median(values: &mut [f64]) -> Option<f64> {
+    if values.is_empty() {
+        return None;
+    }
+    values.sort_by(|left, right| left.total_cmp(right));
+    let mid = values.len() / 2;
+    if values.len().is_multiple_of(2) {
+        Some((values[mid - 1] + values[mid]) / 2.0)
+    } else {
+        Some(values[mid])
+    }
+}
+
+/// Flag points that deviate from the metric's median by more than three robust
+/// standard deviations (MAD scaled by 1.4826). A zero MAD means the series is
+/// constant, so only an exact change is considered; output is capped.
+fn anomaly_scan(metrics: &[v1::ServiceMetricView]) -> Vec<Value> {
+    const MAX_ANOMALIES: usize = 32;
+    const MIN_RELATIVE_DELTA: f64 = 0.05;
+    let mut output = Vec::new();
+    if metrics.len() < 4 {
+        return output;
+    }
+    type MetricExtractor = fn(&v1::ServiceMetricView) -> Option<f64>;
+    let dimensions: [(&str, MetricExtractor); 5] = [
+        ("cpu_percent", |sample| {
+            sample.cpu_measured.then_some(sample.cpu_percent)
+        }),
+        ("rss_kib", |sample| Some(sample.rss_kib as f64)),
+        ("threads", |sample| Some(sample.threads as f64)),
+        ("fd_count", |sample| Some(sample.fd_count as f64)),
+        ("io_write_bytes", |sample| {
+            Some(sample.io_write_bytes as f64)
+        }),
+    ];
+    for (name, extract) in dimensions {
+        let values: Vec<f64> = metrics.iter().filter_map(extract).collect();
+        if values.len() < 4 {
+            continue;
+        }
+        let mut sorted = values.clone();
+        let Some(center) = median(&mut sorted) else {
+            continue;
+        };
+        let mut deviations: Vec<f64> = values.iter().map(|value| (value - center).abs()).collect();
+        let mad = median(&mut deviations).unwrap_or(0.0);
+        let sigma = mad * 1.4826;
+        for sample in metrics {
+            let Some(value) = extract(sample) else {
+                continue;
+            };
+            let delta = (value - center).abs();
+            let flagged = if sigma > 0.0 {
+                delta > 3.0 * sigma
+            } else {
+                center != 0.0 && delta / center.abs() > 0.5
+            };
+            if flagged && delta / center.abs().max(1.0) >= MIN_RELATIVE_DELTA {
+                output.push(json!({
+                    "metric": name,
+                    "instance_id": sample.instance_id,
+                    "pid": sample.pid,
+                    "sampled_at_unix_ms": sample.sampled_at_unix_ms,
+                    "value": value,
+                    "baseline": center,
+                    "deviation": delta
+                }));
+                if output.len() >= MAX_ANOMALIES {
+                    return output;
+                }
+            }
+        }
+    }
+    output
 }
 
 fn job_view_json(job: &v1::JobView) -> Value {
@@ -606,6 +814,12 @@ fn tool_definitions() -> Vec<Value> {
                 "control.get_job" => "Read one job's durable state.",
                 "control.reconcile" => "Explicitly resolve a dispatched job; never requeues.",
                 "control.record_result" => "Record a terminal result for a dispatched job.",
+                "services.list" => "List bounded service inventory for the tenant.",
+                "services.get" => "Read one service inventory snapshot.",
+                "services.inspect" => "Read one service with inventory, metrics, and health.",
+                "services.metrics" => "Read the bounded metric history for one service.",
+                "services.health" => "Read the latest thresholded health checks for one service.",
+                "services.anomalies" => "Flag robust metric outliers for one service.",
                 _ => "Cancel a job before it reaches a terminal state.",
             };
             json!({
@@ -708,10 +922,55 @@ mod tests {
                         fd_count: 5,
                         uptime_ms: 1000,
                         cpu_percent: Some(1.25),
+                        vsz_kib: 4_096,
+                        io_read_bytes: 0,
+                        io_write_bytes: 0,
+                        listening_ports: Vec::new(),
+                        pressure: None,
+                        container_id: String::new(),
                     }],
                 }],
             )
             .expect("services");
+        let samples: Vec<_> = (0..10)
+            .map(|index| agent_control::ManagedMetricSample {
+                service_id: "unit:worker".to_owned(),
+                instance_id: "inst-1".to_owned(),
+                pid: 4242,
+                sampled_at_unix_ms: NOW + index,
+                cpu_percent: Some(if index == 9 { 60.0 } else { 2.0 }),
+                rss_kib: Some(1_024),
+                threads: Some(4),
+                fd_count: Some(5),
+                uptime_ms: Some(1_000 + index),
+                vsz_kib: Some(4_096),
+                io_read_bytes: Some(0),
+                io_write_bytes: Some(100),
+                pressure: None,
+            })
+            .collect();
+        store
+            .record_service_metrics("tenant-a", "host-1", "agent-1", NOW + 20, samples)
+            .expect("metrics");
+        store
+            .record_service_health(
+                "tenant-a",
+                "host-1",
+                "agent-1",
+                NOW + 20,
+                vec![agent_control::ManagedHealthCheck {
+                    check_id: "tcp".to_owned(),
+                    service_id: "unit:worker".to_owned(),
+                    status: "up".to_owned(),
+                    consecutive_failures: 0,
+                    consecutive_successes: 3,
+                    last_success: true,
+                    latency_ms: 2,
+                    status_code: None,
+                    error_code: String::new(),
+                }],
+            )
+            .expect("health");
         store
     }
 
@@ -997,6 +1256,49 @@ mod tests {
             .expect("text");
         assert!(text.contains("\"cpu_measured\":true"));
         assert!(text.contains("no log content"));
+
+        let metrics: Value = serde_json::from_str(
+            &gateway
+                .handle_line(&tool_call(
+                    "services.metrics",
+                    json!({"service_id": "unit:worker"}),
+                ))
+                .await,
+        )
+        .expect("metrics");
+        let text = metrics["result"]["content"][0]["text"]
+            .as_str()
+            .expect("text");
+        assert!(text.contains("\"cpu_percent\""));
+
+        let health: Value = serde_json::from_str(
+            &gateway
+                .handle_line(&tool_call(
+                    "services.health",
+                    json!({"service_id": "unit:worker"}),
+                ))
+                .await,
+        )
+        .expect("health");
+        let text = health["result"]["content"][0]["text"]
+            .as_str()
+            .expect("text");
+        assert!(text.contains("\"status\":\"up\""));
+
+        let anomalies: Value = serde_json::from_str(
+            &gateway
+                .handle_line(&tool_call(
+                    "services.anomalies",
+                    json!({"service_id": "unit:worker"}),
+                ))
+                .await,
+        )
+        .expect("anomalies");
+        let text = anomalies["result"]["content"][0]["text"]
+            .as_str()
+            .expect("text");
+        assert!(text.contains("cpu_percent"));
+        assert!(text.contains("\"value\":60.0"));
 
         let missing: Value = serde_json::from_str(
             &gateway

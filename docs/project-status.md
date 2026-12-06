@@ -302,25 +302,38 @@ Details: [docs/ARCHITECTURE.md#ai-investigation-workflow](ARCHITECTURE.md#ai-inv
 
 Implemented and tested:
 
-- `agent-services`: bounded `/proc` discovery grouped by cgroup unit or container,
-  stable instance IDs, kernel-thread exclusion, restart tracking, bounded metric
-  sampling (CPU delta, RSS, threads, FDs, uptime), and TCP/plain-HTTP health checks
-  with failure/recovery thresholds;
-- `node-agent services` exposes the bounded inventory locally;
-- `agent.v1` service-inventory reports are validated, persisted in the durable
-  control store, and refused in memory mode;
-- `control.v1` `ListServices`/`GetService`; MCP `services.list`, `services.get`,
-  `services.inspect`;
+- `agent-services`: bounded `/proc` discovery grouped by cgroup unit or
+  container, stable instance IDs, kernel-thread exclusion, restart tracking,
+  bounded metric sampling (CPU delta, RSS, VSZ, threads, FDs, uptime, `/proc`
+  disk I/O), cgroup v2 limits/throttling and PSI pressure, listening-port
+  attribution through socket inodes, bounded systemd unit enumeration, and
+  Docker/Podman `/containers/json` discovery over the local Unix socket;
+- a versioned manual logical-service registration file is validated and merged
+  with discovered instances; health checks now cover TCP, plain HTTP, verified
+  HTTPS with pinned or platform roots, and DNS;
+- `ServiceMonitor` performs caller-driven bounded discovery/sample/change/health
+  ticks; the agent runner reports inventory, metrics, and health over `agent.v1`
+  once and then on a configurable interval (1 s–10 min) with 10% jitter, on a
+  blocking worker so heartbeats stay responsive;
+- `agent.v1` `ServiceInventoryReport`, `ServiceMetricsReport`, and
+  `ServiceHealthReport` are bounded and validated; the durable control store
+  keeps a bounded metric ring buffer, current health state, and inventory
+  metadata (systemd units, containers, registered services);
+- `control.v1` `ListServices`/`GetService` expose instance detail, metric
+  history, health checks, and metadata; MCP adds `services.metrics`,
+  `services.health`, and `services.anomalies` (robust median/MAD outlier scan);
 - the AI workflow has an untrusted `ServiceEvidencePort` with instruction
   filtering and redacted traces;
 - `ServiceAnomalyDetector` in the Flink module: EWMA + median/MAD, bounded window
-  and series state, evidence-carrying anomaly events.
+  and series state, evidence-carrying anomaly events;
+- `agent-keycustody` adds file and in-memory key custody with `0700`/`0600`
+  permissions, atomic writes, `flock` rotation, versioned metadata, revocation,
+  and a mock PKCS#11 token; `GrantIssuer` can sign through a custody provider.
 
-Not implemented: systemd D-Bus/container runtime discovery, manual service
-registration, cgroup/PSI metrics, HTTPS health checks, a time-series backend,
-MySQL service/anomaly tables, a running Flink job or Kafka anomaly topic,
-anomaly history in MCP, live AI-to-MCP diagnostics, and the two-service
-acceptance demo. Details:
+Not implemented: systemd D-Bus property reads, a time-series backend and
+Prometheus exposition, MySQL service/anomaly tables, a running Flink job or
+Kafka anomaly topic, a live AI-to-MCP bridge, `services.logs`/`services.traces`,
+and the two-service acceptance demo. Details:
 [docs/ARCHITECTURE.md#service-observability](ARCHITECTURE.md#service-observability).
 
 ### R3 — MCP remote-operation gateway

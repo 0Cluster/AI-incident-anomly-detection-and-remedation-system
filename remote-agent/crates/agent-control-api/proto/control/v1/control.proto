@@ -176,6 +176,70 @@ message ServiceInstanceView {
   uint64 uptime_ms = 11;
   double cpu_percent = 12;
   bool cpu_measured = 13;
+  uint64 vsz_kib = 14;
+  uint64 io_read_bytes = 15;
+  uint64 io_write_bytes = 16;
+  repeated uint32 listening_ports = 17;
+  ServicePressureView pressure = 18;
+  string container_id = 19;
+}
+
+message ServicePressureView {
+  double cpu_some_avg10 = 1;
+  double memory_some_avg10 = 2;
+  double io_some_avg10 = 3;
+  bool cpu_present = 4;
+  bool memory_present = 5;
+  bool io_present = 6;
+}
+
+message ServiceMetricView {
+  string instance_id = 1;
+  uint32 pid = 2;
+  uint64 sampled_at_unix_ms = 3;
+  double cpu_percent = 4;
+  bool cpu_measured = 5;
+  uint64 rss_kib = 6;
+  uint32 threads = 7;
+  uint32 fd_count = 8;
+  uint64 uptime_ms = 9;
+  uint64 vsz_kib = 10;
+  uint64 io_read_bytes = 11;
+  uint64 io_write_bytes = 12;
+  ServicePressureView pressure = 13;
+}
+
+message ServiceHealthView {
+  string check_id = 1;
+  string service_id = 2;
+  string status = 3;
+  uint32 consecutive_failures = 4;
+  uint32 consecutive_successes = 5;
+  bool last_success = 6;
+  uint64 latency_ms = 7;
+  uint32 status_code = 8;
+  string error_code = 9;
+}
+
+message SystemdUnitView {
+  string unit = 1;
+  string description = 2;
+  string state = 3;
+  uint32 instances = 4;
+}
+
+message ContainerView {
+  string container_id = 1;
+  string service_id = 2;
+  string name = 3;
+  string image = 4;
+  string state = 5;
+}
+
+message RegisteredServiceView {
+  string service_id = 1;
+  string display_name = 2;
+  string description = 3;
 }
 
 message ServiceView {
@@ -189,6 +253,11 @@ message ServiceView {
   uint64 total_rss_kib = 8;
   uint32 total_fds = 9;
   repeated ServiceInstanceView instances = 10;
+  repeated SystemdUnitView systemd_units = 11;
+  repeated ContainerView containers = 12;
+  repeated RegisteredServiceView registered_services = 13;
+  repeated ServiceMetricView metrics = 14;
+  repeated ServiceHealthView health = 15;
 }
 
 message ListServicesRequest {

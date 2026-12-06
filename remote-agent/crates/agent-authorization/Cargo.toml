@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 agent-contracts.workspace = true
+agent-keycustody.workspace = true
 agent-protocol.workspace = true
 ring.workspace = true
 serde.workspace = true
