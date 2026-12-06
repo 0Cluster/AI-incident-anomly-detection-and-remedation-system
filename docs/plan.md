@@ -275,7 +275,9 @@ tests that exist now, not documentation claims.
 - [~] State set is CREATED/DISPATCHED/SUCCEEDED/FAILED/CANCELLED/UNKNOWN_OUTCOME
 - [ ] Full state machine (POLICY_EVALUATION … EXPIRED)
 - [ ] Job attempts, result hashes, explicit agent acknowledgements
-- [ ] Best-effort cancellation reaching a running agent
+- [x] Best-effort cancellation: an explicit CLI sends one bounded cancellation
+      frame to the connected agent during execution, the agent acknowledges and
+      reports a cancelled result, and the store keeps the operator decision
 - [ ] Post-execution verification as a first-class state
 - [ ] Distributed ownership/lease for job state
 

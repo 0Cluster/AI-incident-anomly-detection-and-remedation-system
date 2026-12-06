@@ -293,20 +293,105 @@ impl AgentRunner {
                         environment: &environment,
                         agent_id: &self.config.agent_id,
                     };
-                    let outcome = self
-                        .executor
-                        .execute_assignment(&binding, &assignment, now_unix_ms())
-                        .await
-                        .map_err(RunnerError::Gate)?;
-                    assignments_executed += 1;
-                    let result = assignment_result(&assignment.job_id, &outcome);
-                    sender
-                        .send(AgentMessage {
-                            protocol_version: PROTOCOL_VERSION,
-                            body: Some(agent_message::Body::Result(result)),
-                        })
-                        .await
-                        .map_err(|_| RunnerError::Transport("result send failed".to_owned()))?;
+                    // Keep the execution future pinned so a cancellation frame
+                    // can be received while the operation is still running.
+                    let execution =
+                        self.executor
+                            .execute_assignment(&binding, &assignment, now_unix_ms());
+                    tokio::pin!(execution);
+                    let mut cancelled = false;
+                    loop {
+                        tokio::select! {
+                            outcome = &mut execution => {
+                                let mut outcome = outcome.map_err(RunnerError::Gate)?;
+                                assignments_executed += 1;
+                                if cancelled {
+                                    outcome.status = OperationStatus::Error;
+                                    outcome.data = None;
+                                }
+                                let mut result = assignment_result(&assignment.job_id, &outcome);
+                                if cancelled {
+                                    result.status = ResultStatus::Failed as i32;
+                                    result.error_code = "cancelled_by_operator".to_owned();
+                                    result.payload_json.clear();
+                                    result.truncated = false;
+                                }
+                                sender
+                                    .send(AgentMessage {
+                                        protocol_version: PROTOCOL_VERSION,
+                                        body: Some(agent_message::Body::Result(result)),
+                                    })
+                                    .await
+                                    .map_err(|_| RunnerError::Transport(
+                                        "result send failed".to_owned(),
+                                    ))?;
+                                break;
+                            }
+                            incoming = stream.message() => {
+                                let incoming = match incoming {
+                                    Ok(Some(message)) => message,
+                                    Ok(None) => return Err(RunnerError::Transport(
+                                        "stream closed during execution".to_owned(),
+                                    )),
+                                    Err(error) => return Err(RunnerError::Transport(
+                                        error.to_string(),
+                                    )),
+                                };
+                                match incoming.body {
+                                    Some(server_message::Body::Cancellation(request))
+                                        if request.job_id == assignment.job_id =>
+                                    {
+                                        // Best effort: acknowledge the intent and
+                                        // mark the running operation. It cannot
+                                        // revoke an already signed grant.
+                                        cancelled = true;
+                                        sender
+                                            .send(AgentMessage {
+                                                protocol_version: PROTOCOL_VERSION,
+                                                body: Some(agent_message::Body::CancellationAck(
+                                                    agent_contracts::v1::JobCancellationAck {
+                                                        job_id: request.job_id,
+                                                        accepted: true,
+                                                        error_code: String::new(),
+                                                    },
+                                                )),
+                                            })
+                                            .await
+                                            .map_err(|_| RunnerError::Transport(
+                                                "cancellation ack failed".to_owned(),
+                                            ))?;
+                                    }
+                                    Some(server_message::Body::Cancellation(request)) => {
+                                        sender
+                                            .send(AgentMessage {
+                                                protocol_version: PROTOCOL_VERSION,
+                                                body: Some(agent_message::Body::CancellationAck(
+                                                    agent_contracts::v1::JobCancellationAck {
+                                                        job_id: request.job_id,
+                                                        accepted: false,
+                                                        error_code: "unknown_job".to_owned(),
+                                                    },
+                                                )),
+                                            })
+                                            .await
+                                            .map_err(|_| RunnerError::Transport(
+                                                "cancellation ack failed".to_owned(),
+                                            ))?;
+                                    }
+                                    Some(server_message::Body::HeartbeatAck(_)) => {
+                                        heartbeats_acknowledged += 1;
+                                    }
+                                    Some(server_message::Body::Error(error)) => {
+                                        return Err(RunnerError::Transport(format!(
+                                            "{}: {}",
+                                            error.code, error.message
+                                        )));
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                    }
                 }
                 Some(server_message::Body::ResultAck(ack)) => {
                     if !ack.accepted {

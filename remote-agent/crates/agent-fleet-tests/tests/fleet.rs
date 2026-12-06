@@ -486,3 +486,53 @@ async fn aborted_agent_is_reconciled_as_unknown_without_blind_retry() {
         );
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_running_job_can_be_cancelled_best_effort() {
+    let fleet = fleet(1).await;
+    let token = fleet.enrollments[0].clone();
+    let handle = fleet.spawn_agent(1, token, Arc::new(SlowDiagnostics));
+    fleet.wait_for_sessions(1).await;
+    fleet.create_job(1);
+    let job_id = "job-1".to_owned();
+    fleet.dispatch_for_agent(1).await;
+
+    // The slow diagnostic is still running; cancellation reaches the agent
+    // while it executes and the control-plane intent is recorded.
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    let pairs = fleet
+        .service
+        .connected_session_agents()
+        .expect("session agents");
+    let session = &pairs[0].0;
+    let sent = fleet
+        .service
+        .cancel_job(session, &job_id, "operator_request", now_unix_ms())
+        .await
+        .expect("cancel");
+    assert!(sent);
+
+    let summary = tokio::time::timeout(Duration::from_secs(15), handle)
+        .await
+        .expect("runner finished")
+        .expect("join")
+        .expect("run");
+    assert_eq!(summary.results_accepted, 1);
+
+    // The store keeps the operator's terminal decision; the late agent result
+    // cannot rewrite it.
+    let job = fleet
+        .service
+        .control_job(TENANT, &job_id)
+        .expect("control")
+        .expect("job");
+    assert_eq!(job.state, ControlJobState::Cancelled);
+    assert_eq!(
+        job.error_code.as_deref(),
+        Some("operator_request"),
+        "unexpected job: {job:?}"
+    );
+
+    let metrics = fleet.service.metrics_snapshot().expect("metrics");
+    assert_eq!(metrics.cancellations_sent_total, 1);
+}

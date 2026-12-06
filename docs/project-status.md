@@ -440,6 +440,16 @@ test) for the Python suite, and a single-node Kafka 3.9.0 KRaft broker gave
 2 passed for the Java outbox publisher and consumer tests. The containers were
 removed afterwards.
 
+#### Best-effort cancellation
+
+`ops-control cancel` sends one bounded cancellation frame to the connected
+agent while a job is executing and records the operator decision in the durable
+store. The runner receives cancellation during the pinned execution future,
+acknowledges it, and reports a failed result with `cancelled_by_operator`; a
+late result cannot rewrite a terminal stored decision. The frame is queued once
+with `try_send` - there is no retry loop and no claim that a completed side
+effect can be rolled back.
+
 #### Structured grant contract
 
 A signed grant now contains a `DecisionContract` (deterministic decision ID,

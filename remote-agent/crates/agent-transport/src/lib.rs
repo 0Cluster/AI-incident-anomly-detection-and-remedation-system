@@ -269,6 +269,8 @@ pub enum TransportError {
     Tls(String),
     #[error("certificate authority is unavailable")]
     CertificateAuthorityUnavailable,
+    #[error("cancellation could not be queued")]
+    CancellationQueueFull,
 }
 
 impl TransportError {
@@ -285,6 +287,7 @@ impl TransportError {
             Self::Poisoned => "state_poisoned",
             Self::Tls(_) => "tls_invalid",
             Self::CertificateAuthorityUnavailable => "certificate_authority_unavailable",
+            Self::CancellationQueueFull => "cancellation_queue_full",
         }
     }
 }
@@ -308,6 +311,7 @@ pub struct TransportMetrics {
     results_rejected: std::sync::atomic::AtomicU64,
     dispatch_failures: std::sync::atomic::AtomicU64,
     verification_failures: std::sync::atomic::AtomicU64,
+    cancellations_sent: std::sync::atomic::AtomicU64,
 }
 
 /// Point-in-time copy of [`TransportMetrics`] plus the connected gauge.
@@ -325,6 +329,7 @@ pub struct TransportMetricsSnapshot {
     pub results_rejected_total: u64,
     pub dispatch_failures_total: u64,
     pub verification_failures_total: u64,
+    pub cancellations_sent_total: u64,
 }
 
 impl TransportMetrics {
@@ -355,6 +360,7 @@ impl TransportMetrics {
             results_rejected_total: self.results_rejected.load(Relaxed),
             dispatch_failures_total: self.dispatch_failures.load(Relaxed),
             verification_failures_total: self.verification_failures.load(Relaxed),
+            cancellations_sent_total: self.cancellations_sent.load(Relaxed),
         }
     }
 }
@@ -546,6 +552,59 @@ impl TransportService {
         }
         pairs.sort();
         Ok(pairs)
+    }
+
+    /// Best-effort cancellation of one job on a connected session.
+    ///
+    /// The store is marked `cancelled` and one bounded cancellation frame is
+    /// queued to the agent. The agent acknowledges the intent; it cannot revoke
+    /// an already verified grant or roll back a completed side effect. A full
+    /// session queue is reported, never retried in a loop.
+    pub async fn cancel_job(
+        &self,
+        session_id: &str,
+        job_id: &str,
+        reason_code: &str,
+        now_ms: u64,
+    ) -> Result<bool, TransportError> {
+        let sender = {
+            let sessions = self
+                .inner
+                .sessions
+                .lock()
+                .map_err(|_| TransportError::Poisoned)?;
+            sessions
+                .get(session_id)
+                .map(|handle| handle.sender.clone())
+                .ok_or_else(|| TransportError::UnknownSession(session_id.to_owned()))?
+        };
+        let message = ServerMessage {
+            protocol_version: PROTOCOL_VERSION,
+            body: Some(server_message::Body::Cancellation(
+                agent_contracts::v1::JobCancellation {
+                    job_id: job_id.to_owned(),
+                    reason_code: reason_code.to_owned(),
+                    requested_at_unix_ms: now_ms,
+                },
+            )),
+        };
+        sender
+            .try_send(Ok(message))
+            .map_err(|_| TransportError::CancellationQueueFull)?;
+        TransportMetrics::increment(&self.inner.metrics.cancellations_sent);
+
+        // The durable store records the operator intent before the agent acts.
+        let tenant = self
+            .session_identity(session_id)
+            .ok()
+            .map(|identity| identity.0);
+        if let Some(tenant) = tenant
+            && let Ok(mut authority) = self.inner.authority.lock()
+            && let EnrollmentSource::Durable(store) = &mut *authority
+        {
+            let _ = store.cancel_job(&tenant, job_id, Some(reason_code), now_ms);
+        }
+        Ok(true)
     }
 
     /// Mark an accepted assignment as running on the agent side. A future
@@ -1095,10 +1154,18 @@ impl TransportService {
                 if outcome.is_ok()
                     && let Ok(mut authority) = self.inner.authority.lock()
                     && let EnrollmentSource::Durable(store) = &mut *authority
-                    && let Err(error) =
-                        store.record_result(&tenant, &result.job_id, status, error_code, now_ms)
                 {
-                    return Some(server_error(error.code(), &result.job_id));
+                    // A cancelled or already terminal job must not be rewritten
+                    // by a late agent result. The journal keeps its local truth.
+                    let terminal = store
+                        .job(&tenant, &result.job_id)
+                        .is_some_and(|job| crate::is_terminal_state(job.state));
+                    if !terminal
+                        && let Err(error) =
+                            store.record_result(&tenant, &result.job_id, status, error_code, now_ms)
+                    {
+                        return Some(server_error(error.code(), &result.job_id));
+                    }
                 }
                 Some(match outcome {
                     Ok(ack) => server_message(server_message::Body::ResultAck(ack)),
@@ -1467,6 +1534,15 @@ pub fn now_unix_ms() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_millis() as u64)
         .unwrap_or(0)
+}
+
+/// Terminal control-job states used to protect against late results.
+pub(crate) fn is_terminal_state(state: agent_control::ControlJobState) -> bool {
+    use agent_control::ControlJobState as State;
+    matches!(
+        state,
+        State::Succeeded | State::Failed | State::Cancelled | State::UnknownOutcome
+    )
 }
 
 #[cfg(test)]

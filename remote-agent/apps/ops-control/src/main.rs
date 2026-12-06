@@ -79,6 +79,11 @@ fn main() -> ExitCode {
     let result = match args.get(1).map(String::as_str) {
         Some("init") => init(&args[2..]),
         Some("enroll") => enroll(&args[2..]),
+        Some("cancel") => tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .map_err(|error| error.to_string())
+            .and_then(|runtime| runtime.block_on(cancel(&args[2..]))),
         Some("jobs") => jobs(&args[2..]),
         Some("reconcile") => reconcile(&args[2..]),
         Some("queue") => queue(&args[2..]),
@@ -479,6 +484,39 @@ fn enroll(args: &[String]) -> Result<(), String> {
             "enrolled": config.agent_id,
             "token_file": token_path.display().to_string(),
             "expires_in_seconds": ENROLLMENT_TTL_MS / 1_000,
+        })
+    );
+    Ok(())
+}
+
+/// Send a best-effort cancellation to the connected agent. Requires the
+/// server to be stopped because the control store is exclusively locked.
+async fn cancel(args: &[String]) -> Result<(), String> {
+    let map = options(args)?;
+    let dir = directory(&map);
+    let config = load_config(&dir)?;
+    let job_id = required(&map, "job-id")?;
+    let reason = required(&map, "reason")?;
+    let store = ControlStore::open(dir.join("control.jsonl")).map_err(|e| e.to_string())?;
+    let journal = Journal::open(dir.join("journal.jsonl")).map_err(|e| e.to_string())?;
+    let transport = TransportService::with_control_store(store, journal);
+    let session = transport
+        .connected_session_agents()
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .find(|(_, agent)| agent == &config.agent_id)
+        .map(|(session, _)| session)
+        .ok_or("agent_not_connected")?;
+    let sent = transport
+        .cancel_job(&session, job_id, reason, now_unix_ms())
+        .await
+        .map_err(|e| e.to_string())?;
+    println!(
+        "{}",
+        serde_json::json!({
+            "cancelled": job_id,
+            "session": session,
+            "queued": sent,
         })
     );
     Ok(())
