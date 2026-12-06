@@ -36,14 +36,17 @@ use agent_authorization::{
     Authorizer, GrantIssuer, GrantVerifier, PolicyEffect, PolicyRule, PolicySet, TrustedKey,
 };
 use agent_control::{ControlJobState, ControlStore};
+use agent_control_api::{ApiAuth, v1};
 use agent_dispatch::DispatchOutcome;
 use agent_journal::Journal;
 use agent_metrics::{MetricsHttpServer, MetricsSource};
 use agent_pki::{CertificateAuthority, CertificateStore, CertificateUse};
 use agent_transport::{TransportService, now_unix_ms, server, server_tls_config};
+use ops_control::StoreControlApi;
 use serde::{Deserialize, Serialize};
 use tokio::net::TcpListener;
 use tokio_stream::wrappers::TcpListenerStream;
+use tonic::transport::Server as TonicServer;
 
 const CONFIG_SCHEMA_VERSION: u32 = 1;
 const CERTIFICATE_TTL_MS: u64 = 30 * 24 * 60 * 60 * 1_000;
@@ -80,6 +83,7 @@ struct Config {
     server_name: String,
     agent_endpoint: String,
     agent_bind: String,
+    api_bind: String,
     operations: Vec<String>,
     policy_version: u32,
 }
@@ -227,6 +231,10 @@ fn init(args: &[String]) -> Result<(), String> {
         .get("agent-bind")
         .cloned()
         .unwrap_or_else(|| "0.0.0.0:7443".to_owned());
+    let api_bind = map
+        .get("api-bind")
+        .cloned()
+        .unwrap_or_else(|| "127.0.0.1:7444".to_owned());
     let port = agent_bind.rsplit(':').next().unwrap_or("7443");
     let agent_endpoint = map
         .get("agent-endpoint")
@@ -386,6 +394,9 @@ fn init(args: &[String]) -> Result<(), String> {
             .as_slice(),
     )?;
 
+    let operator_token = format!("ctl_{}", hex(&random_bytes::<32>()?));
+    write_private(&dir.join("operator.token"), operator_token.as_bytes())?;
+
     let config = Config {
         schema_version: CONFIG_SCHEMA_VERSION,
         tenant_id: tenant,
@@ -395,6 +406,7 @@ fn init(args: &[String]) -> Result<(), String> {
         server_name,
         agent_endpoint,
         agent_bind,
+        api_bind,
         operations,
         policy_version: POLICY_VERSION,
     };
@@ -686,6 +698,28 @@ async fn serve(args: &[String]) -> Result<(), String> {
             .await;
     });
 
+    // Read-only ControlApi subset (services and hosts) for the MCP bridge.
+    // It is plaintext on loopback and still requires the operator bearer token.
+    let api_bind: SocketAddr = config.api_bind.parse().map_err(|_| "api_bind".to_owned())?;
+    let operator_token = read(&dir.join("operator.token"))?;
+    let api_auth = ApiAuth::new([(config.tenant_id.as_str(), operator_token.trim())])
+        .map_err(|error| error.code().to_owned())?;
+    let api_service =
+        v1::control_api_server::ControlApiServer::new(StoreControlApi::new(transport.clone()))
+            .max_decoding_message_size(agent_contracts::MAX_MESSAGE_BYTES)
+            .max_encoding_message_size(agent_contracts::MAX_MESSAGE_BYTES);
+    let intercepted = tonic::service::interceptor::InterceptedService::new(api_service, api_auth);
+    let api_task = tokio::spawn(async move {
+        let _ = TonicServer::builder()
+            .add_service(intercepted)
+            .serve(api_bind)
+            .await;
+    });
+    println!(
+        "{}",
+        serde_json::json!({"control_api": api_bind.to_string()})
+    );
+
     // Optional Prometheus exposition over the same bounded control store.
     let metrics_server = match map.get("metrics-bind") {
         Some(bind) => Some(
@@ -765,6 +799,7 @@ async fn serve(args: &[String]) -> Result<(), String> {
         }
     }
     server_task.abort();
+    api_task.abort();
     if let Some(server) = metrics_server {
         server.stop();
     }

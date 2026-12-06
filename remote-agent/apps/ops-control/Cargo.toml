@@ -9,6 +9,8 @@ description = "Control-plane server for agent mTLS sessions, job dispatch, and l
 [dependencies]
 agent-authorization.workspace = true
 agent-control.workspace = true
+agent-control-api.workspace = true
+agent-contracts.workspace = true
 agent-dispatch.workspace = true
 agent-journal.workspace = true
 agent-metrics.workspace = true
@@ -21,3 +23,7 @@ serde_json.workspace = true
 tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 tokio-stream.workspace = true
 tonic.workspace = true
+
+[dev-dependencies]
+agent-mcp.workspace = true
+tokio-stream.workspace = true

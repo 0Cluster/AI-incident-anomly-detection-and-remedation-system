@@ -331,6 +331,57 @@ fn health_view(check: &ManagedHealthCheck) -> v1::ServiceHealthView {
 }
 
 /// One host with at most [`MAX_AGENTS_PER_HOST`] of its agents.
+/// Bounded service summaries for one tenant (no metrics or health).
+pub fn list_service_views(
+    store: &agent_control::ControlStore,
+    tenant_id: &str,
+) -> Vec<v1::ServiceView> {
+    store
+        .services(tenant_id)
+        .iter()
+        .map(|service| service_view(service, None, &[], &[]))
+        .collect()
+}
+
+/// Full detail for one service: inventory, metadata, bounded metrics, health.
+pub fn service_detail_view(
+    store: &agent_control::ControlStore,
+    tenant_id: &str,
+    service_id: &str,
+) -> Option<v1::ServiceView> {
+    let service = store.service(tenant_id, service_id)?;
+    let metadata = store
+        .inventory_metadata(tenant_id)
+        .into_iter()
+        .find(|metadata| {
+            metadata.host_id == service.host_id && metadata.agent_id == service.agent_id
+        });
+    let metrics = store.service_metrics(tenant_id, service_id);
+    let health = store.service_health(tenant_id, service_id);
+    Some(service_view(service, metadata.as_ref(), &metrics, &health))
+}
+
+/// Bounded host views with their agents for one tenant.
+pub fn list_host_views(store: &agent_control::ControlStore, tenant_id: &str) -> Vec<v1::HostView> {
+    let agents = store.agents(tenant_id);
+    store
+        .hosts(tenant_id)
+        .iter()
+        .take(MAX_HOSTS_PER_RESPONSE)
+        .map(|host| host_view(host, &agents))
+        .collect()
+}
+
+/// One host view, or `None` when the tenant does not own that host.
+pub fn host_detail_view(
+    store: &agent_control::ControlStore,
+    tenant_id: &str,
+    host_id: &str,
+) -> Option<v1::HostView> {
+    let host = store.host(tenant_id, host_id)?;
+    Some(host_view(host, &store.agents(tenant_id)))
+}
+
 fn host_view(
     host: &agent_control::HostRecord,
     agents: &[agent_control::AgentRecord],
@@ -800,13 +851,10 @@ impl v1::control_api_server::ControlApi for ControlApi {
         let message = request.get_ref();
         require_version(message.api_version)?;
         require_tenant(&request, &message.tenant_id)?;
-        let services = lock(&self.control)?.store().services(&message.tenant_id);
+        let services = list_service_views(lock(&self.control)?.store(), &message.tenant_id);
         Ok(Response::new(v1::ListServicesResponse {
             api_version: API_VERSION,
-            services: services
-                .iter()
-                .map(|service| service_view(service, None, &[], &[]))
-                .collect(),
+            services,
         }))
     }
 
@@ -818,20 +866,8 @@ impl v1::control_api_server::ControlApi for ControlApi {
         require_version(message.api_version)?;
         require_tenant(&request, &message.tenant_id)?;
         let control = lock(&self.control)?;
-        let service = control
-            .store()
-            .service(&message.tenant_id, &message.service_id)
+        let view = service_detail_view(control.store(), &message.tenant_id, &message.service_id)
             .ok_or_else(|| Status::not_found("service_not_found"))?;
-        let store = control.store();
-        let metadata = store
-            .inventory_metadata(&message.tenant_id)
-            .into_iter()
-            .find(|metadata| {
-                metadata.host_id == service.host_id && metadata.agent_id == service.agent_id
-            });
-        let metrics = store.service_metrics(&message.tenant_id, &message.service_id);
-        let health = store.service_health(&message.tenant_id, &message.service_id);
-        let view = service_view(service, metadata.as_ref(), &metrics, &health);
         Ok(Response::new(v1::ServiceResponse {
             api_version: API_VERSION,
             service: Some(view),
@@ -845,15 +881,7 @@ impl v1::control_api_server::ControlApi for ControlApi {
         let message = request.get_ref();
         require_version(message.api_version)?;
         require_tenant(&request, &message.tenant_id)?;
-        let control = lock(&self.control)?;
-        let store = control.store();
-        let agents = store.agents(&message.tenant_id);
-        let hosts = store
-            .hosts(&message.tenant_id)
-            .iter()
-            .take(MAX_HOSTS_PER_RESPONSE)
-            .map(|host| host_view(host, &agents))
-            .collect();
+        let hosts = list_host_views(lock(&self.control)?.store(), &message.tenant_id);
         Ok(Response::new(v1::ListHostsResponse {
             api_version: API_VERSION,
             hosts,
@@ -867,15 +895,15 @@ impl v1::control_api_server::ControlApi for ControlApi {
         let message = request.get_ref();
         require_version(message.api_version)?;
         require_tenant(&request, &message.tenant_id)?;
-        let control = lock(&self.control)?;
-        let store = control.store();
-        let host = store
-            .host(&message.tenant_id, &message.host_id)
-            .ok_or_else(|| Status::not_found("host_not_found"))?;
-        let agents = store.agents(&message.tenant_id);
+        let host = host_detail_view(
+            lock(&self.control)?.store(),
+            &message.tenant_id,
+            &message.host_id,
+        )
+        .ok_or_else(|| Status::not_found("host_not_found"))?;
         Ok(Response::new(v1::HostResponse {
             api_version: API_VERSION,
-            host: Some(host_view(host, &agents)),
+            host: Some(host),
         }))
     }
 

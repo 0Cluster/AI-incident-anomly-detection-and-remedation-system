@@ -1,0 +1,14 @@
+[package]
+name = "ops-mcp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "Stdio MCP gateway for operator control-plane reads"
+
+[dependencies]
+agent-control-api.workspace = true
+agent-mcp.workspace = true
+serde_json.workspace = true
+tokio = { workspace = true, features = ["macros", "io-std", "io-util", "rt-multi-thread"] }
+tonic.workspace = true

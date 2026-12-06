@@ -1269,9 +1269,12 @@ name = "ops-control"
 version = "0.1.0"
 dependencies = [
  "agent-authorization",
+ "agent-contracts",
  "agent-control",
+ "agent-control-api",
  "agent-dispatch",
  "agent-journal",
+ "agent-mcp",
  "agent-metrics",
  "agent-pki",
  "agent-session",
@@ -1293,6 +1296,17 @@ dependencies = [
  "agent-protocol",
  "libc",
  "serde_json",
+]
+
+[[package]]
+name = "ops-mcp"
+version = "0.1.0"
+dependencies = [
+ "agent-control-api",
+ "agent-mcp",
+ "serde_json",
+ "tokio",
+ "tonic",
 ]
 
 [[package]]

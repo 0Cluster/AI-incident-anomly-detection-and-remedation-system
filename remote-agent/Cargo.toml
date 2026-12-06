@@ -35,6 +35,7 @@ members = [
   "apps/ops-console",
   "apps/ops-helper",
   "apps/ops-control",
+  "apps/ops-mcp",
 ]
 
 [workspace.package]

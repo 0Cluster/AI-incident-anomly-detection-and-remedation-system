@@ -410,6 +410,17 @@ failure, and backs off exponentially within bounds. It does not speak ACME or
 EST and does not install the certificate; a renewal takes effect on the next
 reconnect.
 
+#### Rust MCP bridge
+
+`ops-control` now also serves a read-only ControlApi subset (services, hosts,
+revocation list) over plaintext loopback, backed by the same exclusively locked
+control store as the agent transport; mutating RPCs return `unimplemented`.
+`apps/ops-mcp` is a stdio MCP gateway over that API: bounded lines, a `0600`
+token file, and a loopback-only endpoint so the bearer token is never sent over
+a network. Verified end-to-end: `initialize`, `hosts.list`, and `services.list`
+returned real store data through the MCP JSON-RPC boundary. The Python AI
+service is not yet wired to it.
+
 #### MCP tool audit
 
 `agent-mcp` can attach a durable tool-invocation audit sink. The file sink is
