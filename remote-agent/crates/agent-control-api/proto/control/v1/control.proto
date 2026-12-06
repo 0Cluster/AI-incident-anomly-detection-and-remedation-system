@@ -15,6 +15,9 @@ service ControlApi {
   rpc Cancel(CancelRequest) returns (JobResponse);
   rpc ListServices(ListServicesRequest) returns (ListServicesResponse);
   rpc GetService(GetServiceRequest) returns (ServiceResponse);
+  // Returns the current signed CRL as PEM. The caller verifies it against the
+  // pinned CA; the server does not vouch for the caller's trust decision.
+  rpc GetRevocationList(GetRevocationListRequest) returns (GetRevocationListResponse);
 }
 
 // The environment is deliberately absent: the server resolves it from the
@@ -279,6 +282,17 @@ message GetServiceRequest {
 message ServiceResponse {
   uint32 api_version = 1;
   ServiceView service = 2;
+}
+
+message GetRevocationListRequest {
+  uint32 api_version = 1;
+  string tenant_id = 2;
+}
+
+message GetRevocationListResponse {
+  uint32 api_version = 1;
+  // PEM-encoded signed CRL, empty when no certificate authority is configured.
+  string crl_pem = 2;
 }
 
 message CancelRequest {

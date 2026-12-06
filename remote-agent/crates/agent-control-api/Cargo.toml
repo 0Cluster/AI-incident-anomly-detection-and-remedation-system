@@ -25,6 +25,7 @@ tonic-prost-build.workspace = true
 
 [dev-dependencies]
 agent-enrollment.workspace = true
+agent-pki.workspace = true
 agent-gate.workspace = true
 agent-journal.workspace = true
 rcgen.workspace = true

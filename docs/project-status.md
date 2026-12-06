@@ -353,8 +353,11 @@ no remote-write adapter.
 now fetches a CRL, verifies its signature against the pinned CA, rejects
 expired/tampered/oversized documents, bounds entries, caches with a TTL and
 minimum refresh interval, and applies an explicit fail-closed or
-stale-within-limit policy. It is not yet wired into the rustls verifier, and
-there is no CRL distribution endpoint, ACME/EST client, or OCSP.
+stale-within-limit policy. `GetRevocationList` serves a freshly signed CRL over the control API, an
+`HttpCrlFetcher` retrieves it with timeouts and a size cap, and a
+`CrlCheckingClientVerifier` enforces the cached CRL in the rustls handshake
+after normal WebPKI chain validation (fail-closed or best-effort). There is no
+standalone CRL distribution server, EST client, or OCSP.
 
 `agent-certlifecycle::acme` adds a bounded ACME (RFC 8555) client: directory
 discovery, ES256 JWS with single-use nonces and one bad-nonce retry, account

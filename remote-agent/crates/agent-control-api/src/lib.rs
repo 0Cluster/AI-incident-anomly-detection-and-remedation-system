@@ -810,6 +810,32 @@ impl v1::control_api_server::ControlApi for ControlApi {
         }))
     }
 
+    async fn get_revocation_list(
+        &self,
+        request: Request<v1::GetRevocationListRequest>,
+    ) -> Result<Response<v1::GetRevocationListResponse>, Status> {
+        let message = request.get_ref();
+        require_version(message.api_version)?;
+        require_tenant(&request, &message.tenant_id)?;
+        let transport = self
+            .transport
+            .as_ref()
+            .ok_or_else(|| Status::unavailable("transport_unavailable"))?;
+        let crl = transport
+            .revocation_list(
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|duration| duration.as_millis() as u64)
+                    .unwrap_or(0),
+            )
+            .map_err(|error| Status::internal(error.code()))?
+            .unwrap_or_default();
+        Ok(Response::new(v1::GetRevocationListResponse {
+            api_version: API_VERSION,
+            crl_pem: crl,
+        }))
+    }
+
     async fn cancel(
         &self,
         request: Request<v1::CancelRequest>,
@@ -984,6 +1010,80 @@ mod tests {
             v1::control_api_client::ControlApiClient::new(channel),
             trusted,
         )
+    }
+
+    #[tokio::test]
+    async fn revocation_list_is_signed_served_and_tenant_scoped() {
+        let dir = TempDir::new();
+        let journal = Journal::open(dir.path.join("journal.jsonl")).expect("journal");
+        let authority =
+            agent_pki::CertificateAuthority::generate("control-api-test-ca").expect("ca");
+        let transport = TransportService::new(EnrollmentAuthority::new(), journal)
+            .with_certificate_authority(authority);
+        let (mut client, _) = start_api_with(
+            seeded(&dir.store_path()),
+            PolicyEffect::Allow,
+            Some(transport),
+            DispatchFailurePolicy::default(),
+        )
+        .await;
+
+        let response = client
+            .get_revocation_list(authed(
+                v1::GetRevocationListRequest {
+                    api_version: API_VERSION,
+                    tenant_id: "tenant-a".to_owned(),
+                },
+                TOKEN_A,
+            ))
+            .await
+            .expect("revocation list")
+            .into_inner();
+        assert_eq!(response.api_version, API_VERSION);
+        assert!(response.crl_pem.starts_with("-----BEGIN X509 CRL-----"));
+        assert!(response.crl_pem.ends_with("-----END X509 CRL-----\n"));
+
+        let mismatch = client
+            .get_revocation_list(authed(
+                v1::GetRevocationListRequest {
+                    api_version: API_VERSION,
+                    tenant_id: "tenant-a".to_owned(),
+                },
+                TOKEN_B,
+            ))
+            .await
+            .expect_err("tenant mismatch");
+        assert_eq!(mismatch.code(), tonic::Code::PermissionDenied);
+
+        let version = client
+            .get_revocation_list(authed(
+                v1::GetRevocationListRequest {
+                    api_version: API_VERSION + 1,
+                    tenant_id: "tenant-a".to_owned(),
+                },
+                TOKEN_A,
+            ))
+            .await
+            .expect_err("version");
+        assert_eq!(version.code(), tonic::Code::InvalidArgument);
+
+        // Without a transport the API refuses explicitly instead of
+        // pretending an empty CRL is authoritative.
+        let plain_dir = TempDir::new();
+        let (mut plain, _) =
+            start_api(seeded(&plain_dir.store_path()), PolicyEffect::Allow).await;
+        let unavailable = plain
+            .get_revocation_list(authed(
+                v1::GetRevocationListRequest {
+                    api_version: API_VERSION,
+                    tenant_id: "tenant-a".to_owned(),
+                },
+                TOKEN_A,
+            ))
+            .await
+            .expect_err("no transport");
+        assert_eq!(unavailable.code(), tonic::Code::Unavailable);
+        assert_eq!(unavailable.message(), "transport_unavailable");
     }
 
     #[tokio::test]

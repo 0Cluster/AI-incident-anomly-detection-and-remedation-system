@@ -94,6 +94,7 @@ dependencies = [
  "agent-enrollment",
  "agent-gate",
  "agent-journal",
+ "agent-pki",
  "agent-transport",
  "prost",
  "rcgen",
@@ -299,6 +300,7 @@ dependencies = [
  "sha2",
  "thiserror",
  "time",
+ "ureq",
  "x509-parser",
 ]
 

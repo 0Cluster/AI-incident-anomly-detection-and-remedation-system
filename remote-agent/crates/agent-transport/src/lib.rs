@@ -267,6 +267,8 @@ pub enum TransportError {
     Poisoned,
     #[error("TLS configuration is invalid: {0}")]
     Tls(String),
+    #[error("certificate authority is unavailable")]
+    CertificateAuthorityUnavailable,
 }
 
 impl TransportError {
@@ -282,6 +284,7 @@ impl TransportError {
             Self::SessionClosed(_) => "session_closed",
             Self::Poisoned => "state_poisoned",
             Self::Tls(_) => "tls_invalid",
+            Self::CertificateAuthorityUnavailable => "certificate_authority_unavailable",
         }
     }
 }
@@ -695,6 +698,26 @@ impl TransportService {
         Ok(self.with_control_store_mut(|store| {
             reconcile_job_in_store(store, tenant_id, job_id, resolution, reason_code, now_ms)
         })??)
+    }
+
+    /// Sign a fresh CRL from the configured certificate authority. Returns
+    /// `None` when this transport has no authority. The CA mutex means the
+    /// CRL number advances exactly once per call.
+    pub fn revocation_list(&self, now_ms: u64) -> Result<Option<String>, TransportError> {
+        let authority = self
+            .inner
+            .certificate_authority
+            .lock()
+            .map_err(|_| TransportError::Poisoned)?
+            .clone();
+        let Some(authority) = authority else {
+            return Ok(None);
+        };
+        let mut authority = authority.lock().map_err(|_| TransportError::Poisoned)?;
+        authority
+            .revocation_list(now_ms)
+            .map(Some)
+            .map_err(|_| TransportError::CertificateAuthorityUnavailable)
     }
 
     /// Services currently recorded in the durable control store.

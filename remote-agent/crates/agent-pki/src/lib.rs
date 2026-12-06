@@ -885,6 +885,11 @@ impl CrlCache {
         })
     }
 
+    /// Number of revoked entries in the cache (diagnostics).
+    pub fn crl_entries(&self) -> usize {
+        self.cached.as_ref().map(|crl| crl.revoked.len()).unwrap_or(0)
+    }
+
     fn ensure_fresh(&mut self, now_ms: u64) -> Result<(), PkiError> {
         if let Some(cached) = &self.cached {
             let fresh = now_ms < cached.fetched_at_ms.saturating_add(self.ttl_ms)
@@ -963,6 +968,235 @@ impl CrlCache {
     }
 }
 
+impl CrlCache {
+    /// Check against the cached CRL only, never fetching. Used inside a TLS
+    /// handshake where blocking network I/O is unacceptable. A missing,
+    /// expired, or TTL-stale cache is an error; the caller decides whether
+    /// that is fatal.
+    pub fn check_cached(
+        &self,
+        serial_hex: &str,
+        now_ms: u64,
+    ) -> Result<RevocationStatus, PkiError> {
+        let serial = canonical_serial(serial_hex)?;
+        let cached = self.cached.as_ref().ok_or(PkiError::StaleRevocationList)?;
+        if now_ms >= cached.next_update_ms
+            || now_ms >= cached.fetched_at_ms.saturating_add(self.ttl_ms)
+        {
+            return Err(PkiError::StaleRevocationList);
+        }
+        Ok(if cached.revoked.contains(&serial) {
+            RevocationStatus::Revoked
+        } else {
+            RevocationStatus::Good
+        })
+    }
+}
+
+/// Bounded HTTPS CRL fetcher with connect/read timeouts.
+#[derive(Debug, Clone)]
+pub struct HttpCrlFetcher {
+    url: String,
+    max_bytes: usize,
+    timeout: std::time::Duration,
+}
+
+impl HttpCrlFetcher {
+    pub fn new(url: impl Into<String>) -> Result<Self, PkiError> {
+        let url = url.into();
+        if url.is_empty()
+            || url.len() > 512
+            || !(url.starts_with("https://") || url.starts_with("http://"))
+            || url.chars().any(char::is_control)
+        {
+            return Err(PkiError::InvalidField("crl_url"));
+        }
+        Ok(Self {
+            url,
+            max_bytes: MAX_CRL_BYTES,
+            timeout: std::time::Duration::from_secs(5),
+        })
+    }
+
+    pub fn with_timeout(mut self, timeout: std::time::Duration) -> Self {
+        self.timeout = timeout.min(std::time::Duration::from_secs(30));
+        self
+    }
+}
+
+impl CrlFetcher for HttpCrlFetcher {
+    fn fetch(&self) -> Result<Vec<u8>, PkiError> {
+        use std::io::Read as _;
+        let agent = ureq::AgentBuilder::new()
+            .timeout_connect(self.timeout)
+            .timeout_read(self.timeout)
+            .build();
+        let response = agent
+            .get(&self.url)
+            .call()
+            .map_err(|_| PkiError::InvalidRevocationList("fetch".to_owned()))?;
+        let mut bytes = Vec::new();
+        response
+            .into_reader()
+            .take((self.max_bytes + 1) as u64)
+            .read_to_end(&mut bytes)
+            .map_err(|_| PkiError::InvalidRevocationList("fetch".to_owned()))?;
+        if bytes.is_empty() || bytes.len() > self.max_bytes {
+            return Err(PkiError::InvalidRevocationList("size".to_owned()));
+        }
+        Ok(bytes)
+    }
+}
+
+/// How the TLS verifier treats an unavailable or stale CRL.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RevocationEnforcement {
+    /// Reject the connection unless a fresh, verified CRL is cached.
+    FailClosed,
+    /// Accept the certificate but never when the CRL says it is revoked.
+    BestEffort,
+}
+
+/// rustls client-certificate verifier with a CRL check after chain validation.
+///
+/// The inner verifier performs normal WebPKI validation (trust anchor,
+/// signature, validity, EKU). Only then is the leaf serial checked against the
+/// cached CRL. The CRL is never fetched during the handshake; a background task
+/// owns refreshing it.
+pub struct CrlCheckingClientVerifier {
+    inner: std::sync::Arc<dyn rustls::server::danger::ClientCertVerifier>,
+    cache: std::sync::Arc<std::sync::Mutex<CrlCache>>,
+    enforcement: RevocationEnforcement,
+}
+
+impl std::fmt::Debug for CrlCheckingClientVerifier {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("CrlCheckingClientVerifier")
+            .field("inner", &self.inner)
+            .field("cache", &self.cache.lock().map(|cache| cache.crl_entries()))
+            .field("enforcement", &self.enforcement)
+            .finish()
+    }
+}
+
+impl CrlCheckingClientVerifier {
+    pub fn new(
+        inner: std::sync::Arc<dyn rustls::server::danger::ClientCertVerifier>,
+        cache: std::sync::Arc<std::sync::Mutex<CrlCache>>,
+        enforcement: RevocationEnforcement,
+    ) -> Self {
+        Self {
+            inner,
+            cache,
+            enforcement,
+        }
+    }
+}
+
+impl rustls::server::danger::ClientCertVerifier for CrlCheckingClientVerifier {
+    fn offer_client_auth(&self) -> bool {
+        self.inner.offer_client_auth()
+    }
+
+    fn client_auth_mandatory(&self) -> bool {
+        self.inner.client_auth_mandatory()
+    }
+
+    fn root_hint_subjects(&self) -> &[rustls::DistinguishedName] {
+        self.inner.root_hint_subjects()
+    }
+
+    fn verify_client_cert(
+        &self,
+        end_entity: &rustls::pki_types::CertificateDer<'_>,
+        intermediates: &[rustls::pki_types::CertificateDer<'_>],
+        now: rustls::pki_types::UnixTime,
+    ) -> Result<rustls::server::danger::ClientCertVerified, rustls::Error> {
+        let verified = self.inner.verify_client_cert(end_entity, intermediates, now)?;
+        let (_, certificate) = X509Certificate::from_der(end_entity.as_ref())
+            .map_err(|_| rustls::Error::InvalidCertificate(
+                rustls::CertificateError::BadEncoding))?;
+        let serial = canonical_serial_bytes(certificate.raw_serial())
+            .map_err(|_| rustls::Error::InvalidCertificate(
+                rustls::CertificateError::BadEncoding))?;
+        let now_ms = now.as_secs().saturating_mul(1_000);
+        let outcome = match self.cache.lock() {
+            Ok(cache) => cache.check_cached(&serial, now_ms),
+            Err(_) => Err(PkiError::StaleRevocationList),
+        };
+        match outcome {
+            Ok(RevocationStatus::Good) => Ok(verified),
+            Ok(RevocationStatus::Revoked) => Err(rustls::Error::InvalidCertificate(
+                rustls::CertificateError::Revoked)),
+            Err(_) => match self.enforcement {
+                RevocationEnforcement::FailClosed => Err(rustls::Error::InvalidCertificate(
+                    rustls::CertificateError::UnknownRevocationStatus)),
+                RevocationEnforcement::BestEffort => Ok(verified),
+            },
+        }
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        self.inner.verify_tls12_signature(message, cert, dss)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        self.inner.verify_tls13_signature(message, cert, dss)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        self.inner.supported_verify_schemes()
+    }
+}
+
+/// TLS 1.3 server configuration whose client-certificate verifier enforces a
+/// cached CRL after normal WebPKI validation.
+#[allow(deprecated)]
+pub fn tls13_server_config_with_crl(
+    server_certificate_pem: &[u8],
+    server_private_key_pem: &[u8],
+    client_ca_pem: &[u8],
+    cache: std::sync::Arc<std::sync::Mutex<CrlCache>>,
+    enforcement: RevocationEnforcement,
+) -> Result<rustls::ServerConfig, PkiError> {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let certificate = parse_certificate_der(server_certificate_pem)?;
+    let private_key = parse_private_key_der(server_private_key_pem)?;
+    let mut roots = rustls::RootCertStore::empty();
+    for parsed in pem::parse_many(client_ca_pem)
+        .map_err(|_| PkiError::Tls("could not parse client CA PEM".to_owned()))?
+    {
+        roots
+            .add(rustls::pki_types::CertificateDer::from(
+                parsed.contents().to_vec(),
+            ))
+            .map_err(|error| PkiError::Tls(error.to_string()))?;
+    }
+    let inner = rustls::server::WebPkiClientVerifier::builder(std::sync::Arc::new(roots))
+        .build()
+        .map_err(|error| PkiError::Tls(error.to_string()))?;
+    let verifier = std::sync::Arc::new(CrlCheckingClientVerifier::new(
+        inner,
+        cache,
+        enforcement,
+    ));
+    rustls::ServerConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
+        .with_client_cert_verifier(verifier)
+        .with_single_cert(vec![certificate], private_key)
+        .map_err(|error| PkiError::Tls(error.to_string()))
+}
+
 fn timestamp_ms(value: &x509_parser::time::ASN1Time) -> Result<u64, PkiError> {
     let seconds = value.timestamp();
     if seconds <= 0 {
@@ -972,9 +1206,16 @@ fn timestamp_ms(value: &x509_parser::time::ASN1Time) -> Result<u64, PkiError> {
 }
 
 fn canonical_serial(serial_hex: &str) -> Result<String, PkiError> {
-    let bytes = decode_hex(serial_hex)?;
+    canonical_serial_bytes(&decode_hex(serial_hex)?)
+}
+
+fn canonical_serial_bytes(bytes: &[u8]) -> Result<String, PkiError> {
     let first = bytes.iter().position(|byte| *byte != 0).unwrap_or(bytes.len());
-    Ok(hex(&bytes[first..]))
+    let canonical = hex(&bytes[first..]);
+    if canonical.is_empty() {
+        return Err(PkiError::InvalidField("serial_hex"));
+    }
+    Ok(canonical)
 }
 
 /// Build a rustls server configuration pinned to TLS 1.3 only and requiring a
@@ -1242,7 +1483,9 @@ mod tests {
     #[test]
     fn revocation_is_explicit_and_crl_lists_the_serial() {
         let mut authority = authority();
-        let issued = issue(&mut authority, "agent-1");
+        let issued = authority
+            .issue("tenant-a", "host-1", "agent-1", "agent-1", CertificateUse::Client, TTL * 2, NOW)
+            .expect("issue");
         authority
             .revoke(
                 &issued.record.serial_hex,
@@ -1525,7 +1768,9 @@ mod tests {
     #[test]
     fn expired_tampered_and_wrong_ca_crls_are_rejected() {
         let mut authority = authority();
-        let issued = issue(&mut authority, "agent-1");
+        let issued = authority
+            .issue("tenant-a", "host-1", "agent-1", "agent-1", CertificateUse::Client, TTL * 2, NOW)
+            .expect("issue");
         authority
             .revoke(
                 &issued.record.serial_hex,
@@ -1567,7 +1812,9 @@ mod tests {
     #[test]
     fn stale_crl_policy_is_explicit_and_bounded() {
         let mut authority = authority();
-        let issued = issue(&mut authority, "agent-1");
+        let issued = authority
+            .issue("tenant-a", "host-1", "agent-1", "agent-1", CertificateUse::Client, TTL * 2, NOW)
+            .expect("issue");
         authority
             .revoke(
                 &issued.record.serial_hex,
@@ -1639,5 +1886,180 @@ mod tests {
         let fetcher = FetchStub::serving([FetchResponse::Ok(b"not-a-crl".to_vec())]);
         let mut cache = crl_cache(&authority, fetcher, CrlStalenessPolicy::FailClosed, 0);
         assert!(cache.check("01", NOW + 5_000).is_err());
+    }
+
+    #[test]
+    fn tls_verifier_enforces_a_cached_crl_after_chain_validation() {
+        use rustls::server::danger::ClientCertVerifier as _;
+
+        #[allow(deprecated)]
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let mut authority = authority();
+        let issued = authority
+            .issue("tenant-a", "host-1", "agent-1", "agent-1", CertificateUse::Client, TTL * 2, NOW)
+            .expect("issue");
+        authority
+            .revoke(
+                &issued.record.serial_hex,
+                RevocationReasonCode::KeyCompromise,
+                NOW + 1_000,
+            )
+            .expect("revoke");
+        let crl = authority.revocation_list(NOW + 4_000).expect("crl");
+
+        let mut roots = rustls::RootCertStore::empty();
+        roots
+            .add(rustls::pki_types::CertificateDer::from(parse_der(
+                authority.ca_certificate_pem(),
+            )))
+            .expect("root");
+        let inner = rustls::server::WebPkiClientVerifier::builder(Arc::new(roots))
+            .build()
+            .expect("inner verifier");
+        let fetcher = FetchStub::serving([FetchResponse::Ok(crl.into_bytes())]);
+        let mut cache = crl_cache(
+            &authority,
+            fetcher.clone(),
+            CrlStalenessPolicy::FailClosed,
+            0,
+        );
+        cache
+            .check(&issued.record.serial_hex, NOW + 5_000)
+            .expect("warm cache");
+        assert_eq!(fetcher.calls(), 1);
+
+        let cache = Arc::new(std::sync::Mutex::new(cache));
+        let verifier = CrlCheckingClientVerifier::new(
+            inner,
+            cache.clone(),
+            RevocationEnforcement::FailClosed,
+        );
+        let leaf = rustls::pki_types::CertificateDer::from(parse_der(issued.certificate_pem()));
+        let now = rustls::pki_types::UnixTime::since_unix_epoch(std::time::Duration::from_millis(
+            NOW + 5_000,
+        ));
+        let error = verifier
+            .verify_client_cert(&leaf, &[], now)
+            .expect_err("revoked");
+        assert!(matches!(
+            error,
+            rustls::Error::InvalidCertificate(rustls::CertificateError::Revoked)
+        ));
+        // check_cached never fetches.
+        assert_eq!(fetcher.calls(), 1);
+
+        // Past next_update the cache is stale: fail closed by default.
+        let late = rustls::pki_types::UnixTime::since_unix_epoch(std::time::Duration::from_millis(
+            NOW + 4_000 + CRL_VALIDITY_MS + 1_000,
+        ));
+        let error = verifier
+            .verify_client_cert(&leaf, &[], late)
+            .expect_err("stale");
+        assert!(matches!(
+            error,
+            rustls::Error::InvalidCertificate(rustls::CertificateError::UnknownRevocationStatus)
+        ));
+        assert_eq!(fetcher.calls(), 1);
+    }
+
+    #[test]
+    fn tls_verifier_accepts_a_good_certificate_and_can_be_best_effort() {
+        use rustls::server::danger::ClientCertVerifier as _;
+
+        #[allow(deprecated)]
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let mut authority = authority();
+        let issued = authority
+            .issue("tenant-a", "host-1", "agent-1", "agent-1", CertificateUse::Client, TTL * 2, NOW)
+            .expect("issue");
+        let crl = authority.revocation_list(NOW + 4_000).expect("crl");
+        let mut roots = rustls::RootCertStore::empty();
+        roots
+            .add(rustls::pki_types::CertificateDer::from(parse_der(
+                authority.ca_certificate_pem(),
+            )))
+            .expect("root");
+        let inner = rustls::server::WebPkiClientVerifier::builder(Arc::new(roots))
+            .build()
+            .expect("inner verifier");
+        let fetcher = FetchStub::serving([FetchResponse::Ok(crl.into_bytes())]);
+        let mut cache = crl_cache(
+            &authority,
+            fetcher,
+            CrlStalenessPolicy::FailClosed,
+            0,
+        );
+        cache
+            .check(&issued.record.serial_hex, NOW + 5_000)
+            .expect("warm");
+        let cache = Arc::new(std::sync::Mutex::new(cache));
+        let leaf = rustls::pki_types::CertificateDer::from(parse_der(issued.certificate_pem()));
+        let now = rustls::pki_types::UnixTime::since_unix_epoch(std::time::Duration::from_millis(
+            NOW + 5_000,
+        ));
+
+        let strict = CrlCheckingClientVerifier::new(
+            inner.clone(),
+            cache.clone(),
+            RevocationEnforcement::FailClosed,
+        );
+        assert!(strict.verify_client_cert(&leaf, &[], now).is_ok());
+
+        let late = rustls::pki_types::UnixTime::since_unix_epoch(std::time::Duration::from_millis(
+            NOW + 4_000 + CRL_VALIDITY_MS + 1_000,
+        ));
+        assert!(strict.verify_client_cert(&leaf, &[], late).is_err());
+        let lenient = CrlCheckingClientVerifier::new(
+            inner,
+            cache,
+            RevocationEnforcement::BestEffort,
+        );
+        assert!(lenient.verify_client_cert(&leaf, &[], late).is_ok());
+    }
+
+    #[test]
+    fn http_crl_fetcher_is_bounded() {
+        use std::io::{Read, Write};
+        let mut authority = authority();
+        let chunk = authority
+            .revocation_list(NOW + 4_000)
+            .expect("crl")
+            .into_bytes();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let address = listener.local_addr().expect("address");
+        let shutdown = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = shutdown.clone();
+        let body = chunk.clone();
+        let thread = std::thread::spawn(move || {
+            while !flag.load(std::sync::atomic::Ordering::SeqCst) {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    continue;
+                };
+                let mut buffer = [0u8; 1024];
+                let _ = stream.read(&mut buffer);
+                let _ = stream.write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    )
+                    .as_bytes(),
+                );
+                let _ = stream.write_all(&body);
+            }
+        });
+        let fetcher = HttpCrlFetcher::new(format!("http://{address}/crl.pem")).expect("fetcher");
+        assert_eq!(fetcher.fetch().expect("fetch"), chunk);
+        shutdown.store(true, std::sync::atomic::Ordering::SeqCst);
+        let _ = std::net::TcpStream::connect(address);
+        let _ = thread.join();
+
+        assert!(matches!(
+            HttpCrlFetcher::new("file:///etc/passwd"),
+            Err(PkiError::InvalidField("crl_url"))
+        ));
+        let unreachable = HttpCrlFetcher::new("http://127.0.0.1:1/crl.pem")
+            .expect("fetcher")
+            .with_timeout(std::time::Duration::from_millis(200));
+        assert!(unreachable.fetch().is_err());
     }
 }
