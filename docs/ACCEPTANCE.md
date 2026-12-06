@@ -35,6 +35,10 @@ mvn -pl services/operations-service -am test -Dtest='*RepositoryIntegrationTest'
 # start the compose "ai"/"db" profiles, then re-run pytest
 ```
 
+Live dependency runs: with disposable Qdrant 1.20.3 and Redis 7.4.2 containers
+(rootless Podman), `pytest tests/integration` reported **4 passed, 1 skipped**
+(the skipped one is the credential-gated live provider test).
+
 ## Verified results
 
 | Check | Result |
@@ -42,7 +46,8 @@ mvn -pl services/operations-service -am test -Dtest='*RepositoryIntegrationTest'
 | Rust workspace tests | 341 passed, 0 failed |
 | Rust clippy (`-D warnings`) | clean |
 | Java suite (`mvn test`) | 261 tests, 0 failures, 0 errors, 25 opt-in skipped |
-| Python suite | 159 passed, 4 skipped (Qdrant/Redis absent) |
+| Python suite | 184 passed, 5 skipped (Qdrant/Redis absent in the default run) |
+| Python integration suite with live Qdrant + Redis | 4 passed, 1 skipped (live provider) |
 | Ruff and mypy | clean |
 | MySQL V4 repository integration | 2 passed against MySQL 8.0.40 (rootless Podman) |
 | `ops-helper sandbox-check` | allowed read and `/proc` read succeed; write, outside read, exec, socket, and fork denied (Landlock ABI 10) |

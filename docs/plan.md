@@ -144,7 +144,9 @@ tests that exist now, not documentation claims.
 - [~] Real semantic embedding provider adapter with retries, timeouts,
       batching, and model/dimension/semantic metadata checks; the deterministic
       hash adapter remains the tested default and no semantic model is live
-- [ ] Live Qdrant verification in the latest increment
+- [x] Live Qdrant verification: the three Qdrant ingestion integration tests
+      and the Redis quota test pass against local Qdrant 1.20.3 / Redis 7.4.2
+      containers
 - [ ] Corpora beyond runbooks; model-driven hypothesis ranking
 
 ## E. AI observability
