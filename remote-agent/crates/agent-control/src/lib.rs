@@ -4071,10 +4071,12 @@ mod tests {
         create_job(&mut store, "tenant-a", "job-1");
         let (mut grant, _) = authorization_material(&store, "tenant-a", "job-1", NOW + 20);
         grant.binding.job_id = "job-2".to_owned();
+        // The signed scope is validated before any job lookup, so a widened or
+        // mismatched binding fails closed at the authorization boundary.
         let error = store
             .authorize_job(grant, None, NOW + 20)
             .expect_err("wrong job");
-        assert!(matches!(error, ControlError::NotFound { kind: "job", .. }));
+        assert!(matches!(error, ControlError::InvalidField(_)));
     }
 
     fn consume(store: &mut ControlStore, secret: &str, session_id: &str) -> EnrollmentIdentity {

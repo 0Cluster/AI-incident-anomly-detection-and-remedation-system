@@ -393,6 +393,46 @@ impl Approval {
     }
 }
 
+/// Structured decision record carried inside a grant.
+///
+/// It is not a claim about model or operator intent: it records which policy
+/// decision produced the grant, the restrictions that must hold, and the exact
+/// validity window. All fields are bounded and signed as part of the grant.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DecisionContract {
+    pub decision_id: String,
+    pub restrictions: Vec<String>,
+    pub window_start_unix_ms: u64,
+    pub window_end_unix_ms: u64,
+}
+
+impl DecisionContract {
+    pub const MAX_RESTRICTIONS: usize = 8;
+    pub const MAX_RESTRICTION_CHARS: usize = 96;
+
+    pub fn validate(&self) -> Result<(), AuthorizationError> {
+        decode_hex(&self.decision_id, 32)
+            .map_err(|_| AuthorizationError::InvalidField("decision_id"))?;
+        if self.restrictions.is_empty()
+            || self.restrictions.len() > Self::MAX_RESTRICTIONS
+            || self.restrictions.iter().any(|item| {
+                item.is_empty()
+                    || item.len() > Self::MAX_RESTRICTION_CHARS
+                    || item.chars().any(char::is_control)
+            })
+        {
+            return Err(AuthorizationError::InvalidField("restrictions"));
+        }
+        if self.window_start_unix_ms == 0
+            || self.window_end_unix_ms <= self.window_start_unix_ms
+            || self.window_end_unix_ms - self.window_start_unix_ms > MAX_GRANT_TTL_MS
+        {
+            return Err(AuthorizationError::InvalidField("decision_window"));
+        }
+        Ok(())
+    }
+}
+
 /// The immutable, signed contents of a grant. Field order is stable and is the
 /// exact byte sequence that is signed.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -413,6 +453,18 @@ pub struct GrantBinding {
     pub issued_at_unix_ms: u64,
     pub expires_at_unix_ms: u64,
     pub nonce: String,
+    /// Opaque identifier of this grant, derived from the signed decision and nonce.
+    #[serde(default)]
+    pub grant_id: String,
+    /// Exact resource the grant authorizes; no wildcards.
+    #[serde(default)]
+    pub resource_scope: String,
+    /// Deterministic hash of the playbook identity bound to this grant.
+    #[serde(default)]
+    pub playbook_hash: String,
+    /// Structured decision that produced the grant.
+    #[serde(default)]
+    pub decision: Option<DecisionContract>,
 }
 
 impl GrantBinding {
@@ -455,6 +507,32 @@ impl GrantBinding {
             _ => return Err(AuthorizationError::InvalidField("approval_binding")),
         }
         validate_nonce(&self.nonce)?;
+        decode_hex(&self.grant_id, 32).map_err(|_| AuthorizationError::InvalidField("grant_id"))?;
+        if self.resource_scope.is_empty()
+            || self.resource_scope.len() > 512
+            || self.resource_scope.chars().any(char::is_control)
+        {
+            return Err(AuthorizationError::InvalidField("resource_scope"));
+        }
+        let expected_scope = format!(
+            "tenant:{}/host:{}/agent:{}/job:{}",
+            self.tenant_id, self.host_id, self.agent_id, self.job_id
+        );
+        if self.resource_scope != expected_scope {
+            return Err(AuthorizationError::InvalidField("resource_scope"));
+        }
+        decode_hex(&self.playbook_hash, 32)
+            .map_err(|_| AuthorizationError::InvalidField("playbook_hash"))?;
+        let decision = self
+            .decision
+            .as_ref()
+            .ok_or(AuthorizationError::InvalidField("decision"))?;
+        decision.validate()?;
+        if decision.window_start_unix_ms != self.issued_at_unix_ms
+            || decision.window_end_unix_ms != self.expires_at_unix_ms
+        {
+            return Err(AuthorizationError::InvalidField("decision_window"));
+        }
         if self.issued_at_unix_ms == 0 {
             return Err(AuthorizationError::InvalidField("issued_at_unix_ms"));
         }
@@ -902,6 +980,39 @@ impl Authorizer {
         let expires_at_unix_ms = now_ms
             .checked_add(ttl_ms)
             .ok_or(AuthorizationError::InvalidField("expires_at_unix_ms"))?;
+        let decision_id = digest_hex(&serde_json::json!([
+            self.policy.version,
+            decision.effect.as_str(),
+            decision.reason_code,
+            &request.job_id,
+            &request.operation_id,
+            request.operation_version,
+            request.playbook_version,
+            now_ms,
+        ]));
+        let resource_scope = format!(
+            "tenant:{}/host:{}/agent:{}/job:{}",
+            request.tenant_id, request.host_id, request.agent_id, request.job_id
+        );
+        let playbook_hash = digest_hex(&serde_json::json!([
+            &request.operation_id,
+            request.operation_version,
+            request.playbook_version,
+            &request.parameter_hash,
+        ]));
+        let decision = DecisionContract {
+            decision_id: decision_id.clone(),
+            restrictions: vec![
+                "single_job".to_owned(),
+                "tenant_scoped".to_owned(),
+                "playbook_bound".to_owned(),
+                "no_escalation".to_owned(),
+            ],
+            window_start_unix_ms: now_ms,
+            window_end_unix_ms: expires_at_unix_ms,
+        };
+        let nonce = random_nonce()?;
+        let grant_id = digest_hex(&serde_json::json!([&decision_id, &nonce, &request.job_id,]));
         let binding = GrantBinding {
             schema_version: AUTHORIZATION_SCHEMA_VERSION,
             tenant_id: request.tenant_id.clone(),
@@ -918,7 +1029,11 @@ impl Authorizer {
             approval_nonce: approval.map(|value| value.nonce.clone()),
             issued_at_unix_ms: now_ms,
             expires_at_unix_ms,
-            nonce: random_nonce()?,
+            nonce,
+            grant_id,
+            resource_scope,
+            playbook_hash,
+            decision: Some(decision),
         };
         self.issuer.issue(binding)
     }
@@ -1052,6 +1167,18 @@ fn decode_hex(value: &str, expected_bytes: usize) -> Result<Vec<u8>, Authorizati
         output.push(byte);
     }
     Ok(output)
+}
+
+fn digest_hex(value: &serde_json::Value) -> String {
+    let bytes = serde_json::to_vec(value).unwrap_or_default();
+    use sha2::Digest as _;
+    let digest = sha2::Sha256::digest(&bytes);
+    let mut output = String::with_capacity(64);
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut output, "{byte:02x}");
+    }
+    output
 }
 
 fn random_nonce() -> Result<String, AuthorizationError> {
@@ -1379,6 +1506,61 @@ mod tests {
         verifier
             .verify(&restored, &request, None, NOW + 1_000)
             .expect("verify restored");
+    }
+
+    #[test]
+    fn grants_carry_a_structured_decision_scope_and_playbook_hash() {
+        let request = request();
+        let issuer = issuer();
+        let authorizer = Authorizer::new(policy(PolicyEffect::Allow), issuer);
+        let grant = authorizer
+            .authorize(&request, None, NOW, 60_000)
+            .expect("authorize");
+        let binding = &grant.binding;
+        assert_eq!(binding.grant_id.len(), 64);
+        assert_eq!(binding.playbook_hash.len(), 64);
+        assert_eq!(
+            binding.resource_scope,
+            "tenant:tenant-a/host:host-1/agent:agent-1/job:job-1"
+        );
+        let decision = binding.decision.as_ref().expect("decision");
+        assert_eq!(decision.decision_id.len(), 64);
+        assert_eq!(
+            decision.restrictions,
+            vec![
+                "single_job",
+                "tenant_scoped",
+                "playbook_bound",
+                "no_escalation"
+            ]
+        );
+        assert_eq!(decision.window_start_unix_ms, binding.issued_at_unix_ms);
+        assert_eq!(decision.window_end_unix_ms, binding.expires_at_unix_ms);
+
+        // The scope is not a wildcard and cannot be widened without breaking
+        // the signed binding.
+        let mut tampered = grant.clone();
+        tampered.binding.resource_scope = "tenant:*/host:*/agent:*/job:*".to_owned();
+        assert_eq!(
+            tampered.binding.validate().unwrap_err().code(),
+            "authorization_invalid_field"
+        );
+        let mut verifier = GrantVerifier::new(trusted(&authorizer.issuer));
+        assert!(verifier.verify(&tampered, &request, None, NOW + 1).is_err());
+
+        // Legacy JSON without the new fields parses but fails closed.
+        let json = serde_json::to_value(&grant).expect("json");
+        let mut legacy = json;
+        legacy["binding"]
+            .as_object_mut()
+            .expect("object")
+            .remove("grant_id");
+        legacy["binding"]
+            .as_object_mut()
+            .expect("object")
+            .remove("decision");
+        let legacy: ExecutionGrant = serde_json::from_value(legacy).expect("legacy json");
+        assert!(legacy.binding.validate().is_err());
     }
 
     #[test]

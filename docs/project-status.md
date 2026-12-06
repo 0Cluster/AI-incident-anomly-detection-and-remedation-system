@@ -440,6 +440,15 @@ test) for the Python suite, and a single-node Kafka 3.9.0 KRaft broker gave
 2 passed for the Java outbox publisher and consumer tests. The containers were
 removed afterwards.
 
+#### Structured grant contract
+
+A signed grant now contains a `DecisionContract` (deterministic decision ID,
+bounded restrictions, exact window), a `grant_id`, an exact `resource_scope`,
+and a deterministic playbook binding hash. Validation rejects a widened or
+missing scope, a mismatched window, and legacy JSON that omits the new fields;
+the verifier therefore fails closed instead of treating an old or edited grant
+as authoritative.
+
 #### Control-store hash chain
 
 Every control-store record now carries a SHA-256 chain hash over the schema,

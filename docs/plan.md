@@ -233,7 +233,9 @@ tests that exist now, not documentation claims.
 - [x] Distinct-human approval, exact digest, self-approval rejection
 - [x] Immutable signed playbook registry, capability/hash selection
 - [x] Helper independently re-verifies grant, binding, parameters, nonce
-- [ ] Full structured decision contract (decision ID, restrictions, window)
+- [x] Structured decision contract in the Rust grant: deterministic decision
+      ID, bounded restrictions, and an exact validity window signed with the
+      grant
 - [x] `REQUIRE_ADDITIONAL_EVIDENCE` in the Rust policy/authorization API: a
       distinct typed error, no grant, and an approval does not satisfy it
 - [x] Multi-party approval: configurable per-risk thresholds
@@ -243,7 +245,8 @@ tests that exist now, not documentation claims.
 - [~] Approval revocation before execution is implemented in the operations
       facade (job cancelled, grant cleared, immutable audit); OPA integration
       remains
-- [ ] Grant `grant_id`/`resource_scope`; playbook hash in grant
+- [x] Grants carry a `grant_id`, an exact (non-wildcard) `resource_scope`, and
+      a deterministic playbook binding hash; widening any field fails closed
 - [ ] KMS/HSM signing-key custody and rotation
 
 ## I. MCP gateway
