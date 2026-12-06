@@ -98,6 +98,10 @@ class Settings(BaseSettings):
     llm_circuit_failures: int = Field(default=5, ge=1, le=100)
     llm_circuit_cooldown_seconds: float = Field(default=30.0, ge=1, le=3600)
     llm_tenant_token_budget: int | None = Field(default=None, ge=1)
+    # Optional stdio MCP server providing live service evidence, as JSON:
+    # {"command": "...", "args": [...], "env": {...}, "cwd": "..."}.
+    service_mcp_json: str | None = None
+    service_mcp_timeout_seconds: float = Field(default=5.0, gt=0, le=60)
     provider_max_concurrency: int = Field(default=4, ge=1, le=32)
     provider_queue_wait_seconds: float = Field(default=2.0, gt=0, le=30)
     provider_max_retries: int = Field(default=0, ge=0, le=0)
@@ -274,6 +278,7 @@ class Settings(BaseSettings):
             "llm_key_configured": self.llm_api_key is not None,
             "llm_gateway_configured": bool(self.llm_providers_json),
             "llm_routes_configured": bool(self.llm_routes_json),
+            "service_mcp_configured": bool(self.service_mcp_json),
             "embedding_key_configured": self.embedding_api_key is not None,
             "qdrant_key_configured": self.qdrant_api_key is not None,
             "otlp_headers_configured": self.otlp_headers is not None,

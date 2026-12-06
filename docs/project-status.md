@@ -418,8 +418,10 @@ control store as the agent transport; mutating RPCs return `unimplemented`.
 `apps/ops-mcp` is a stdio MCP gateway over that API: bounded lines, a `0600`
 token file, and a loopback-only endpoint so the bearer token is never sent over
 a network. Verified end-to-end: `initialize`, `hosts.list`, and `services.list`
-returned real store data through the MCP JSON-RPC boundary. The Python AI
-service is not yet wired to it.
+returned real store data through the MCP JSON-RPC boundary. The Python AI service can also consume a stdio MCP server: when
+`AI_ANALYST_SERVICE_MCP` is configured, the investigation endpoint prefetches a
+bounded `services.list` snapshot and feeds it to the workflow as untrusted
+service evidence, degrading to no evidence on failure.
 
 #### MCP tool audit
 

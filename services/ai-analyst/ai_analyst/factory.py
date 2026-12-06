@@ -32,6 +32,7 @@ from ai_analyst.providers.base import LLMProvider
 from ai_analyst.quota import QuotaManager, build_quota_manager
 from ai_analyst.retrieval import RunbookRetriever
 from ai_analyst.service import AnalysisService
+from ai_analyst.service_evidence import build_service_mcp, fetch_service_evidence
 from ai_analyst.sse import SSE_HEADERS
 from ai_analyst.telemetry import Metrics, configure_logging
 from ai_analyst.tracing import LocalExporter, WorkflowTracer
@@ -145,9 +146,33 @@ def create_app(
             capacity=256,
             sink=CompositeExporter(exporters) if exporters else None,
         )
-        result = run_investigation(auth, body, tracer=WorkflowTracer(exporter))
+        service_evidence = None
+        settings: Settings = request.app.state.settings
+        server = build_service_mcp(settings)
+        if server is not None and not body.services:
+            try:
+                service_evidence = await fetch_service_evidence(
+                    server,
+                    host_id="host-1",
+                    timeout_seconds=settings.service_mcp_timeout_seconds,
+                )
+            except Exception:  # noqa: BLE001 - evidence is optional, not a dependency
+                logger.warning(
+                    "live service evidence unavailable",
+                    extra={"event": "service_evidence_unavailable"},
+                )
+                service_evidence = None
+        result = run_investigation(
+            auth,
+            body,
+            tracer=WorkflowTracer(exporter),
+            service_evidence=service_evidence,
+        )
         # Network export is blocking and failure-isolated; keep it off the loop.
         await asyncio.to_thread(exporter.export_jsonl)
+        result["service_evidence"] = (
+            "live" if service_evidence is not None else "fixture_or_none"
+        )
         result["telemetry"] = {
             "exporters": len(exporters),
             "spans": len(exporter.spans),

@@ -9,7 +9,7 @@ approval service.
 
 from __future__ import annotations
 
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
@@ -237,6 +237,7 @@ def run_investigation(
     auth: AuthContext,
     request: InvestigationRequest,
     tracer: WorkflowTracer | None = None,
+    service_evidence: Any | None = None,
 ) -> dict[str, object]:
     """Run the workflow with fixture ports and return a bounded JSON summary."""
 
@@ -263,7 +264,11 @@ def run_investigation(
         grants=approvals,
         execution=_FixtureExecution(request.verify),
         planner=_RequestPlanner(request),
-        services=_FixtureServices(request.services) if request.services else None,
+        services=(
+            service_evidence
+            if service_evidence is not None
+            else (_FixtureServices(request.services) if request.services else None)
+        ),
         tracer=tracer,
     )
     result = engine.run(context, evidence)
