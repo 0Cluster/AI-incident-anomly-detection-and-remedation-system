@@ -308,9 +308,10 @@ tests that exist now, not documentation claims.
 - [~] In-process fleet/fault harness (3 agents, denied enrollment, aborted
       agent, unknown-outcome reconciliation, no blind retry); frame-level fault
       proxy, network partition, control-plane restart, soak, and load remain
-- [~] Split agent/control-plane topology is supported by the `ops-control`
-      server binary and documented in `docs/remote-agent-vps.md`; the KVM run
-      itself is pending, and per-process network measurement remains
+- [~] Split agent/control-plane topology verified on a single KVM/VPS guest
+      (agent on the guest, control plane on the host; job dispatched and
+      recorded `Succeeded`). Multi-VPS/network-partition validation is not
+      possible in this environment, and per-process network measurement remains
 - [ ] Property-based tests for protocol/journal state machines
 - [ ] RAG quality beyond the deterministic gate
 
@@ -544,8 +545,9 @@ reordered only where the dependency column allows it.
   journal/disk write failures where reproducible.
 - Assert: no blind retry of non-idempotent work; `unknown_outcome` distinct from
   success/failure; bounded queues; eventual reconciliation.
-- Deterministic seeds, bounded runtime/memory for 8 GB; optional VPS procedure
-  documented but not claimed as executed.
+- Deterministic seeds, bounded runtime/memory for 8 GB; single-VPS split
+  topology verified via `ops-control` (`docs/remote-agent-vps.md`). Multi-VPS
+  validation is not claimed.
 
 ## Batch 9 — Operator frontend and Java read APIs (§9)
 
@@ -581,7 +583,8 @@ reordered only where the dependency column allows it.
 [!] Public CA / real ACME or EST endpoint and OCSP responder
 [!] Hosted LLM/embedding quality (stub + mock only; no credentials)
 [!] Real Langfuse/OTel collector deployment (local stubs + optional Compose profile)
-[!] Multi-VPS/network-partition validation (local harness + documented procedure)
+[!] Multi-VPS/network-partition validation (single-VPS split topology verified;
+    a second node is unavailable)
 [!] Production identity provider (local issuer/JWKS only)
 [!] Host-level systemd sandbox verification (units can be syntax-checked only)
 ```
