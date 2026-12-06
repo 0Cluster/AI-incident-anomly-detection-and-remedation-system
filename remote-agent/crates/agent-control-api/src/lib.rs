@@ -270,6 +270,11 @@ fn lock(control: &Mutex<ControlPlane>) -> Result<std::sync::MutexGuard<'_, Contr
         .map_err(|_| Status::internal("control_state_poisoned"))
 }
 
+/// Build a bounded protobuf job view from a control-store job.
+pub fn job_view_from(job: &ControlJob) -> v1::JobView {
+    job_view(job)
+}
+
 fn job_view(job: &ControlJob) -> v1::JobView {
     v1::JobView {
         tenant_id: job.tenant_id.clone(),
@@ -835,6 +840,35 @@ impl v1::control_api_server::ControlApi for ControlApi {
                 &message.job_id,
                 status,
                 optional(message.error_code.clone()).as_deref(),
+                message.now_ms,
+            )
+            .map_err(|error| ControlApiError::Control(error).status())?;
+        Ok(Response::new(v1::JobResponse {
+            api_version: API_VERSION,
+            job: Some(job_view(&job)),
+        }))
+    }
+
+    async fn verify(
+        &self,
+        request: Request<v1::VerifyRequest>,
+    ) -> Result<Response<v1::JobResponse>, Status> {
+        let message = request.get_ref();
+        require_version(message.api_version)?;
+        require_tenant(&request, &message.tenant_id)?;
+        let outcome = match message.outcome.as_str() {
+            "succeeded" => agent_control::ControlJobState::Succeeded,
+            "failed" => agent_control::ControlJobState::Failed,
+            "unknown_outcome" => agent_control::ControlJobState::UnknownOutcome,
+            _ => return Err(Status::invalid_argument("outcome_invalid")),
+        };
+        let job = lock(&self.control)?
+            .record_verification(
+                &message.tenant_id,
+                &message.job_id,
+                outcome,
+                &message.evidence_ref,
+                optional(message.reason_code.clone()).as_deref(),
                 message.now_ms,
             )
             .map_err(|error| ControlApiError::Control(error).status())?;
@@ -1462,7 +1496,25 @@ mod tests {
             .await
             .expect("result")
             .into_inner();
-        assert_eq!(result.job.expect("job").state, "succeeded");
+        assert_eq!(result.job.expect("job").state, "verifying");
+
+        let verified = client
+            .verify(authed(
+                v1::VerifyRequest {
+                    api_version: API_VERSION,
+                    tenant_id: "tenant-a".to_owned(),
+                    job_id: "job-1".to_owned(),
+                    outcome: "succeeded".to_owned(),
+                    evidence_ref: "verification:job-1".to_owned(),
+                    reason_code: String::new(),
+                    now_ms: NOW + 6,
+                },
+                TOKEN_A,
+            ))
+            .await
+            .expect("verify")
+            .into_inner();
+        assert_eq!(verified.job.expect("job").state, "succeeded");
 
         let error = client
             .reconcile(authed(

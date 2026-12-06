@@ -278,7 +278,9 @@ tests that exist now, not documentation claims.
 - [x] Best-effort cancellation: an explicit CLI sends one bounded cancellation
       frame to the connected agent during execution, the agent acknowledges and
       reports a cancelled result, and the store keeps the operator decision
-- [ ] Post-execution verification as a first-class state
+- [x] Post-execution verification is a first-class `verifying` state: a
+      successful agent result enters it, and a bounded `Verify` RPC/CLI
+      records evidence and resolves success, failure, or unknown outcome
 - [ ] Distributed ownership/lease for job state
 
 ## K. Database and APIs

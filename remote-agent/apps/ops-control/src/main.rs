@@ -85,6 +85,7 @@ fn main() -> ExitCode {
             .map_err(|error| error.to_string())
             .and_then(|runtime| runtime.block_on(cancel(&args[2..]))),
         Some("jobs") => jobs(&args[2..]),
+        Some("verify") => verify(&args[2..]),
         Some("reconcile") => reconcile(&args[2..]),
         Some("queue") => queue(&args[2..]),
         Some("serve") => tokio::runtime::Builder::new_multi_thread()
@@ -544,6 +545,39 @@ fn jobs(args: &[String]) -> Result<(), String> {
         "{}",
         serde_json::to_string_pretty(&serde_json::json!({ "jobs": rows }))
             .map_err(|_| "jobs".to_owned())?
+    );
+    Ok(())
+}
+
+/// Resolve a reported job with an explicit verification outcome.
+fn verify(args: &[String]) -> Result<(), String> {
+    let map = options(args)?;
+    let dir = directory(&map);
+    let config = load_config(&dir)?;
+    let job_id = required(&map, "job-id")?;
+    let outcome = required(&map, "outcome")?;
+    let evidence = required(&map, "evidence-ref")?;
+    let reason = map.get("reason").map(String::as_str);
+    let mut store = ControlStore::open(dir.join("control.jsonl")).map_err(|e| e.to_string())?;
+    let parsed = match outcome {
+        "succeeded" => agent_control::ControlJobState::Succeeded,
+        "failed" => agent_control::ControlJobState::Failed,
+        "unknown_outcome" => agent_control::ControlJobState::UnknownOutcome,
+        _ => return Err("outcome".to_owned()),
+    };
+    let job = store
+        .record_verification(
+            &config.tenant_id,
+            job_id,
+            parsed,
+            evidence,
+            reason,
+            now_unix_ms(),
+        )
+        .map_err(|e| e.to_string())?;
+    println!(
+        "{}",
+        serde_json::json!({ "job_id": job.job_id, "state": job.state.as_str() })
     );
     Ok(())
 }

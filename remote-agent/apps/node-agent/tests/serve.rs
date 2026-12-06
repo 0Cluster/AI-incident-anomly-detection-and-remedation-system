@@ -271,6 +271,27 @@ async fn serve_connects_executes_and_exits_after_one_result() {
             .expect("control")
             .expect("job")
             .state,
+        ControlJobState::Verifying
+    );
+    service
+        .with_control_store_mut(|store| {
+            store.record_verification(
+                "tenant-a",
+                "job-1",
+                ControlJobState::Succeeded,
+                "verification:serve",
+                None,
+                agent_transport::now_unix_ms(),
+            )
+        })
+        .expect("verification")
+        .expect("job");
+    assert_eq!(
+        service
+            .control_job("tenant-a", "job-1")
+            .expect("control")
+            .expect("job")
+            .state,
         ControlJobState::Succeeded
     );
     assert_eq!(

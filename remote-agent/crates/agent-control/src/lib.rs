@@ -135,6 +135,9 @@ impl fmt::Debug for IssuedEnrollment {
 pub enum ControlJobState {
     Created,
     Dispatched,
+    /// The agent reported success and the platform is checking the observed
+    /// effect before accepting it as terminal success.
+    Verifying,
     Succeeded,
     Failed,
     Cancelled,
@@ -146,6 +149,7 @@ impl ControlJobState {
         match self {
             Self::Created => "created",
             Self::Dispatched => "dispatched",
+            Self::Verifying => "verifying",
             Self::Succeeded => "succeeded",
             Self::Failed => "failed",
             Self::Cancelled => "cancelled",
@@ -578,6 +582,7 @@ struct State {
     sessions: BTreeMap<String, SessionRecord>,
     session_tokens: BTreeMap<String, String>,
     reconciliations: BTreeMap<(String, String), Vec<ReconciliationRecord>>,
+    verifications: BTreeMap<(String, String), Vec<VerificationRecord>>,
     services: BTreeMap<(String, String), ManagedService>,
     inventory_metadata: BTreeMap<(String, String, String), InventoryMetadata>,
     metrics: BTreeMap<(String, String, String), VecDeque<ManagedMetricSample>>,
@@ -1248,6 +1253,94 @@ impl ControlStore {
         self.transition(tenant_id, job_id, state, code, now_ms)
     }
 
+    /// Resolve a verified job from `verifying` to a terminal state.
+    ///
+    /// Evidence is a bounded reference, never the raw output. A job that has
+    /// not been reported by the agent cannot be verified, and verification
+    /// cannot be skipped by writing success directly.
+    pub fn record_verification(
+        &mut self,
+        tenant_id: &str,
+        job_id: &str,
+        outcome: ControlJobState,
+        evidence_ref: &str,
+        reason_code: Option<&str>,
+        now_ms: u64,
+    ) -> Result<ControlJob, ControlError> {
+        validate_timestamp(now_ms)?;
+        if !matches!(
+            outcome,
+            ControlJobState::Succeeded | ControlJobState::Failed | ControlJobState::UnknownOutcome
+        ) {
+            return Err(ControlError::InvalidField("outcome"));
+        }
+        if evidence_ref.is_empty()
+            || evidence_ref.chars().count() > VerificationRecord::MAX_EVIDENCE_CHARS
+            || evidence_ref.chars().any(char::is_control)
+        {
+            return Err(ControlError::InvalidField("evidence_ref"));
+        }
+        let reason = match reason_code {
+            Some(code) => {
+                validate_error_code(code, "reason_code")
+                    .map_err(|_| ControlError::InvalidField("reason_code"))?;
+                Some(code.to_owned())
+            }
+            None => None,
+        };
+        if outcome != ControlJobState::Succeeded && reason.is_none() {
+            return Err(ControlError::InvalidField("reason_code"));
+        }
+        let job = self
+            .job(tenant_id, job_id)
+            .ok_or_else(|| ControlError::NotFound {
+                kind: "job",
+                id: job_id.to_owned(),
+            })?
+            .clone();
+        if job.state != ControlJobState::Verifying {
+            return Err(ControlError::InvalidTransition {
+                job_id: job_id.to_owned(),
+                from: job.state,
+                to: outcome,
+            });
+        }
+        if now_ms < job.created_at_unix_ms {
+            return Err(ControlError::InvalidField("verified_at_unix_ms"));
+        }
+        let key = (tenant_id.to_owned(), job_id.to_owned());
+        if self
+            .state
+            .verifications
+            .get(&key)
+            .is_some_and(|records| records.len() >= 4)
+        {
+            return Err(ControlError::InvalidField("verification_limit"));
+        }
+        self.append(
+            Event::JobVerified(VerificationRecord {
+                tenant_id: tenant_id.to_owned(),
+                job_id: job_id.to_owned(),
+                evidence_ref: evidence_ref.to_owned(),
+                outcome,
+                reason_code: reason,
+                verified_at_unix_ms: now_ms,
+            }),
+            now_ms,
+        )?;
+        self.job(tenant_id, job_id)
+            .cloned()
+            .ok_or_else(|| ControlError::Corrupt("verified job missing".to_owned()))
+    }
+
+    /// Bounded verification records for one job.
+    pub fn verifications(&self, tenant_id: &str, job_id: &str) -> &[VerificationRecord] {
+        self.state
+            .verifications
+            .get(&(tenant_id.to_owned(), job_id.to_owned()))
+            .map_or(&[], Vec::as_slice)
+    }
+
     /// Cancel a job that has not produced a terminal result. Cancellation before
     /// dispatch is allowed; cancelling an already terminal job is rejected.
     pub fn cancel_job(
@@ -1591,6 +1684,7 @@ impl ControlStore {
         }
         let allowed = match job.state {
             ControlJobState::Dispatched => true,
+            ControlJobState::Verifying => target.is_terminal(),
             ControlJobState::Created => target == ControlJobState::Cancelled,
             _ => false,
         };
@@ -1704,6 +1798,7 @@ enum Event {
     JobDispatched(JobDispatch),
     JobStateChanged(JobTransition),
     JobReconciled(ReconciliationRecord),
+    JobVerified(VerificationRecord),
     ServiceInventoryReported(Box<ServiceInventorySnapshot>),
     ServiceMetricsReported(Box<ServiceMetricsSnapshot>),
     ServiceHealthReported(Box<ServiceHealthSnapshot>),
@@ -1748,6 +1843,22 @@ struct JobTransition {
     state: ControlJobState,
     finished_at_unix_ms: u64,
     error_code: Option<String>,
+}
+
+/// Result of one bounded post-execution verification.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VerificationRecord {
+    pub tenant_id: String,
+    pub job_id: String,
+    /// Reference to the evidence used, never the evidence body itself.
+    pub evidence_ref: String,
+    pub outcome: ControlJobState,
+    pub reason_code: Option<String>,
+    pub verified_at_unix_ms: u64,
+}
+
+impl VerificationRecord {
+    pub const MAX_EVIDENCE_CHARS: usize = 256;
 }
 
 /// How an operator resolved a job whose delivery outcome was uncertain.
@@ -2104,7 +2215,8 @@ impl State {
                         kind: "job",
                         id: transition.job_id.clone(),
                     })?;
-                if !transition.state.is_terminal() {
+                if !transition.state.is_terminal() && transition.state != ControlJobState::Verifying
+                {
                     return Err(ControlError::InvalidField("state"));
                 }
                 if job.state == transition.state
@@ -2134,6 +2246,39 @@ impl State {
                     return Err(ControlError::InvalidField("finished_at_unix_ms"));
                 }
                 validate_terminal_code(transition.state, transition.error_code.as_deref())?;
+                Ok(())
+            }
+            Event::JobVerified(record) => {
+                validate_timestamp(record.verified_at_unix_ms)?;
+                if record.evidence_ref.is_empty()
+                    || record.evidence_ref.chars().count() > VerificationRecord::MAX_EVIDENCE_CHARS
+                    || record.evidence_ref.chars().any(char::is_control)
+                {
+                    return Err(ControlError::InvalidField("evidence_ref"));
+                }
+                if !matches!(
+                    record.outcome,
+                    ControlJobState::Succeeded
+                        | ControlJobState::Failed
+                        | ControlJobState::UnknownOutcome
+                ) {
+                    return Err(ControlError::InvalidField("outcome"));
+                }
+                validate_terminal_code(record.outcome, record.reason_code.as_deref())?;
+                let job = self
+                    .jobs
+                    .get(&(record.tenant_id.clone(), record.job_id.clone()))
+                    .ok_or_else(|| ControlError::NotFound {
+                        kind: "job",
+                        id: record.job_id.clone(),
+                    })?;
+                if job.state != ControlJobState::Verifying {
+                    return Err(ControlError::InvalidTransition {
+                        job_id: record.job_id.clone(),
+                        from: job.state,
+                        to: record.outcome,
+                    });
+                }
                 Ok(())
             }
             Event::JobReconciled(record) => {
@@ -2497,6 +2642,22 @@ impl State {
                 job.finished_at_unix_ms = Some(transition.finished_at_unix_ms);
                 job.error_code = transition.error_code.clone();
             }
+            Event::JobVerified(record) => {
+                self.verifications
+                    .entry((record.tenant_id.clone(), record.job_id.clone()))
+                    .or_default()
+                    .push(record.clone());
+                let job = self
+                    .jobs
+                    .get_mut(&(record.tenant_id.clone(), record.job_id.clone()))
+                    .ok_or_else(|| ControlError::NotFound {
+                        kind: "job",
+                        id: record.job_id.clone(),
+                    })?;
+                job.state = record.outcome;
+                job.finished_at_unix_ms = Some(record.verified_at_unix_ms);
+                job.error_code = record.reason_code.clone();
+            }
             Event::JobReconciled(record) => {
                 self.reconciliations
                     .entry((record.tenant_id.clone(), record.job_id.clone()))
@@ -2763,11 +2924,13 @@ fn validate_terminal_code(
 ) -> Result<(), ControlError> {
     match state {
         ControlJobState::Succeeded | ControlJobState::Cancelled => Ok(()),
+        ControlJobState::Verifying if error_code.is_none() => Ok(()),
         ControlJobState::Failed | ControlJobState::UnknownOutcome => {
             let code = error_code.ok_or(ControlError::InvalidField("error_code"))?;
             validate_error_code(code, "error_code")
                 .map_err(|_| ControlError::InvalidField("error_code"))
         }
+        ControlJobState::Verifying => Err(ControlError::InvalidField("error_code")),
         ControlJobState::Created | ControlJobState::Dispatched => {
             Err(ControlError::InvalidField("state"))
         }
@@ -2783,7 +2946,7 @@ fn result_transition(
             if error_code.is_some() {
                 return Err(ControlError::InvalidField("error_code"));
             }
-            Ok((ControlJobState::Succeeded, None))
+            Ok((ControlJobState::Verifying, None))
         }
         ResultStatus::Failed => {
             let code = error_code.ok_or(ControlError::InvalidField("error_code"))?;
@@ -3718,12 +3881,25 @@ mod tests {
         let ok = store
             .record_result("tenant-a", "job-ok", ResultStatus::Ok, None, NOW + 30)
             .expect("ok");
-        assert_eq!(ok.state, ControlJobState::Succeeded);
+        assert_eq!(ok.state, ControlJobState::Verifying);
         assert!(ok.error_code.is_none());
         let duplicate = store
             .record_result("tenant-a", "job-ok", ResultStatus::Ok, None, NOW + 31)
-            .expect("idempotent terminal result");
-        assert_eq!(duplicate.state, ControlJobState::Succeeded);
+            .expect("idempotent result");
+        assert_eq!(duplicate.state, ControlJobState::Verifying);
+
+        let verified = store
+            .record_verification(
+                "tenant-a",
+                "job-ok",
+                ControlJobState::Succeeded,
+                "verification:job-ok",
+                None,
+                NOW + 32,
+            )
+            .expect("verification");
+        assert_eq!(verified.state, ControlJobState::Succeeded);
+        assert_eq!(store.verifications("tenant-a", "job-ok").len(), 1);
 
         let conflicting = store
             .record_result(
@@ -3731,7 +3907,7 @@ mod tests {
                 "job-ok",
                 ResultStatus::Failed,
                 Some("probe_failed"),
-                NOW + 32,
+                NOW + 33,
             )
             .expect_err("conflicting terminal state");
         assert!(matches!(
@@ -3810,9 +3986,19 @@ mod tests {
             .expect("dispatch");
         store
             .record_result("tenant-a", "job-2", ResultStatus::Ok, None, NOW + 21)
-            .expect("success");
+            .expect("reported");
+        store
+            .record_verification(
+                "tenant-a",
+                "job-2",
+                ControlJobState::Succeeded,
+                "verification:job-2",
+                None,
+                NOW + 22,
+            )
+            .expect("verified success");
         let late = store
-            .cancel_job("tenant-a", "job-2", None, NOW + 22)
+            .cancel_job("tenant-a", "job-2", None, NOW + 23)
             .expect_err("terminal job");
         assert!(matches!(late, ControlError::InvalidTransition { .. }));
 

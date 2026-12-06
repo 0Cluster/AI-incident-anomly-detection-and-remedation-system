@@ -971,6 +971,27 @@ mod tests {
                 .expect("control")
                 .expect("job")
                 .state,
+            ControlJobState::Verifying
+        );
+        service
+            .with_control_store_mut(|store| {
+                store.record_verification(
+                    "tenant-a",
+                    "job-1",
+                    ControlJobState::Succeeded,
+                    "verification:end-to-end",
+                    None,
+                    now_unix_ms(),
+                )
+            })
+            .expect("verification")
+            .expect("job");
+        assert_eq!(
+            service
+                .control_job("tenant-a", "job-1")
+                .expect("control")
+                .expect("job")
+                .state,
             ControlJobState::Succeeded
         );
         assert!(summary.services_reported >= 1);

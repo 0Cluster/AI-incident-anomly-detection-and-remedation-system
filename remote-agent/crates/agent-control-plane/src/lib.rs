@@ -263,6 +263,26 @@ impl ControlPlane {
             .record_result(tenant_id, job_id, status, error_code, now_ms)?)
     }
 
+    /// Resolve a verified job from `verifying` to a terminal state.
+    pub fn record_verification(
+        &mut self,
+        tenant_id: &str,
+        job_id: &str,
+        outcome: agent_control::ControlJobState,
+        evidence_ref: &str,
+        reason_code: Option<&str>,
+        now_ms: u64,
+    ) -> Result<ControlJob, ControlPlaneError> {
+        Ok(self.store.record_verification(
+            tenant_id,
+            job_id,
+            outcome,
+            evidence_ref,
+            reason_code,
+            now_ms,
+        )?)
+    }
+
     /// Resolve a dispatched job whose send outcome was uncertain. There is no
     /// requeue action; a new intent and a new grant are required for a retry.
     pub fn reconcile(

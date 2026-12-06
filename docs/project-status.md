@@ -440,6 +440,15 @@ test) for the Python suite, and a single-node Kafka 3.9.0 KRaft broker gave
 2 passed for the Java outbox publisher and consumer tests. The containers were
 removed afterwards.
 
+#### Post-execution verification
+
+A successful agent result no longer jumps straight to `succeeded`: the job
+enters a non-terminal `verifying` state. An explicit `Verify` RPC (or
+`ops-control verify`) records a bounded evidence reference and resolves the job
+to `succeeded`, `failed`, or `unknown_outcome`; verification cannot be bypassed
+by writing success directly, and a late result cannot rewrite a terminal
+decision.
+
 #### Best-effort cancellation
 
 `ops-control cancel` sends one bounded cancellation frame to the connected

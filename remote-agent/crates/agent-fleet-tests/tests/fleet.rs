@@ -350,6 +350,26 @@ async fn three_agents_execute_independently_and_all_results_are_durable() {
             .expect("run");
         assert_eq!(summary.results_accepted, 1);
         assert_eq!(summary.assignments_executed, 1);
+        let reported = fleet
+            .service
+            .control_job(TENANT, &job_id(offset + 1))
+            .expect("control")
+            .expect("job");
+        assert_eq!(reported.state, ControlJobState::Verifying);
+        fleet
+            .service
+            .with_control_store_mut(|store| {
+                store.record_verification(
+                    TENANT,
+                    &job_id(offset + 1),
+                    ControlJobState::Succeeded,
+                    "verification:fleet",
+                    None,
+                    now_unix_ms(),
+                )
+            })
+            .expect("verification")
+            .expect("job");
         assert_eq!(
             fleet
                 .service
@@ -438,8 +458,22 @@ async fn aborted_agent_is_reconciled_as_unknown_without_blind_retry() {
             .expect("control")
             .expect("job")
             .state,
-        ControlJobState::Succeeded
+        ControlJobState::Verifying
     );
+    fleet
+        .service
+        .with_control_store_mut(|store| {
+            store.record_verification(
+                TENANT,
+                &job_id(1),
+                ControlJobState::Succeeded,
+                "verification:fleet",
+                None,
+                now_unix_ms(),
+            )
+        })
+        .expect("verification")
+        .expect("job");
     assert_eq!(
         fleet
             .service

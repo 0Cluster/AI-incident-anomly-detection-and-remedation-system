@@ -12,6 +12,7 @@ service ControlApi {
   rpc Dispatch(DispatchRequest) returns (DispatchResponse);
   rpc Reconcile(ReconcileRequest) returns (ReconcileResponse);
   rpc RecordResult(RecordResultRequest) returns (JobResponse);
+  rpc Verify(VerifyRequest) returns (JobResponse);
   rpc Cancel(CancelRequest) returns (JobResponse);
   rpc ListServices(ListServicesRequest) returns (ListServicesResponse);
   rpc GetService(GetServiceRequest) returns (ServiceResponse);
@@ -331,6 +332,18 @@ message GetRevocationListResponse {
   uint32 api_version = 1;
   // PEM-encoded signed CRL, empty when no certificate authority is configured.
   string crl_pem = 2;
+}
+
+message VerifyRequest {
+  uint32 api_version = 1;
+  string tenant_id = 2;
+  string job_id = 3;
+  // "succeeded", "failed", or "unknown_outcome".
+  string outcome = 4;
+  // Bounded reference to verification evidence, never the evidence itself.
+  string evidence_ref = 5;
+  string reason_code = 6;
+  uint64 now_ms = 7;
 }
 
 message CancelRequest {

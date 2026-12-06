@@ -38,7 +38,23 @@ impl StoreControlApi {
         Ok(tenant.0.clone())
     }
 
-    fn store<T>(&self, work: impl FnOnce(&mut ControlStore) -> T) -> Result<T, tonic::Status> {
+    fn store<E>(
+        &self,
+        work: impl FnOnce(&mut ControlStore) -> Result<agent_control::ControlJob, E>,
+    ) -> Result<agent_control::ControlJob, tonic::Status>
+    where
+        E: std::fmt::Display,
+    {
+        self.transport
+            .with_control_store_mut(work)
+            .map_err(|error| tonic::Status::internal(error.to_string()))?
+            .map_err(|error| tonic::Status::internal(error.to_string()))
+    }
+
+    fn store_value<T>(
+        &self,
+        work: impl FnOnce(&mut ControlStore) -> T,
+    ) -> Result<T, tonic::Status> {
         self.transport
             .with_control_store_mut(work)
             .map_err(|error| tonic::Status::internal(error.code()))
@@ -95,6 +111,15 @@ impl TenantMessage for v1::GetRevocationListRequest {
     }
 }
 
+impl TenantMessage for v1::VerifyRequest {
+    fn api_version(&self) -> u32 {
+        self.api_version
+    }
+    fn tenant_id_value(&self) -> &str {
+        &self.tenant_id
+    }
+}
+
 #[tonic::async_trait]
 impl v1::control_api_server::ControlApi for StoreControlApi {
     async fn list_services(
@@ -102,7 +127,8 @@ impl v1::control_api_server::ControlApi for StoreControlApi {
         request: tonic::Request<v1::ListServicesRequest>,
     ) -> Result<tonic::Response<v1::ListServicesResponse>, tonic::Status> {
         let tenant = Self::tenant(&request)?;
-        let services = self.store(|store| agent_control_api::list_service_views(store, &tenant))?;
+        let services =
+            self.store_value(|store| agent_control_api::list_service_views(store, &tenant))?;
         Ok(tonic::Response::new(v1::ListServicesResponse {
             api_version: 1,
             services,
@@ -115,8 +141,9 @@ impl v1::control_api_server::ControlApi for StoreControlApi {
     ) -> Result<tonic::Response<v1::ServiceResponse>, tonic::Status> {
         let tenant = Self::tenant(&request)?;
         let service_id = request.get_ref().service_id.clone();
-        let view = self
-            .store(|store| agent_control_api::service_detail_view(store, &tenant, &service_id))?;
+        let view = self.store_value(|store| {
+            agent_control_api::service_detail_view(store, &tenant, &service_id)
+        })?;
         Ok(tonic::Response::new(v1::ServiceResponse {
             api_version: 1,
             service: view,
@@ -128,7 +155,7 @@ impl v1::control_api_server::ControlApi for StoreControlApi {
         request: tonic::Request<v1::ListHostsRequest>,
     ) -> Result<tonic::Response<v1::ListHostsResponse>, tonic::Status> {
         let tenant = Self::tenant(&request)?;
-        let hosts = self.store(|store| agent_control_api::list_host_views(store, &tenant))?;
+        let hosts = self.store_value(|store| agent_control_api::list_host_views(store, &tenant))?;
         Ok(tonic::Response::new(v1::ListHostsResponse {
             api_version: 1,
             hosts,
@@ -141,11 +168,44 @@ impl v1::control_api_server::ControlApi for StoreControlApi {
     ) -> Result<tonic::Response<v1::HostResponse>, tonic::Status> {
         let tenant = Self::tenant(&request)?;
         let host_id = request.get_ref().host_id.clone();
-        let host =
-            self.store(|store| agent_control_api::host_detail_view(store, &tenant, &host_id))?;
+        let host = self
+            .store_value(|store| agent_control_api::host_detail_view(store, &tenant, &host_id))?;
         Ok(tonic::Response::new(v1::HostResponse {
             api_version: 1,
             host,
+        }))
+    }
+
+    async fn verify(
+        &self,
+        request: tonic::Request<v1::VerifyRequest>,
+    ) -> Result<tonic::Response<v1::JobResponse>, tonic::Status> {
+        let tenant = Self::tenant(&request)?;
+        let message = request.get_ref();
+        let outcome = match message.outcome.as_str() {
+            "succeeded" => agent_control::ControlJobState::Succeeded,
+            "failed" => agent_control::ControlJobState::Failed,
+            "unknown_outcome" => agent_control::ControlJobState::UnknownOutcome,
+            _ => return Err(tonic::Status::invalid_argument("outcome_invalid")),
+        };
+        let reason = if message.reason_code.is_empty() {
+            None
+        } else {
+            Some(message.reason_code.as_str())
+        };
+        let job = self.store(|store| {
+            store.record_verification(
+                &tenant,
+                &message.job_id,
+                outcome,
+                &message.evidence_ref,
+                reason,
+                message.now_ms,
+            )
+        })?;
+        Ok(tonic::Response::new(v1::JobResponse {
+            api_version: 1,
+            job: Some(agent_control_api::job_view_from(&job)),
         }))
     }
 
