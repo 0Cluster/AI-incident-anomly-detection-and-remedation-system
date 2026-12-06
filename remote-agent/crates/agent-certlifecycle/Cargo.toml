@@ -1,0 +1,15 @@
+[package]
+name = "agent-certlifecycle"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Certificate expiry tracking, jittered renewal, and bounded retry for the node agent"
+
+[dependencies]
+pem = "=4.0.0"
+rcgen.workspace = true
+thiserror.workspace = true
+x509-parser = "=0.18.1"
+
+[dev-dependencies]
+time.workspace = true

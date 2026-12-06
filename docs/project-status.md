@@ -305,8 +305,14 @@ now fetches a CRL, verifies its signature against the pinned CA, rejects
 expired/tampered/oversized documents, bounds entries, caches with a TTL and
 minimum refresh interval, and applies an explicit fail-closed or
 stale-within-limit policy. It is not yet wired into the rustls verifier, and
-there is no CRL distribution endpoint, ACME/EST client, renewal scheduler, or
-OCSP.
+there is no CRL distribution endpoint, ACME/EST client, or OCSP.
+
+`agent-certlifecycle` adds a caller-driven renewal scheduler: it parses the
+leaf serial and expiry, computes a jittered renewal time, validates that a
+replacement has a new serial and a later expiry, keeps the old identity on
+failure, and backs off exponentially within bounds. It does not speak ACME or
+EST and does not install the certificate; a renewal takes effect on the next
+reconnect.
 
 #### Operator console
 
