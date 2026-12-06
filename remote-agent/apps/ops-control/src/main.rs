@@ -74,6 +74,8 @@ fn main() -> ExitCode {
     let result = match args.get(1).map(String::as_str) {
         Some("init") => init(&args[2..]),
         Some("enroll") => enroll(&args[2..]),
+        Some("jobs") => jobs(&args[2..]),
+        Some("reconcile") => reconcile(&args[2..]),
         Some("queue") => queue(&args[2..]),
         Some("serve") => tokio::runtime::Builder::new_multi_thread()
             .enable_all()
@@ -82,7 +84,7 @@ fn main() -> ExitCode {
             .and_then(|runtime| runtime.block_on(serve(&args[2..]))),
         Some("show") => show(&args[2..]),
         _ => {
-            eprintln!("usage: ops-control <init|enroll|queue|serve|show> [options]");
+            eprintln!("usage: ops-control <init|enroll|queue|serve|show|jobs|reconcile> [options]");
             return ExitCode::from(2);
         }
     };
@@ -463,6 +465,65 @@ fn enroll(args: &[String]) -> Result<(), String> {
             "enrolled": config.agent_id,
             "token_file": token_path.display().to_string(),
             "expires_in_seconds": ENROLLMENT_TTL_MS / 1_000,
+        })
+    );
+    Ok(())
+}
+
+fn jobs(args: &[String]) -> Result<(), String> {
+    let map = options(args)?;
+    let dir = directory(&map);
+    let config = load_config(&dir)?;
+    let store = ControlStore::open(dir.join("control.jsonl")).map_err(|e| e.to_string())?;
+    let rows: Vec<serde_json::Value> = store
+        .jobs(&config.tenant_id)
+        .into_iter()
+        .map(|job| {
+            serde_json::json!({
+                "job_id": job.job_id,
+                "agent_id": job.agent_id,
+                "operation_id": job.operation_id,
+                "state": format!("{:?}", job.state),
+                "session_id": job.session_id,
+            })
+        })
+        .collect();
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&serde_json::json!({ "jobs": rows }))
+            .map_err(|_| "jobs".to_owned())?
+    );
+    Ok(())
+}
+
+/// Resolve a job whose send outcome is uncertain. The server must be stopped.
+fn reconcile(args: &[String]) -> Result<(), String> {
+    let map = options(args)?;
+    let dir = directory(&map);
+    let config = load_config(&dir)?;
+    let job_id = required(&map, "job-id")?;
+    let resolution = match required(&map, "resolution")? {
+        "unknown_outcome" => agent_control::ReconciliationResolution::UnknownOutcome,
+        "confirmed_delivered" => agent_control::ReconciliationResolution::ConfirmedDelivered,
+        "cancelled" => agent_control::ReconciliationResolution::Cancelled,
+        _ => return Err("resolution".to_owned()),
+    };
+    let reason = map.get("reason").map(String::as_str);
+    let mut store = ControlStore::open(dir.join("control.jsonl")).map_err(|e| e.to_string())?;
+    let job = agent_dispatch::reconcile(
+        &mut store,
+        &config.tenant_id,
+        job_id,
+        resolution,
+        reason,
+        now_unix_ms(),
+    )
+    .map_err(|e| e.to_string())?;
+    println!(
+        "{}",
+        serde_json::json!({
+            "job_id": job.job_id,
+            "state": format!("{:?}", job.state),
         })
     );
     Ok(())

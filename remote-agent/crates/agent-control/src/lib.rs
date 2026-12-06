@@ -698,6 +698,16 @@ impl ControlStore {
 
     /// Durable jobs that have never been handed to a transport, oldest first.
     /// This is the retry set after a restart; it is not an outbox dispatcher.
+    /// Every job for one tenant, in creation order (bounded by the store).
+    pub fn jobs(&self, tenant_id: &str) -> Vec<ControlJob> {
+        self.state
+            .jobs
+            .iter()
+            .filter(|((tenant, _), _)| tenant == tenant_id)
+            .map(|(_, job)| job.clone())
+            .collect()
+    }
+
     pub fn pending_jobs(&self, tenant_id: &str) -> Vec<ControlJob> {
         let mut jobs: Vec<_> = self
             .state

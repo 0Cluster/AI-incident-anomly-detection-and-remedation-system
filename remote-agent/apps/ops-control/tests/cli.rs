@@ -149,6 +149,50 @@ fn init_queue_and_show_work_end_to_end() {
     assert_ne!(before, after);
     assert_eq!(mode(&agent.join("enrollment.token")), 0o600);
 
+    let (ok, stdout, _) = run(&["jobs", "--dir", root]);
+    assert!(ok);
+    assert!(stdout.contains("\"operation_id\": \"host.uptime.inspect\""));
+
+    let job_id = stdout
+        .split("\"job_id\": \"")
+        .nth(1)
+        .and_then(|rest| rest.split('"').next())
+        .expect("job id")
+        .to_owned();
+    // Reconciliation applies to a dispatched job; simulate the dispatch.
+    {
+        let mut store = ControlStore::open(dir.join("control.jsonl")).expect("store");
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_millis() as u64)
+            .unwrap_or(0);
+        agent_dispatch::mark_dispatched(&mut store, "tenant-a", &job_id, "ses_test", now)
+            .expect("mark dispatched");
+    }
+    let (ok, stdout, stderr) = run(&[
+        "reconcile",
+        "--dir",
+        root,
+        "--job-id",
+        &job_id,
+        "--resolution",
+        "unknown_outcome",
+        "--reason",
+        "agent_aborted",
+    ]);
+    assert!(ok, "reconcile failed: {stderr}");
+    assert!(stdout.contains("\"state\":\"UnknownOutcome\""));
+    let (ok, _, _) = run(&[
+        "reconcile",
+        "--dir",
+        root,
+        "--job-id",
+        &job_id,
+        "--resolution",
+        "not-a-resolution",
+    ]);
+    assert!(!ok);
+
     let (ok, stdout, _) = run(&["show", "--dir", root]);
     assert!(ok);
     assert!(stdout.contains("\"tenant_id\": \"tenant-a\""));

@@ -129,6 +129,26 @@ ssh -N -L 7443:127.0.0.1:7443 <user>@<host>
 # then init with --server-name 127.0.0.1 and connect to https://127.0.0.1:7443
 ```
 
+## Inspecting and resolving jobs
+
+The durable store is exclusively locked while `serve` runs, so these commands
+need the server stopped:
+
+```sh
+./target/release/ops-control jobs --dir ~/ops-control
+./target/release/ops-control reconcile --dir ~/ops-control \
+  --job-id job-... --resolution unknown_outcome --reason agent_aborted
+```
+
+`reconcile` applies to a job that was dispatched but whose outcome is unknown
+(the agent exited or the connection was lost before a result). It never
+re-sends the job. A job left `dispatched` is not retried automatically.
+
+An agent started with `--max-results 1` exits after one accepted result. If
+several jobs are queued, either start it with a larger `--max-results` or queue
+one job per agent run; otherwise the extra jobs stay dispatched and need
+reconciliation.
+
 ## Security notes
 
 - Both sides authenticate with certificates from the same local CA. The server
