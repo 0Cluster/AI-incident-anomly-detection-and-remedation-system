@@ -440,6 +440,16 @@ test) for the Python suite, and a single-node Kafka 3.9.0 KRaft broker gave
 2 passed for the Java outbox publisher and consumer tests. The containers were
 removed afterwards.
 
+#### OCSP
+
+`agent-pki::ocsp` implements a bounded OCSP check: SHA-256 CertID request,
+DER response parsing, signature verification against the pinned issuer, CertID
+matching, and explicit thisUpdate/nextUpdate freshness. A cache applies
+fail-closed or bounded stale-while-error policy and supports handshake-only
+cached checks. The local responder fixture covers good, revoked, unknown,
+tampered, wrong-issuer, stale, and malformed responses. No public responder was
+contacted.
+
 #### Job leases
 
 The durable store supports bounded coordinator leases on non-terminal jobs.

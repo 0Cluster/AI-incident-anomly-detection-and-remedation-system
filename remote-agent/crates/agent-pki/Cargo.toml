@@ -8,6 +8,7 @@ license.workspace = true
 getrandom.workspace = true
 libc.workspace = true
 pem = "=4.0.0"
+ring.workspace = true
 rcgen.workspace = true
 rustls.workspace = true
 serde.workspace = true

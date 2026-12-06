@@ -204,6 +204,9 @@ tests that exist now, not documentation claims.
       RPC, client-side CRL fetch/cache/verification, CRL enforcement in a
       rustls client-certificate verifier after WebPKI validation, and a
       bounded HTTP CRL distribution endpoint; OCSP remains
+- [x] OCSP client: bounded request/response, signature verification against
+      the pinned issuer, CertID binding, freshness checks, stale-cache policy,
+      and a local responder fixture; public OCSP responders remain external
 - [ ] SPIFFE/SPIRE identity documents
 - [~] Renewal scheduling (`agent-certlifecycle`): expiry-aware due time
       with deterministic jitter, bounded exponential backoff, and validation
