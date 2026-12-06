@@ -275,7 +275,8 @@ impl MetricsSource for StoreMetrics {
              # TYPE agent_assignments_sent_total counter\nagent_assignments_sent_total {}\n\
              # TYPE agent_results_accepted_total counter\nagent_results_accepted_total {}\n\
              # TYPE agent_results_rejected_total counter\nagent_results_rejected_total {}\n\
-             # TYPE agent_dispatch_failures_total counter\nagent_dispatch_failures_total {}\n",
+             # TYPE agent_dispatch_failures_total counter\nagent_dispatch_failures_total {}\n\
+             # TYPE agent_grant_verification_failures_total counter\nagent_grant_verification_failures_total {}\n",
             snapshot.sessions_connected,
             snapshot.sessions_opened_total,
             snapshot.sessions_closed_total,
@@ -285,6 +286,7 @@ impl MetricsSource for StoreMetrics {
             snapshot.results_accepted_total,
             snapshot.results_rejected_total,
             snapshot.dispatch_failures_total,
+            snapshot.verification_failures_total,
         ));
         output
     }

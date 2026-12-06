@@ -24,6 +24,9 @@ public final class OpsMetrics {
     private final AtomicLong inFlight = new AtomicLong();
     private final AtomicLong durationNanos = new AtomicLong();
     private final Map<String, LongAdder> byRouteStatus = new ConcurrentHashMap<>();
+    private final AtomicLong approvalLatencyNanos = new AtomicLong();
+    private final AtomicLong approvalLatencyMaxNanos = new AtomicLong();
+    private final AtomicLong approvalLatencyCount = new AtomicLong();
 
     /** Map a request to a fixed route label. */
     public static String route(String path, String method) {
@@ -79,6 +82,14 @@ public final class OpsMetrics {
         byRouteStatus.computeIfAbsent(key, ignored -> new LongAdder()).increment();
     }
 
+    /** Record the job-creation to approval-decision latency. */
+    public void recordApprovalLatency(long nanos) {
+        long bounded = Math.max(0, Math.min(nanos, 86_400_000_000_000L));
+        approvalLatencyNanos.addAndGet(bounded);
+        approvalLatencyMaxNanos.accumulateAndGet(bounded, Math::max);
+        approvalLatencyCount.incrementAndGet();
+    }
+
     private static String statusClass(int status) {
         if (status >= 200 && status < 300) {
             return "2xx";
@@ -120,6 +131,13 @@ public final class OpsMetrics {
                 .append(durationNanos.get() / 1_000_000_000.0).append('\n');
         output.append("# TYPE ops_http_rate_limited_total counter\n");
         output.append("ops_http_rate_limited_total ").append(rejected.sum()).append('\n');
+        output.append("# TYPE ops_approval_latency_seconds summary\n");
+        output.append("ops_approval_latency_seconds_sum ")
+                .append(approvalLatencyNanos.get() / 1_000_000_000.0).append('\n');
+        output.append("ops_approval_latency_seconds_count ")
+                .append(approvalLatencyCount.get()).append('\n');
+        output.append("ops_approval_latency_seconds_max ")
+                .append(approvalLatencyMaxNanos.get() / 1_000_000_000.0).append('\n');
         output.append("# TYPE ops_http_responses_total counter\n");
         String[] keys = byRouteStatus.keySet().toArray(new String[0]);
         java.util.Arrays.sort(keys);

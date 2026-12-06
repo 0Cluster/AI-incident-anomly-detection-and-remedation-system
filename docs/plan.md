@@ -329,10 +329,10 @@ tests that exist now, not documentation claims.
       response `traceparent`); cross-plane incident/job/agent correlation remains
 - [x] Prometheus/Grafana Compose profile with provisioned datasource and
       bounded retention (YAML-validated; images not run here)
-- [~] Agent connectivity, heartbeat latency, pending jobs, assignments,
-      accepted/rejected results, dispatch failures, and session counters are
-      exported by the transport and Prometheus endpoint; approval latency and
-      verification-failure metrics remain
+- [x] Agent connectivity, heartbeat latency, pending jobs, assignments,
+      accepted/rejected results, dispatch failures, grant-verification
+      failures, sessions, and approval latency are exported at the Prometheus
+      endpoints
 
 ## N. Testing and performance
 

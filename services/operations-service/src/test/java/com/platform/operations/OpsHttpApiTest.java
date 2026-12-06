@@ -154,6 +154,15 @@ class OpsHttpApiTest {
         assertThat(approvedBody.path("grant_id").asText()).startsWith("grant-");
         assertThat(service.approval("tenant-a", approvedBody.path("approval_id").asText()).approver())
                 .isEqualTo("operator-1");
+
+        String root = base.substring(0, base.length() - "/api/v1".length());
+        HttpResponse<String> metrics = client.send(
+                HttpRequest.newBuilder(URI.create(root + "/metrics")).GET().build(),
+                HttpResponse.BodyHandlers.ofString());
+        assertThat(metrics.statusCode()).isEqualTo(200);
+        assertThat(metrics.body()).contains("ops_approval_latency_seconds_count 1");
+        assertThat(metrics.body()).contains("ops_approval_latency_seconds_sum");
+        assertThat(metrics.body()).contains("ops_http_responses_total{route=\"job\"");
     }
 
     @Test

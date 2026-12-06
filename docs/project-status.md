@@ -427,10 +427,10 @@ service evidence, degrading to no evidence on failure.
 
 `TransportService` keeps process-local counters (sessions opened/closed,
 heartbeats and their latency sum/max, assignments sent, accepted/rejected
-results, dispatch failures) and exposes a snapshot with the connected-session
-gauge. `StoreMetrics` renders them next to the tenant-scoped service gauges and
-the pending-jobs gauge at the Prometheus endpoint. Approval latency and
-verification-failure metrics are not collected yet.
+results, dispatch failures, and grant-verification failures) and exposes a
+snapshot with the connected-session gauge. `StoreMetrics` renders them next to the tenant-scoped service gauges and
+the pending-jobs gauge at the Prometheus endpoint. The operations facade also
+records job-creation to approval-decision latency as a Prometheus summary.
 
 #### Live Qdrant, Redis, and Kafka verification
 

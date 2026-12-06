@@ -53,7 +53,7 @@ use agent_dispatch::{
 use agent_enrollment::{
     EnrollmentAuthority, EnrollmentBinding, EnrollmentConsumer, EnrollmentError, EnrollmentIdentity,
 };
-use agent_gate::{GateError, SessionBinding, verify_assignment};
+use agent_gate::{SessionBinding, verify_assignment};
 use agent_journal::{JobState, Journal};
 use agent_pki::{CertificateAuthority, CertificateRecord, CertificateUse};
 use agent_session::{AgentSession, AssignmentOutcome, SessionConfig, SessionError};
@@ -307,6 +307,7 @@ pub struct TransportMetrics {
     results_accepted: std::sync::atomic::AtomicU64,
     results_rejected: std::sync::atomic::AtomicU64,
     dispatch_failures: std::sync::atomic::AtomicU64,
+    verification_failures: std::sync::atomic::AtomicU64,
 }
 
 /// Point-in-time copy of [`TransportMetrics`] plus the connected gauge.
@@ -323,6 +324,7 @@ pub struct TransportMetricsSnapshot {
     pub results_accepted_total: u64,
     pub results_rejected_total: u64,
     pub dispatch_failures_total: u64,
+    pub verification_failures_total: u64,
 }
 
 impl TransportMetrics {
@@ -352,6 +354,7 @@ impl TransportMetrics {
             results_accepted_total: self.results_accepted.load(Relaxed),
             results_rejected_total: self.results_rejected.load(Relaxed),
             dispatch_failures_total: self.dispatch_failures.load(Relaxed),
+            verification_failures_total: self.verification_failures.load(Relaxed),
         }
     }
 }
@@ -620,8 +623,10 @@ impl TransportService {
                     environment: &identity.2,
                     agent_id: &identity.3,
                 };
-                verify_assignment(&binding, &assignment, verifier, now_ms)
-                    .map_err(|error: GateError| TransportError::Unauthorized(error.code()))?;
+                if let Err(error) = verify_assignment(&binding, &assignment, verifier, now_ms) {
+                    TransportMetrics::increment(&self.inner.metrics.verification_failures);
+                    return Err(TransportError::Unauthorized(error.code()));
+                }
             }
         }
 
@@ -2299,6 +2304,14 @@ mod tests {
         assert_eq!(
             server.service.job_state("job-unauthorized").expect("state"),
             None
+        );
+        assert_eq!(
+            server
+                .service
+                .metrics_snapshot()
+                .expect("metrics")
+                .verification_failures_total,
+            1
         );
 
         // The next stream message is the heartbeat ack, proving no assignment

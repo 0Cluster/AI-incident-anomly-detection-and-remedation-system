@@ -284,8 +284,11 @@ public final class OpsHttpApi {
                 fail(exchange, 404, "not_found");
                 return;
             }
-            if (action && method.equals("POST") && (parts[5].equals("approve") || parts[5].equals("reject"))) {
-                decideApproval(exchange, tenant, operator, id, parts[5].equals("approve"));
+            if (action && method.equals("POST")
+                    && (parts[5].equals("approve") || parts[5].equals("reject"))) {
+                // The approval route names an approval; the service works on its job.
+                decideApproval(exchange, tenant, operator, approval.jobId(),
+                        parts[5].equals("approve"));
                 return;
             }
             if (action && method.equals("POST") && parts[5].equals("revoke")) {
@@ -483,7 +486,13 @@ public final class OpsHttpApi {
                 approved,
                 body.path("reason").asText(""),
                 text(body, "expected_digest"));
+        Job before = service.job(tenant, id);
         Job job = service.approve(tenant, id, operator, request);
+        if (before != null) {
+            metrics.recordApprovalLatency(
+                    java.time.Duration.between(before.createdAt(), java.time.Instant.now())
+                            .toNanos());
+        }
         send(exchange, 200, mapper.writeValueAsBytes(job));
     }
 
