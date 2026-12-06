@@ -298,6 +298,16 @@ endpoint).
 
 Details: [docs/ARCHITECTURE.md#ai-investigation-workflow](ARCHITECTURE.md#ai-investigation-workflow).
 
+#### Fleet harness
+
+`agent-fleet-tests` runs several real `AgentRunner` tasks against one
+in-process control plane with separate identities, enrollments, nonces, and
+channels. Covered faults: one agent with a tampered enrollment is denied while
+the others complete; an agent aborted mid-operation leaves its job
+`dispatched`, which is then reconciled as `unknown_outcome` and never blindly
+re-sent. Frame-level fault proxying, network partitions, control-plane
+restarts, and soak/load runs are not implemented.
+
 #### Java trace export
 
 The operations facade has a W3C trace-context parser and a minimal OTLP/HTTP

@@ -1,0 +1,486 @@
+//! In-process fleet and fault-injection harness.
+//!
+//! Each agent is a real `AgentRunner` task with its own identity, enrollment,
+//! nonce, runtime, and client channel. The control plane, transport, and
+//! durable store are shared. No external service or privilege is used.
+
+use std::collections::BTreeSet;
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+use agent_authorization::{
+    AuthorizationRequest, Authorizer, GrantIssuer, GrantVerifier, PolicyEffect, PolicyRule,
+    PolicySet, TrustedKey,
+};
+use agent_control::{ControlJobState, ControlStore, ReconciliationResolution};
+use agent_core::AgentRuntime;
+use agent_diagnostics::{DiagnosticError, Diagnostics};
+use agent_dispatch::DispatchOutcome;
+use agent_enrollment::MIN_TTL_MS;
+use agent_journal::Journal;
+use agent_policy::LocalPolicy;
+use agent_protocol::OperationId;
+use agent_runner::{AgentRunner, RunnerConfig, RunnerError, RunnerSummary};
+use agent_transport::{
+    TransportService, client_tls_config, now_unix_ms, server, server_tls_config,
+};
+use rcgen::{
+    BasicConstraints, CertificateParams, DnType, IsCa, Issuer, KeyPair, KeyUsagePurpose,
+};
+use serde_json::{Value, json};
+use tokio::net::TcpListener;
+use tokio::task::JoinHandle;
+use tokio_stream::wrappers::TcpListenerStream;
+use tonic::transport::Channel;
+
+const TENANT: &str = "tenant-a";
+const HOST: &str = "host-1";
+const ENVIRONMENT: &str = "prod";
+const OPERATION: &str = "host.uptime.inspect";
+static NEXT_DIR: AtomicU64 = AtomicU64::new(0);
+
+struct TestPki {
+    ca_pem: String,
+    server_cert_pem: String,
+    server_key_pem: String,
+    clients: Vec<(String, String)>,
+}
+
+impl TestPki {
+    fn generate(agents: usize) -> Self {
+        let ca_key = KeyPair::generate().expect("ca key");
+        let mut ca_params = CertificateParams::new(Vec::<String>::new()).expect("ca params");
+        ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        ca_params
+            .distinguished_name
+            .push(DnType::CommonName, "fleet-test-ca");
+        ca_params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
+        let ca_cert = ca_params.self_signed(&ca_key).expect("ca cert");
+        let ca_issuer = Issuer::new(ca_params, ca_key);
+
+        let server_key = KeyPair::generate().expect("server key");
+        let server_params =
+            CertificateParams::new(vec!["localhost".to_owned()]).expect("server params");
+        let server_cert = server_params
+            .signed_by(&server_key, &ca_issuer)
+            .expect("server cert");
+
+        let mut clients = Vec::with_capacity(agents);
+        for index in 1..=agents {
+            let key = KeyPair::generate().expect("client key");
+            let params =
+                CertificateParams::new(vec![format!("agent-{index}")]).expect("client params");
+            let cert = params.signed_by(&key, &ca_issuer).expect("client cert");
+            clients.push((cert.pem(), key.serialize_pem()));
+        }
+        Self {
+            ca_pem: ca_cert.pem(),
+            server_cert_pem: server_cert.pem(),
+            server_key_pem: server_key.serialize_pem(),
+            clients,
+        }
+    }
+}
+
+struct Fleet {
+    service: TransportService,
+    pki: TestPki,
+    address: SocketAddr,
+    server: JoinHandle<()>,
+    trusted: TrustedKey,
+    authorizer: Authorizer,
+    enrollments: Vec<String>,
+    directory: PathBuf,
+    now: u64,
+}
+
+impl Drop for Fleet {
+    fn drop(&mut self) {
+        self.server.abort();
+        let _ = std::fs::remove_dir_all(&self.directory);
+    }
+}
+
+fn agent_id(index: usize) -> String {
+    format!("agent-{index}")
+}
+
+fn job_id(index: usize) -> String {
+    format!("job-{index}")
+}
+
+async fn fleet(agents: usize) -> Fleet {
+    let directory = std::env::temp_dir().join(format!(
+        "agent-fleet-test-{}-{}-{}",
+        std::process::id(),
+        now_unix_ms(),
+        NEXT_DIR.fetch_add(1, Ordering::Relaxed)
+    ));
+    std::fs::create_dir_all(&directory).expect("temp dir");
+    let now = now_unix_ms();
+    let mut store = ControlStore::open(directory.join("control.jsonl")).expect("store");
+    store
+        .register_host(TENANT, HOST, ENVIRONMENT, now)
+        .expect("host");
+    for index in 1..=agents {
+        store
+            .register_agent(TENANT, HOST, agent_id(index), format!("{index:064x}"), now)
+            .expect("agent");
+    }
+
+    let issuer = GrantIssuer::from_seed("key-1", [7u8; 32]).expect("issuer");
+    let trusted = TrustedKey::new(issuer.key_id(), issuer.public_key_hex()).expect("trusted");
+    let policy = PolicySet::new(
+        7,
+        vec![
+            PolicyRule::new(TENANT, ENVIRONMENT, OPERATION, 1, PolicyEffect::Allow)
+                .expect("rule"),
+        ],
+    )
+    .expect("policy");
+    let authorizer = Authorizer::new(policy, issuer);
+
+    let journal = Journal::open(directory.join("journal.jsonl")).expect("journal");
+    let service = TransportService::with_control_store(store, journal)
+        .require_authorization(GrantVerifier::new(trusted.clone()))
+        .with_session_config(agent_session::SessionConfig {
+            heartbeat_interval_ms: 20,
+            ..Default::default()
+        })
+        .expect("session config");
+
+    let pki = TestPki::generate(agents);
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let address = listener.local_addr().expect("address");
+    let tls = server_tls_config(&pki.server_cert_pem, &pki.server_key_pem, &pki.ca_pem);
+    let router = tonic::transport::Server::builder()
+        .tls_config(tls)
+        .expect("tls")
+        .add_service(server(service.clone()));
+    let server = tokio::spawn(async move {
+        let _ = router
+            .serve_with_incoming(TcpListenerStream::new(listener))
+            .await;
+    });
+
+    let mut enrollments = Vec::with_capacity(agents);
+    for index in 1..=agents {
+        let issued = service
+            .issue_enrollment(
+                TENANT,
+                HOST,
+                ENVIRONMENT,
+                agent_id(index),
+                BTreeSet::from([OPERATION.to_owned()]),
+                MIN_TTL_MS,
+                now_unix_ms(),
+            )
+            .expect("enrollment");
+        enrollments.push(issued.expose_secret().to_owned());
+    }
+
+    Fleet {
+        service,
+        pki,
+        address,
+        server,
+        trusted,
+        authorizer,
+        enrollments,
+        directory,
+        now,
+    }
+}
+
+struct FakeDiagnostics;
+
+impl Diagnostics for FakeDiagnostics {
+    fn collect(&self, _operation: OperationId) -> Result<Value, DiagnosticError> {
+        Ok(json!({"uptime_seconds": 42}))
+    }
+}
+
+/// Slow enough that an abort lands while the operation is in flight.
+struct SlowDiagnostics;
+
+impl Diagnostics for SlowDiagnostics {
+    fn collect(&self, operation: OperationId) -> Result<Value, DiagnosticError> {
+        std::thread::sleep(Duration::from_millis(400));
+        FakeDiagnostics.collect(operation)
+    }
+}
+
+impl Fleet {
+    fn spawn_agent(
+        &self,
+        index: usize,
+        token: String,
+        diagnostics: Arc<dyn Diagnostics>,
+    ) -> JoinHandle<Result<RunnerSummary, RunnerError>> {
+        let ca = self.pki.ca_pem.clone();
+        let (cert, key) = self.pki.clients[index - 1].clone();
+        let endpoint = format!("https://localhost:{}", self.address.port());
+        let trusted = self.trusted.clone();
+        let id = agent_id(index);
+        tokio::spawn(async move {
+            let channel = Channel::from_shared(endpoint)
+                .expect("endpoint")
+                .tls_config(client_tls_config(&ca, &cert, &key, "localhost"))
+                .expect("client tls")
+                .connect()
+                .await
+                .expect("connect");
+            let runtime =
+                AgentRuntime::new(Arc::new(LocalPolicy::r0_diagnostics()), diagnostics, 65_536);
+            let runner = AgentRunner::new(
+                RunnerConfig::new(
+                    TENANT,
+                    HOST,
+                    ENVIRONMENT,
+                    id,
+                    vec![OPERATION.to_owned()],
+                    token,
+                    format!("nonce-{index}"),
+                ),
+                GrantVerifier::new(trusted),
+                runtime,
+            );
+            runner.run(channel, 1).await
+        })
+    }
+
+    async fn wait_for_sessions(&self, expected: usize) {
+        for _ in 0..1_000 {
+            let sessions = self.service.connected_sessions().expect("sessions");
+            if sessions >= expected {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("expected {expected} sessions, fleet never converged");
+    }
+
+    /// Create and authorize exactly one job so the next dispatch sees only it.
+    fn create_job(&self, index: usize) {
+        let request = AuthorizationRequest::new(
+            TENANT,
+            HOST,
+            ENVIRONMENT,
+            agent_id(index),
+            job_id(index),
+            OPERATION,
+            1,
+            agent_session::canonical_empty_parameter_hash(),
+            3,
+        )
+        .expect("request");
+        let grant = self
+            .authorizer
+            .authorize(&request, None, self.now, 60_000)
+            .expect("grant");
+        self.service
+            .with_control_store_mut(|store| {
+                store
+                    .create_job(
+                        TENANT,
+                        HOST,
+                        &agent_id(index),
+                        &job_id(index),
+                        OPERATION,
+                        1,
+                        &request.parameter_hash,
+                        self.now,
+                    )
+                    .expect("job");
+                store.authorize_job(grant, None, self.now).expect("authorize");
+            })
+            .expect("store");
+    }
+
+    async fn dispatch_for_agent(&self, index: usize) {
+        let pairs = self
+            .service
+            .connected_session_agents()
+            .expect("session agents");
+        let session = pairs
+            .iter()
+            .find(|(_, agent)| agent == &agent_id(index))
+            .map(|(session, _)| session.clone())
+            .expect("session for agent");
+        let expected = job_id(index);
+        let outcomes = self
+            .service
+            .dispatch_pending_authorized(TENANT, &session, now_unix_ms())
+            .await
+            .expect("dispatch");
+        assert!(
+            outcomes.iter().any(|outcome| matches!(
+                outcome,
+                DispatchOutcome::Dispatched { job_id } if job_id == &expected
+            )),
+            "agent {index} was not dispatched: {outcomes:?}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn three_agents_execute_independently_and_all_results_are_durable() {
+    let fleet = fleet(3).await;
+    let mut handles = Vec::new();
+    for index in 1..=3 {
+        handles.push(fleet.spawn_agent(
+            index,
+            fleet.enrollments[index - 1].clone(),
+            Arc::new(FakeDiagnostics),
+        ));
+    }
+    fleet.wait_for_sessions(3).await;
+    for index in 1..=3 {
+        fleet.create_job(index);
+        fleet.dispatch_for_agent(index).await;
+    }
+
+    for (offset, handle) in handles.into_iter().enumerate() {
+        let summary = tokio::time::timeout(Duration::from_secs(15), handle)
+            .await
+            .expect("runner finished")
+            .expect("join")
+            .expect("run");
+        assert_eq!(summary.results_accepted, 1);
+        assert_eq!(summary.assignments_executed, 1);
+        assert_eq!(
+            fleet
+                .service
+                .control_job(TENANT, &job_id(offset + 1))
+                .expect("control")
+                .expect("job")
+                .state,
+            ControlJobState::Succeeded
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn denied_enrollment_does_not_affect_other_agents() {
+    let fleet = fleet(3).await;
+    let mut bad = fleet.enrollments[2].clone();
+    let replacement = if bad.ends_with('a') { "b" } else { "a" };
+    bad.pop();
+    bad.push_str(replacement);
+
+    let mut handles = Vec::new();
+    for index in 1..=2 {
+        handles.push(fleet.spawn_agent(
+            index,
+            fleet.enrollments[index - 1].clone(),
+            Arc::new(FakeDiagnostics),
+        ));
+    }
+    let denied = fleet.spawn_agent(3, bad, Arc::new(FakeDiagnostics));
+    fleet.wait_for_sessions(2).await;
+    for index in 1..=2 {
+        fleet.create_job(index);
+        fleet.dispatch_for_agent(index).await;
+    }
+
+    for handle in handles {
+        let summary = tokio::time::timeout(Duration::from_secs(15), handle)
+            .await
+            .expect("runner finished")
+            .expect("join")
+            .expect("run");
+        assert_eq!(summary.results_accepted, 1);
+    }
+    let error = tokio::time::timeout(Duration::from_secs(15), denied)
+        .await
+        .expect("denied runner finished")
+        .expect("join")
+        .expect_err("bad enrollment must be denied");
+    assert!(matches!(error, RunnerError::Denied(_)), "unexpected {error:?}");
+    assert!(
+        fleet
+            .service
+            .control_job(TENANT, &job_id(3))
+            .expect("control")
+            .is_none()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn aborted_agent_is_reconciled_as_unknown_without_blind_retry() {
+    let fleet = fleet(2).await;
+    let first = fleet.spawn_agent(1, fleet.enrollments[0].clone(), Arc::new(FakeDiagnostics));
+    let second = fleet.spawn_agent(2, fleet.enrollments[1].clone(), Arc::new(SlowDiagnostics));
+    fleet.wait_for_sessions(2).await;
+    fleet.create_job(1);
+    fleet.dispatch_for_agent(1).await;
+    fleet.create_job(2);
+    fleet.dispatch_for_agent(2).await;
+
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    second.abort();
+
+    let summary = tokio::time::timeout(Duration::from_secs(15), first)
+        .await
+        .expect("first finished")
+        .expect("join")
+        .expect("run");
+    assert_eq!(summary.results_accepted, 1);
+    assert_eq!(
+        fleet
+            .service
+            .control_job(TENANT, &job_id(1))
+            .expect("control")
+            .expect("job")
+            .state,
+        ControlJobState::Succeeded
+    );
+    assert_eq!(
+        fleet
+            .service
+            .control_job(TENANT, &job_id(2))
+            .expect("control")
+            .expect("job")
+            .state,
+        ControlJobState::Dispatched
+    );
+
+    let reconciled = fleet
+        .service
+        .reconcile_job(
+            TENANT,
+            &job_id(2),
+            ReconciliationResolution::UnknownOutcome,
+            Some("agent_aborted"),
+            now_unix_ms(),
+        )
+        .expect("reconcile");
+    assert_eq!(reconciled.state, ControlJobState::UnknownOutcome);
+    assert!(
+        !fleet
+            .service
+            .reconciliations(TENANT, &job_id(2))
+            .expect("records")
+            .is_empty()
+    );
+
+    // A dispatched/unknown job is never re-sent by the outbox.
+    let pairs = fleet
+        .service
+        .connected_session_agents()
+        .expect("session agents");
+    if let Some((session, _)) = pairs.iter().find(|(_, agent)| agent == &agent_id(2))
+        && let Ok(outcomes) = fleet
+            .service
+            .dispatch_pending_authorized(TENANT, session, now_unix_ms())
+            .await
+    {
+        assert!(
+            !format!("{outcomes:?}").contains(&job_id(2)),
+            "blind retry of job-2: {outcomes:?}"
+        );
+    }
+}

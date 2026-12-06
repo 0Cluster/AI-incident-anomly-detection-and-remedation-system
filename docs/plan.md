@@ -46,7 +46,7 @@ and Trino were last verified in earlier increments, not in the service increment
 | 5 OTel/Langfuse | [~] local | Python OTLP/HTTP + Langfuse adapters; Java OTLP/HTTP trace exporter with W3C traceparent propagation, bounded queue, retries, redaction, failure isolation; Rust OTel and compose profile remain |
 | 6 OIDC/JWT | [~] local | Rust `agent-authn` + control-API `OidcAuth`; Java operations `OidcAuthenticator` (RS256/ES256, bounded JWKS cache, stale-while-error); local issuer fixture and production IdP/session/CSRF remain |
 | 7 Real helper | [ ] | protocol/mock exists |
-| 8 Fleet harness | [ ] | |
+| 8 Fleet harness | [x] local | `agent-fleet-tests`: 3 in-process agents with separate identities/enrollments/channels, denied-enrollment isolation, aborted-agent unknown-outcome reconciliation, no blind retry; frame-level fault proxy and control-plane restart remain |
 | 9 Frontend | [~] local | allowlisted single-page operator console served by the operations facade (jobs/approvals/audit/operations, no external assets); OIDC login/session/CSRF and richer read APIs remain |
 | 10 Acceptance/docs | [ ] | |
 
@@ -292,7 +292,9 @@ tests that exist now, not documentation claims.
 - [x] Loopback mTLS, Unix socket, MySQL, Kafka integration tests
 - [x] Replay/tamper/tenant/revocation/approval/prompt-injection cases
 - [x] Idle and one-shot resource measurements
-- [ ] Load tests, fault injection, network partition, agent crash, soak
+- [~] In-process fleet/fault harness (3 agents, denied enrollment, aborted
+      agent, unknown-outcome reconciliation, no blind retry); frame-level fault
+      proxy, network partition, control-plane restart, soak, and load remain
 - [ ] Remote VPS measurement; per-process network measurement
 - [ ] Property-based tests for protocol/journal state machines
 - [ ] RAG quality beyond the deterministic gate

@@ -23,6 +23,7 @@ members = [
   "crates/agent-authn",
   "crates/agent-certlifecycle",
   "crates/agent-metrics",
+  "crates/agent-fleet-tests",
   "crates/agent-helper",
   "crates/agent-redaction",
   "crates/agent-transport",

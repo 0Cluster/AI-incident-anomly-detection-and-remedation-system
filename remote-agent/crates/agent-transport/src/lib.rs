@@ -451,6 +451,27 @@ impl TransportService {
         Ok(ids)
     }
 
+    /// Connected session IDs paired with their bound agent IDs, sorted by
+    /// session ID. This is a read-only operator/diagnostic view; it performs
+    /// no I/O and never exposes credentials.
+    pub fn connected_session_agents(&self) -> Result<Vec<(String, String)>, TransportError> {
+        let sessions = self
+            .inner
+            .sessions
+            .lock()
+            .map_err(|_| TransportError::Poisoned)?;
+        let mut pairs = Vec::with_capacity(sessions.len());
+        for (session_id, handle) in sessions.iter() {
+            let session = handle
+                .session
+                .lock()
+                .map_err(|_| TransportError::Poisoned)?;
+            pairs.push((session_id.clone(), session.agent_id().to_owned()));
+        }
+        pairs.sort();
+        Ok(pairs)
+    }
+
     /// Mark an accepted assignment as running on the agent side. A future
     /// executor calls this immediately before invoking the operation.
     pub fn mark_running(
