@@ -97,9 +97,9 @@ tests that exist now, not documentation claims.
 - [~] Service anomaly detector logic: EWMA + median/MAD, bounded window and LRU
       series state, evidence-carrying `ServiceAnomaly` in `detection-engine`
 - [x] Service anomaly job: bounded Kafka metrics source, keyed detector state
-      with TTL and cooldown, `services.anomalies.v1` sink, local Flink test;
-      incident creation, correlation/trend/seasonality, and a runtime rule table
-      remain
+      with TTL and cooldown, `services.anomalies.v1` sink, local Flink test and
+      a recorded-metrics deterministic replay fixture; incident creation,
+      correlation/trend/seasonality, and a runtime rule table remain
 - [ ] Runtime-configurable rules with a durable rule table
 - [x] Dedup scope documented (`docs/detection-dedup.md`) with a labelled
       evaluation dataset and a regression test reporting precision/recall

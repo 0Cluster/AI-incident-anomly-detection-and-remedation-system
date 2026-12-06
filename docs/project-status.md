@@ -440,6 +440,14 @@ test) for the Python suite, and a single-node Kafka 3.9.0 KRaft broker gave
 2 passed for the Java outbox publisher and consumer tests. The containers were
 removed afterwards.
 
+#### Anomaly replay fixture
+
+A fixed recorded CPU series with two injected spikes is replayed through the
+keyed detector twice; both runs must produce the identical anomaly set. The
+fixture pins the exact deterministic indices, including the post-spike EWMA
+decay samples, so a change in detector logic is caught as a regression rather
+than silently changing incident evidence. No Kafka or Flink cluster is needed.
+
 #### Durable investigation state
 
 The investigation endpoint stores a bounded result snapshot keyed by tenant,
