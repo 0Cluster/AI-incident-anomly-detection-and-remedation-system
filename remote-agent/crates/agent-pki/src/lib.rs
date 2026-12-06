@@ -12,15 +12,18 @@
 //! - an unknown, revoked, or expired serial cannot be treated as valid;
 //! - only certificate fingerprints, serials, and bindings are retained.
 //!
-//! The in-memory registry is a library slice. Durable certificate records,
-//! CA key custody, ACME/EST integration, and mandatory CRL enforcement in the
-//! TLS verifier are not implemented.
+//! The in-memory registry is a library slice. A client-side `CrlCache` verifies
+//! fetched CRLs against the pinned CA and applies an explicit staleness policy.
+//! Durable certificate records, CA key custody, ACME/EST integration, and
+//! mandatory CRL enforcement inside the TLS verifier are not implemented.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, Seek, SeekFrom, Write};
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use getrandom::fill;
 use rcgen::{
@@ -39,6 +42,9 @@ pub const MAX_CERT_TTL_MS: u64 = 30 * 24 * 60 * 60 * 1_000;
 pub const MAX_CERTIFICATES: usize = 10_000;
 pub const MAX_SAN_CHARS: usize = 253;
 pub const CRL_VALIDITY_MS: u64 = 24 * 60 * 60 * 1_000;
+pub const MAX_CRL_BYTES: usize = 1024 * 1024;
+pub const MAX_CRL_ENTRIES: usize = 100_000;
+pub const MIN_CRL_REFRESH_INTERVAL_MS: u64 = 5_000;
 
 /// Intended use of an issued leaf certificate.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -189,6 +195,10 @@ pub enum PkiError {
     CertificateExpired(String),
     #[error("certificate fingerprint does not match the issued record")]
     FingerprintMismatch,
+    #[error("revocation list is invalid: {0}")]
+    InvalidRevocationList(String),
+    #[error("revocation list is stale")]
+    StaleRevocationList,
 }
 
 impl PkiError {
@@ -207,6 +217,8 @@ impl PkiError {
             Self::CertificateRevoked(_) => "pki_certificate_revoked",
             Self::CertificateExpired(_) => "pki_certificate_expired",
             Self::FingerprintMismatch => "pki_fingerprint_mismatch",
+            Self::InvalidRevocationList(_) => "pki_crl_invalid",
+            Self::StaleRevocationList => "pki_crl_stale",
         }
     }
 }
@@ -772,6 +784,199 @@ impl CertificateAuthority {
     }
 }
 
+/// Result of a revocation check.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RevocationStatus {
+    Good,
+    Revoked,
+}
+
+/// What to do when a refresh fails and a cached CRL exists.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CrlStalenessPolicy {
+    /// Refuse the check unless a fresh, verified CRL is available.
+    FailClosed,
+    /// Use the cached CRL until `next_update + max_stale_ms`.
+    UseStaleWithinLimit,
+}
+
+/// Fetches a CRL. Implementations must bound the response.
+pub trait CrlFetcher: Send + Sync {
+    fn fetch(&self) -> Result<Vec<u8>, PkiError>;
+}
+
+#[derive(Debug, Clone)]
+struct CachedCrl {
+    revoked: BTreeSet<String>,
+    this_update_ms: u64,
+    next_update_ms: u64,
+    fetched_at_ms: u64,
+}
+
+/// Client-side CRL cache with signature verification against a pinned CA.
+///
+/// The CRL signature is verified with the CA certificate supplied at
+/// construction; a CRL from any other issuer is rejected. The cache has a
+/// bounded entry count, a TTL, a minimum refresh interval, and an explicit
+/// staleness policy. `FailClosed` is the intended default.
+pub struct CrlCache {
+    ca_certificate_der: Vec<u8>,
+    fetcher: Arc<dyn CrlFetcher>,
+    ttl_ms: u64,
+    max_stale_ms: u64,
+    policy: CrlStalenessPolicy,
+    cached: Option<CachedCrl>,
+    last_attempt_ms: Option<u64>,
+}
+
+impl fmt::Debug for CrlCache {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("CrlCache")
+            .field("ttl_ms", &self.ttl_ms)
+            .field("max_stale_ms", &self.max_stale_ms)
+            .field("policy", &self.policy)
+            .field("cached_entries", &self.cached.as_ref().map(|crl| crl.revoked.len()))
+            .field("ca", &"<pinned>")
+            .finish()
+    }
+}
+
+impl CrlCache {
+    /// Build a cache pinned to `ca_certificate_pem`.
+    pub fn new(
+        ca_certificate_pem: &str,
+        fetcher: Arc<dyn CrlFetcher>,
+        ttl_ms: u64,
+        max_stale_ms: u64,
+        policy: CrlStalenessPolicy,
+    ) -> Result<Self, PkiError> {
+        if !(1_000..=CRL_VALIDITY_MS).contains(&ttl_ms) {
+            return Err(PkiError::InvalidField("crl_ttl_ms"));
+        }
+        if max_stale_ms > 7 * CRL_VALIDITY_MS {
+            return Err(PkiError::InvalidField("crl_max_stale_ms"));
+        }
+        let ca_der = pem::parse(ca_certificate_pem)
+            .map_err(|_| PkiError::Authority("could not parse CA PEM".to_owned()))?
+            .into_contents();
+        X509Certificate::from_der(&ca_der)
+            .map_err(|_| PkiError::Authority("could not parse CA certificate".to_owned()))?;
+        Ok(Self {
+            ca_certificate_der: ca_der,
+            fetcher,
+            ttl_ms,
+            max_stale_ms,
+            policy,
+            cached: None,
+            last_attempt_ms: None,
+        })
+    }
+
+    /// Check one certificate serial (hex) at `now_ms`.
+    pub fn check(&mut self, serial_hex: &str, now_ms: u64) -> Result<RevocationStatus, PkiError> {
+        let serial = canonical_serial(serial_hex)?;
+        self.ensure_fresh(now_ms)?;
+        let cached = self.cached.as_ref().ok_or(PkiError::StaleRevocationList)?;
+        Ok(if cached.revoked.contains(&serial) {
+            RevocationStatus::Revoked
+        } else {
+            RevocationStatus::Good
+        })
+    }
+
+    fn ensure_fresh(&mut self, now_ms: u64) -> Result<(), PkiError> {
+        if let Some(cached) = &self.cached {
+            let fresh = now_ms < cached.fetched_at_ms.saturating_add(self.ttl_ms)
+                && now_ms < cached.next_update_ms
+                && now_ms.saturating_add(300_000) >= cached.this_update_ms;
+            if fresh {
+                return Ok(());
+            }
+        }
+        if let Some(last) = self.last_attempt_ms
+            && now_ms < last.saturating_add(MIN_CRL_REFRESH_INTERVAL_MS)
+            && self.cached.is_some()
+        {
+            return self.stale_result(now_ms);
+        }
+        self.last_attempt_ms = Some(now_ms);
+        match self.fetch_and_parse(now_ms) {
+            Ok(cached) => {
+                self.cached = Some(cached);
+                Ok(())
+            }
+            Err(error) => match self.stale_result(now_ms) {
+                Ok(()) => Ok(()),
+                Err(_) => Err(error),
+            },
+        }
+    }
+
+    fn stale_result(&self, now_ms: u64) -> Result<(), PkiError> {
+        if self.policy == CrlStalenessPolicy::UseStaleWithinLimit
+            && let Some(cached) = &self.cached
+            && now_ms <= cached.next_update_ms.saturating_add(self.max_stale_ms)
+        {
+            return Ok(());
+        }
+        Err(PkiError::StaleRevocationList)
+    }
+
+    fn fetch_and_parse(&self, now_ms: u64) -> Result<CachedCrl, PkiError> {
+        let mut bytes = self.fetcher.fetch()?;
+        if bytes.is_empty() || bytes.len() > MAX_CRL_BYTES {
+            return Err(PkiError::InvalidRevocationList("size".to_owned()));
+        }
+        if bytes.starts_with(b"-----BEGIN") {
+            bytes = pem::parse(&bytes)
+                .map_err(|_| PkiError::InvalidRevocationList("pem".to_owned()))?
+                .into_contents();
+        }
+        let (_, crl) = x509_parser::revocation_list::CertificateRevocationList::from_der(&bytes)
+            .map_err(|_| PkiError::InvalidRevocationList("der".to_owned()))?;
+        let (_, ca) = X509Certificate::from_der(&self.ca_certificate_der)
+            .map_err(|_| PkiError::Authority("could not parse CA certificate".to_owned()))?;
+        crl.verify_signature(ca.public_key())
+            .map_err(|_| PkiError::InvalidRevocationList("signature".to_owned()))?;
+        let this_update_ms = timestamp_ms(&crl.last_update())?;
+        let next_update = crl
+            .next_update()
+            .ok_or_else(|| PkiError::InvalidRevocationList("next_update".to_owned()))?;
+        let next_update_ms = timestamp_ms(&next_update)?;
+        if next_update_ms <= this_update_ms || now_ms >= next_update_ms {
+            return Err(PkiError::InvalidRevocationList("expired".to_owned()));
+        }
+        let mut revoked = BTreeSet::new();
+        for entry in crl.iter_revoked_certificates() {
+            if revoked.len() >= MAX_CRL_ENTRIES {
+                return Err(PkiError::InvalidRevocationList("entries".to_owned()));
+            }
+            revoked.insert(canonical_serial(&entry.raw_serial_as_string().replace(':', ""))?);
+        }
+        Ok(CachedCrl {
+            revoked,
+            this_update_ms,
+            next_update_ms,
+            fetched_at_ms: now_ms,
+        })
+    }
+}
+
+fn timestamp_ms(value: &x509_parser::time::ASN1Time) -> Result<u64, PkiError> {
+    let seconds = value.timestamp();
+    if seconds <= 0 {
+        return Err(PkiError::InvalidRevocationList("time".to_owned()));
+    }
+    Ok(seconds as u64 * 1_000)
+}
+
+fn canonical_serial(serial_hex: &str) -> Result<String, PkiError> {
+    let bytes = decode_hex(serial_hex)?;
+    let first = bytes.iter().position(|byte| *byte != 0).unwrap_or(bytes.len());
+    Ok(hex(&bytes[first..]))
+}
+
 /// Build a rustls server configuration pinned to TLS 1.3 only and requiring a
 /// client certificate from the supplied CA.
 #[allow(deprecated)]
@@ -1233,5 +1438,206 @@ mod tests {
             "pki_certificate_revoked"
         );
         let _ = std::fs::remove_file(&path);
+    }
+
+    enum FetchResponse {
+        Ok(Vec<u8>),
+        Fail,
+    }
+
+    struct FetchStub {
+        responses: std::sync::Mutex<std::collections::VecDeque<FetchResponse>>,
+        calls: std::sync::atomic::AtomicUsize,
+    }
+
+    impl FetchStub {
+        fn serving(responses: impl IntoIterator<Item = FetchResponse>) -> Arc<Self> {
+            Arc::new(Self {
+                responses: std::sync::Mutex::new(responses.into_iter().collect()),
+                calls: std::sync::atomic::AtomicUsize::new(0),
+            })
+        }
+
+        fn calls(&self) -> usize {
+            self.calls.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    impl CrlFetcher for FetchStub {
+        fn fetch(&self) -> Result<Vec<u8>, PkiError> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let mut responses = self.responses.lock().expect("stub");
+            match responses.pop_front() {
+                Some(FetchResponse::Ok(bytes)) => Ok(bytes),
+                Some(FetchResponse::Fail) | None => {
+                    Err(PkiError::InvalidRevocationList("fetch".to_owned()))
+                }
+            }
+        }
+    }
+
+    fn crl_cache(
+        authority: &CertificateAuthority,
+        fetcher: Arc<FetchStub>,
+        policy: CrlStalenessPolicy,
+        max_stale_ms: u64,
+    ) -> CrlCache {
+        CrlCache::new(
+            authority.ca_certificate_pem(),
+            fetcher,
+            60_000,
+            max_stale_ms,
+            policy,
+        )
+        .expect("cache")
+    }
+
+    #[test]
+    fn crl_cache_detects_revoked_serials_and_reuses_the_document() {
+        let mut authority = authority();
+        let revoked = issue(&mut authority, "agent-1");
+        let good = issue(&mut authority, "agent-2");
+        authority
+            .revoke(
+                &revoked.record.serial_hex,
+                RevocationReasonCode::KeyCompromise,
+                NOW + 1_000,
+            )
+            .expect("revoke");
+        let crl = authority.revocation_list(NOW + 4_000).expect("crl");
+        let fetcher = FetchStub::serving([FetchResponse::Ok(crl.into_bytes())]);
+        let mut cache = crl_cache(&authority, fetcher.clone(), CrlStalenessPolicy::FailClosed, 0);
+
+        assert_eq!(
+            cache.check(&revoked.record.serial_hex, NOW + 5_000).expect("check"),
+            RevocationStatus::Revoked
+        );
+        assert_eq!(
+            cache.check(&good.record.serial_hex, NOW + 5_000).expect("check"),
+            RevocationStatus::Good
+        );
+        assert_eq!(fetcher.calls(), 1);
+        let debug = format!("{cache:?}");
+        assert!(debug.contains("<pinned>"));
+        assert!(!debug.contains(&revoked.record.serial_hex));
+    }
+
+    #[test]
+    fn expired_tampered_and_wrong_ca_crls_are_rejected() {
+        let mut authority = authority();
+        let issued = issue(&mut authority, "agent-1");
+        authority
+            .revoke(
+                &issued.record.serial_hex,
+                RevocationReasonCode::KeyCompromise,
+                NOW + 1_000,
+            )
+            .expect("revoke");
+        let crl_pem = authority.revocation_list(NOW + 4_000).expect("crl");
+
+        let fetcher = FetchStub::serving([FetchResponse::Ok(crl_pem.clone().into_bytes())]);
+        let mut cache = crl_cache(&authority, fetcher, CrlStalenessPolicy::FailClosed, 0);
+        assert!(matches!(
+            cache.check(
+                &issued.record.serial_hex,
+                NOW + 4_000 + CRL_VALIDITY_MS
+            ),
+            Err(PkiError::InvalidRevocationList(_))
+        ));
+
+        let mut tampered = parse_der(&crl_pem);
+        let last = tampered.len() - 1;
+        tampered[last] ^= 0xff;
+        let fetcher = FetchStub::serving([FetchResponse::Ok(tampered)]);
+        let mut cache = crl_cache(&authority, fetcher, CrlStalenessPolicy::FailClosed, 0);
+        assert!(matches!(
+            cache.check(&issued.record.serial_hex, NOW + 5_000),
+            Err(PkiError::InvalidRevocationList(_))
+        ));
+
+        let other = CertificateAuthority::generate("other-test-ca").expect("ca");
+        let fetcher = FetchStub::serving([FetchResponse::Ok(crl_pem.into_bytes())]);
+        let mut cache = crl_cache(&other, fetcher, CrlStalenessPolicy::FailClosed, 0);
+        assert!(matches!(
+            cache.check(&issued.record.serial_hex, NOW + 5_000),
+            Err(PkiError::InvalidRevocationList(_))
+        ));
+    }
+
+    #[test]
+    fn stale_crl_policy_is_explicit_and_bounded() {
+        let mut authority = authority();
+        let issued = issue(&mut authority, "agent-1");
+        authority
+            .revoke(
+                &issued.record.serial_hex,
+                RevocationReasonCode::KeyCompromise,
+                NOW + 1_000,
+            )
+            .expect("revoke");
+        let crl = authority.revocation_list(NOW + 4_000).expect("crl");
+
+        let fetcher = FetchStub::serving([
+            FetchResponse::Ok(crl.clone().into_bytes()),
+            FetchResponse::Fail,
+            FetchResponse::Fail,
+        ]);
+        let mut closed = crl_cache(&authority, fetcher.clone(), CrlStalenessPolicy::FailClosed, 0);
+        assert_eq!(
+            closed.check(&issued.record.serial_hex, NOW + 5_000).expect("check"),
+            RevocationStatus::Revoked
+        );
+        assert!(closed
+            .check(&issued.record.serial_hex, NOW + 70_000)
+            .is_err());
+
+        let fetcher = FetchStub::serving([
+            FetchResponse::Ok(crl.clone().into_bytes()),
+            FetchResponse::Fail,
+        ]);
+        let mut stale = crl_cache(
+            &authority,
+            fetcher,
+            CrlStalenessPolicy::UseStaleWithinLimit,
+            60_000,
+        );
+        assert_eq!(
+            stale.check(&issued.record.serial_hex, NOW + 5_000).expect("check"),
+            RevocationStatus::Revoked
+        );
+        assert_eq!(
+            stale.check(&issued.record.serial_hex, NOW + 70_000).expect("check"),
+            RevocationStatus::Revoked
+        );
+
+        // Beyond next_update + max_stale the cached document is refused.
+        let fetcher = FetchStub::serving([
+            FetchResponse::Ok(crl.into_bytes()),
+            FetchResponse::Fail,
+        ]);
+        let mut expired = crl_cache(
+            &authority,
+            fetcher,
+            CrlStalenessPolicy::UseStaleWithinLimit,
+            60_000,
+        );
+        assert!(expired
+            .check(&issued.record.serial_hex, NOW + 5_000)
+            .is_ok());
+        assert!(expired
+            .check(&issued.record.serial_hex, NOW + 4_000 + CRL_VALIDITY_MS + 61_000)
+            .is_err());
+    }
+
+    #[test]
+    fn oversized_and_invalid_crls_are_rejected() {
+        let authority = authority();
+        let fetcher = FetchStub::serving([FetchResponse::Ok(vec![0u8; MAX_CRL_BYTES + 1])]);
+        let mut cache = crl_cache(&authority, fetcher, CrlStalenessPolicy::FailClosed, 0);
+        assert!(cache.check("01", NOW + 5_000).is_err());
+
+        let fetcher = FetchStub::serving([FetchResponse::Ok(b"not-a-crl".to_vec())]);
+        let mut cache = crl_cache(&authority, fetcher, CrlStalenessPolicy::FailClosed, 0);
+        assert!(cache.check("01", NOW + 5_000).is_err());
     }
 }

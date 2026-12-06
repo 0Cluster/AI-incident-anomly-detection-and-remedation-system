@@ -40,7 +40,7 @@ and Trino were last verified in earlier increments, not in the service increment
 | Batch | State | Evidence |
 |-------|-------|----------|
 | 1 Key custody | [x] local | `agent-keycustody` (file/memory/mock-PKCS#11), custody-backed `GrantIssuer` |
-| 2 Certificate lifecycle | [ ] | next |
+| 2 Certificate lifecycle | [~] local | client CRL cache with pinned-CA signature verification, TTL, bounded entries, and fail-closed/stale policy; ACME/EST, renewal scheduler, server CRL distribution, and TLS-verifier enforcement remain |
 | 3 Service data plane | [~] local | rich discovery/monitoring/health, metrics/health contracts, bounded control-store history, MCP metrics/health/anomalies, periodic reporting; MySQL V4, Prometheus sink, live AI bridge, acceptance fixture remain |
 | 4 Flink job | [x] local | `ServiceAnomalyJob` + Kafka source/sink schemas + keyed state/cooldown + detector-state refactor; incident consumer and runtime rule table remain |
 | 5 OTel/Langfuse | [~] local | Python OTLP/HTTP + Langfuse batch adapters, redaction, retries, failure isolation, workflow-span export; Java/Rust OTel and compose profile remain |
@@ -178,8 +178,9 @@ tests that exist now, not documentation claims.
 - [x] Durable certificate metadata store, DER revocation/expiry verification
 - [x] Client certificate bound to tenant/host/agent identity
 - [x] mTLS with required client certificates
-- [~] Server-side revocation at gRPC Open (store-backed); no CRL distribution,
-      client-side CRL fetch, caching, or OCSP
+- [~] Server-side revocation at gRPC Open (store-backed); client-side CRL
+      fetch/cache/signature verification exists (`agent-pki::CrlCache`), but CRL
+      distribution endpoints, TLS-verifier enforcement, and OCSP do not
 - [ ] SPIFFE/SPIRE identity documents
 - [ ] Automatic certificate renewal/reload scheduling
 - [~] CA private-key custody: file/memory providers and a mock PKCS#11 token;

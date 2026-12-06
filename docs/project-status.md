@@ -298,6 +298,16 @@ endpoint).
 
 Details: [docs/ARCHITECTURE.md#ai-investigation-workflow](ARCHITECTURE.md#ai-investigation-workflow).
 
+#### Certificate lifecycle
+
+`agent-pki` can issue, rotate, revoke, and sign a CRL. A client-side `CrlCache`
+now fetches a CRL, verifies its signature against the pinned CA, rejects
+expired/tampered/oversized documents, bounds entries, caches with a TTL and
+minimum refresh interval, and applies an explicit fail-closed or
+stale-within-limit policy. It is not yet wired into the rustls verifier, and
+there is no CRL distribution endpoint, ACME/EST client, renewal scheduler, or
+OCSP.
+
 #### Operator console
 
 The operations facade serves a small single-page operator console from an
