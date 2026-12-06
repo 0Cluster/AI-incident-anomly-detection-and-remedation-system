@@ -440,6 +440,16 @@ test) for the Python suite, and a single-node Kafka 3.9.0 KRaft broker gave
 2 passed for the Java outbox publisher and consumer tests. The containers were
 removed afterwards.
 
+#### Durable investigation state
+
+The investigation endpoint stores a bounded result snapshot keyed by tenant,
+incident, and a canonical request fingerprint. The file-backed store is
+append-only JSONL with a SHA-256 hash chain, torn-tail truncation, and replay
+verification; identical requests replay the stored result instead of running
+the workflow again. `GET /v1/operations/investigations` and `/{incident_id}`
+expose tenant-scoped reads with bounded pagination. No LangGraph dependency was
+added: the existing deterministic state machine already models the workflow.
+
 #### Incident lifecycle API
 
 The ingestion service now exposes a tenant-scoped incident API:

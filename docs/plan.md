@@ -137,7 +137,9 @@ tests that exist now, not documentation claims.
 - [x] Policy/approval/grant/execution/verification ports with separation
 - [x] `POST /v1/operations/investigate` fixture-backed endpoint
 - [ ] LangGraph orchestration (hand-written state machine today)
-- [ ] Persistent workflow state across restarts
+- [x] Persistent investigation state: bounded hash-chained JSONL store with
+      idempotent replay by request fingerprint, tenant isolation, and read
+      endpoints under /v1/operations/investigations
 - [ ] Connection to the Java incident API and incident evidence
 - [ ] Live hosted LLM/embedding verification (gateway implemented; an opt-in
       live smoke test exists but no credentials are available here, so live

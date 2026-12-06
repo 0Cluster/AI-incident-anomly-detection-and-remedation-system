@@ -8,7 +8,7 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from typing import Annotated
 
-from fastapi import Depends, FastAPI, HTTPException, Request, status
+from fastapi import Depends, FastAPI, HTTPException, Query, Request, status
 from fastapi.responses import PlainTextResponse, StreamingResponse
 from qdrant_client import AsyncQdrantClient
 
@@ -24,6 +24,7 @@ from ai_analyst.errors import (
     RetrievalUnavailable,
 )
 from ai_analyst.exporters import CompositeExporter, build_exporters
+from ai_analyst.investigation_store import build_investigation_store, request_fingerprint
 from ai_analyst.middleware import BodySizeLimitMiddleware, RequestIdMiddleware
 from ai_analyst.models import AuthContext, IncidentAnalysisRequest
 from ai_analyst.operations_api import InvestigationRequest, run_investigation
@@ -86,6 +87,7 @@ def create_app(
     app.state.metrics = metrics or Metrics()
     app.state.service = None
     app.state.quota = None
+    app.state.investigation_store = build_investigation_store(settings)
     app.state.trace_exporters = build_exporters(settings)
     app.state.owned_closers = []
 
@@ -146,8 +148,14 @@ def create_app(
             capacity=256,
             sink=CompositeExporter(exporters) if exporters else None,
         )
-        service_evidence = None
         settings: Settings = request.app.state.settings
+        store = request.app.state.investigation_store
+        fingerprint = request_fingerprint(auth.tenant_id, body)
+        cached = store.get(auth.tenant_id, body.incident_id, fingerprint)
+        if cached is not None:
+            replayed: dict[str, object] = cached["result"]
+            return {**replayed, "replayed": True}
+        service_evidence = None
         server = build_service_mcp(settings)
         if server is not None and not body.services:
             try:
@@ -168,6 +176,7 @@ def create_app(
             tracer=WorkflowTracer(exporter),
             service_evidence=service_evidence,
         )
+        store.put(auth.tenant_id, body.incident_id, fingerprint, result)
         # Network export is blocking and failure-isolated; keep it off the loop.
         await asyncio.to_thread(exporter.export_jsonl)
         result["service_evidence"] = (
@@ -179,6 +188,39 @@ def create_app(
             "dropped": exporter.dropped,
         }
         return result
+
+    @app.get("/v1/operations/investigations", tags=["operations"])
+    async def list_investigations(
+        request: Request,
+        auth: Annotated[AuthContext, Depends(get_auth_context)],
+        limit: int = Query(default=20, ge=1, le=100),
+        offset: int = Query(default=0, ge=0, le=10_000),
+    ) -> dict[str, object]:
+        store = request.app.state.investigation_store
+        return {
+            "investigations": store.list(auth.tenant_id, limit, offset),
+            "limit": limit,
+            "offset": offset,
+        }
+
+    @app.get("/v1/operations/investigations/{incident_id}", tags=["operations"])
+    async def get_investigation(
+        incident_id: str,
+        request: Request,
+        auth: Annotated[AuthContext, Depends(get_auth_context)],
+    ) -> dict[str, object]:
+        stored = request.app.state.investigation_store.get_by_incident(
+            auth.tenant_id, incident_id
+        )
+        if stored is None:
+            raise _http_error(
+                status.HTTP_404_NOT_FOUND,
+                "investigation_not_found",
+                "No investigation is stored for this incident.",
+                _request_id(request),
+            )
+        record: dict[str, object] = stored
+        return record
 
     @app.post(
         "/v1/incidents/analyze",
