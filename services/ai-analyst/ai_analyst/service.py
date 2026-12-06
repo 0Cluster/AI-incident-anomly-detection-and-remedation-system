@@ -119,6 +119,7 @@ class AnalysisService:
             max_output_tokens=max_output_tokens,
             temperature=self._settings.llm_temperature,
             request_id=request_id,
+            tenant_id=auth.tenant_id,
         )
         try:
             slot = await self._limiter.acquire()

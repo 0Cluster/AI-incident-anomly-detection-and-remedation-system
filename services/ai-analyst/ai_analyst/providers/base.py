@@ -15,6 +15,8 @@ class LLMRequest:
     max_output_tokens: int
     temperature: float
     request_id: str
+    # Optional caller identity for per-tenant accounting in the gateway.
+    tenant_id: str = ""
 
 
 @dataclass(frozen=True, slots=True)

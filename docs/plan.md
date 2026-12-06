@@ -119,9 +119,14 @@ tests that exist now, not documentation claims.
 
 - [x] FastAPI analyst, tenant bearer auth, SSE streaming
 - [x] Qdrant retrieval abstraction, dense + BM25/RRF, tenant scope, attribution
-- [~] Provider abstraction with mock and OpenAI-compatible adapters: no
-      retry/rate-limit/token/cost accounting, no local OpenAI-compatible stub
-      server contract tests
+- [x] Provider-independent LLM gateway: OpenAI-compatible adapter over
+      configurable providers (OpenAI, OpenRouter, Groq, Together, Fireworks,
+      DeepInfra, DeepSeek presets), runtime routes and fallback, bounded retries
+      with backoff+jitter, circuit breakers, provider health, request/tenant
+      token budgets, per-tenant usage and cost accounting, structured-output
+      validation, tool-call parsing (never execution), and a local
+      OpenAI-compatible stub test server. All existing LLM call sites go
+      through it; no LangGraph dependency exists (hand-written state machine)
 - [x] Bounded ReAct runtime with read-only Platform MCP diagnostics
 - [x] Explicit investigation workflow state machine with typed evidence
 - [x] Hypotheses with supporting/contradicting evidence, confidence, missing info
@@ -131,8 +136,12 @@ tests that exist now, not documentation claims.
 - [ ] LangGraph orchestration (hand-written state machine today)
 - [ ] Persistent workflow state across restarts
 - [ ] Connection to the Java incident API and incident evidence
-- [ ] Live hosted LLM/embedding verification (mock/offline only)
-- [ ] Real semantic embedding provider (hash embeddings are test-only)
+- [ ] Live hosted LLM/embedding verification (gateway implemented; an opt-in
+      live smoke test exists but no credentials are available here, so live
+      inference is unverified)
+- [~] Real semantic embedding provider adapter with retries, timeouts,
+      batching, and model/dimension/semantic metadata checks; the deterministic
+      hash adapter remains the tested default and no semantic model is live
 - [ ] Live Qdrant verification in the latest increment
 - [ ] Corpora beyond runbooks; model-driven hypothesis ranking
 

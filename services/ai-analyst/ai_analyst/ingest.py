@@ -323,6 +323,7 @@ async def ingest_corpus(
         return {
             "collection": settings.qdrant_collection,
             "embedding_model": embedding.model_id,
+            "embedding_semantic": embedding.semantic,
             "embedding_dimension": embedding.dimension,
             "chunking_version": CHUNKING_VERSION,
             "runbooks": [result.as_dict() for result in results],

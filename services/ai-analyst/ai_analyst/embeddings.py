@@ -9,11 +9,12 @@ configured, and it must use the same model/dimension for ingestion and queries.
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import math
 import re
 import unicodedata
-from collections.abc import Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from typing import Protocol
 
 import httpx
@@ -29,12 +30,16 @@ _MAX_EMBEDDING_INPUT_CHARS = 20_000
 class EmbeddingProvider(Protocol):
     model_id: str
     dimension: int
+    # False only for the deterministic lexical hash adapter.
+    semantic: bool
 
     async def embed_documents(self, texts: Sequence[str]) -> list[list[float]]: ...
 
     async def embed_query(self, text: str) -> list[float]: ...
 
     async def aclose(self) -> None: ...
+
+    def identity(self) -> dict[str, object]: ...
 
 
 def normalize_text(text: str) -> str:
@@ -54,8 +59,25 @@ def _validate_vector(vector: Sequence[float], dimension: int) -> list[float]:
     return result
 
 
-class HashEmbeddingProvider:
+class _IdentityMixin:
+    model_id: str
+    dimension: int
+    semantic: bool
+
+    def identity(self) -> dict[str, object]:
+        """Model identity persisted with the collection metadata."""
+        return {
+            "embedding_provider": type(self).__name__,
+            "embedding_model": self.model_id,
+            "embedding_dimension": self.dimension,
+            "embedding_semantic": self.semantic,
+        }
+
+
+class HashEmbeddingProvider(_IdentityMixin):
     """Deterministic lexical hashing embedding for offline tests and demos."""
+
+    semantic = False
 
     def __init__(self, dimension: int = 256, model_id: str = "local-hash-v1") -> None:
         if dimension < 8:
@@ -97,8 +119,14 @@ class HashEmbeddingProvider:
         return None
 
 
-class OpenAICompatibleEmbeddingProvider:
-    """Embeddings via an OpenAI-compatible ``/embeddings`` endpoint."""
+class OpenAICompatibleEmbeddingProvider(_IdentityMixin):
+    """Embeddings via an OpenAI-compatible ``/embeddings`` endpoint.
+
+    Retries only transient failures (timeouts, network errors, 429, 5xx) with
+    bounded exponential backoff. A 4xx (other than 429) is permanent.
+    """
+
+    semantic = True
 
     def __init__(
         self,
@@ -109,27 +137,54 @@ class OpenAICompatibleEmbeddingProvider:
         dimension: int,
         batch_size: int = 32,
         timeout_seconds: float = 15.0,
+        max_retries: int = 2,
+        retry_base_seconds: float = 0.2,
         client: httpx.AsyncClient | None = None,
+        sleep: Callable[[float], Awaitable[None]] | None = None,
     ) -> None:
         if dimension <= 0:
             raise ValueError("embedding dimension must be positive")
+        if not 1 <= batch_size <= 128:
+            raise ValueError("embedding batch size must be 1-128")
+        if not 0 <= max_retries <= 5:
+            raise ValueError("max_retries out of bounds")
         self.model_id = model_id
         self.dimension = dimension
         self._batch_size = batch_size
+        self._max_retries = max_retries
+        self._retry_base_seconds = max(0.0, min(retry_base_seconds, 10.0))
+        self._sleep = sleep or asyncio.sleep
         self._endpoint = base_url.rstrip("/") + "/embeddings"
         self._headers = {"Authorization": f"Bearer {api_key.get_secret_value()}"}
         self._owned_client = client is None
         self._client = client or httpx.AsyncClient(timeout=httpx.Timeout(timeout_seconds))
 
+    @staticmethod
+    def _retryable(status: int) -> bool:
+        return status in {429, 500, 502, 503, 504}
+
     async def _request_batch(self, batch: Sequence[str]) -> list[list[float]]:
-        try:
-            response = await self._client.post(
-                self._endpoint,
-                json={"model": self.model_id, "input": list(batch)},
-                headers=self._headers,
-            )
-        except httpx.HTTPError as exc:
-            raise EmbeddingError(f"embedding request failed: {type(exc).__name__}") from exc
+        response: httpx.Response | None = None
+        for attempt in range(self._max_retries + 1):
+            try:
+                response = await self._client.post(
+                    self._endpoint,
+                    json={"model": self.model_id, "input": list(batch)},
+                    headers=self._headers,
+                )
+            except httpx.HTTPError as exc:
+                if attempt == self._max_retries:
+                    raise EmbeddingError(
+                        f"embedding request failed: {type(exc).__name__}"
+                    ) from exc
+            else:
+                if response.status_code < 400 or not self._retryable(response.status_code):
+                    break
+                if attempt == self._max_retries:
+                    break
+            delay = self._retry_base_seconds * (2**attempt)
+            await self._sleep(min(delay, 5.0))
+        assert response is not None
         if response.status_code >= 400:
             raise EmbeddingError(f"embedding endpoint returned HTTP {response.status_code}")
         try:

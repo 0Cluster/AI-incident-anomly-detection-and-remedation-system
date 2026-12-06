@@ -77,3 +77,91 @@ async def test_openai_embedding_adapter_rejects_dimension_mismatch() -> None:
     with pytest.raises(EmbeddingSchemaMismatch):
         await provider.embed_query("one")
     await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_openai_embedding_retries_transient_errors_with_backoff() -> None:
+    calls: list[int] = []
+    delays: list[float] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(1)
+        if len(calls) < 3:
+            return httpx.Response(429 if len(calls) == 1 else 503)
+        return httpx.Response(200, json={"data": [{"index": 0, "embedding": [1.0, 0.0]}]})
+
+    async def sleep(delay: float) -> None:
+        delays.append(delay)
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    provider = OpenAICompatibleEmbeddingProvider(
+        base_url="https://embedding.example/v1",
+        api_key=SecretStr("test-key"),
+        model_id="test-embedding",
+        dimension=2,
+        max_retries=2,
+        retry_base_seconds=0.1,
+        client=client,
+        sleep=sleep,
+    )
+    assert await provider.embed_query("one") == [1.0, 0.0]
+    assert len(calls) == 3
+    assert delays == [pytest.approx(0.1), pytest.approx(0.2)]
+    await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_openai_embedding_gives_up_after_bounded_retries() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(503)
+
+    async def sleep(_delay: float) -> None:
+        return None
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    provider = OpenAICompatibleEmbeddingProvider(
+        base_url="https://embedding.example/v1",
+        api_key=SecretStr("test-key"),
+        model_id="test-embedding",
+        dimension=2,
+        max_retries=1,
+        client=client,
+        sleep=sleep,
+    )
+    with pytest.raises(EmbeddingError, match="503"):
+        await provider.embed_query("one")
+    await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_openai_embedding_does_not_retry_a_client_error() -> None:
+    calls: list[int] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(1)
+        return httpx.Response(401)
+
+    async def sleep(_delay: float) -> None:
+        return None
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    provider = OpenAICompatibleEmbeddingProvider(
+        base_url="https://embedding.example/v1",
+        api_key=SecretStr("test-key"),
+        model_id="test-embedding",
+        dimension=2,
+        max_retries=3,
+        client=client,
+        sleep=sleep,
+    )
+    with pytest.raises(EmbeddingError, match="401"):
+        await provider.embed_query("one")
+    assert len(calls) == 1
+    await client.aclose()
+
+
+def test_embedding_identity_distinguishes_hash_from_semantic() -> None:
+    hash_identity = HashEmbeddingProvider(dimension=8, model_id="local-hash-v1").identity()
+    assert hash_identity["embedding_semantic"] is False
+    assert hash_identity["embedding_dimension"] == 8
+    assert HashEmbeddingProvider(dimension=8).semantic is False

@@ -232,3 +232,14 @@ def test_verify_collection_info_rejects_dimension_and_model_mismatch(
             embedding=embedding,
             collection_name="test",
         )
+    # A semantic collection is never silently reused by the hash adapter.
+    with pytest.raises(EmbeddingSchemaMismatch, match="semantic"):
+        verify_collection_info(
+            collection_info(semantic=True),
+            embedding=embedding,
+            collection_name="test",
+        )
+    # Legacy metadata without the flag remains readable.
+    info = collection_info()
+    info.config.metadata.pop("embedding_semantic", None)
+    verify_collection_info(info, embedding=embedding, collection_name="test")

@@ -254,6 +254,7 @@ def collection_info(
     model: str = "local-hash-v1",
     metadata_dimension: int | None = None,
     include_text_scoring: bool = True,
+    semantic: bool = False,
 ) -> models.CollectionInfo:
     payload_schema: dict[str, models.PayloadIndexInfo] = {}
     if include_text_scoring:
@@ -276,6 +277,7 @@ def collection_info(
             "embedding_dimension": metadata_dimension
             if metadata_dimension is not None
             else dimension,
+            "embedding_semantic": semantic,
         },
     )
     return models.CollectionInfo.model_construct(

@@ -81,6 +81,15 @@ def verify_collection_info(
             f"{stored_model!r}/{stored_dimension!r} does not match configured "
             f"{embedding.model_id!r}/{embedding.dimension!r}"
         )
+    # A semantic model and the deterministic hash adapter are never mixed in
+    # one collection, even if they happen to share a name and dimension.
+    stored_semantic = metadata.get("embedding_semantic")
+    if stored_semantic is not None and bool(stored_semantic) != embedding.semantic:
+        raise EmbeddingSchemaMismatch(
+            f"collection {collection_name!r} stores "
+            f"{'semantic' if stored_semantic else 'hash'} embeddings but "
+            f"{'semantic' if embedding.semantic else 'hash'} embeddings are configured"
+        )
 
 
 def _index_type(info: models.CollectionInfo, field_name: str) -> str | None:
@@ -142,8 +151,7 @@ async def ensure_collection(
     name = settings.qdrant_collection
     metadata = {
         "schema_version": SCHEMA_VERSION,
-        "embedding_model": embedding.model_id,
-        "embedding_dimension": embedding.dimension,
+        **embedding.identity(),
         "chunking_version": "headings-v1",
     }
     if not await client.collection_exists(name):

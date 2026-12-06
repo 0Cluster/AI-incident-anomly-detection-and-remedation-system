@@ -410,6 +410,45 @@ failure, and backs off exponentially within bounds. It does not speak ACME or
 EST and does not install the certificate; a renewal takes effect on the next
 reconnect.
 
+#### Hosted LLM gateway
+
+All hosted model calls go through `ai_analyst.gateway`, a provider-independent
+gateway over OpenAI-compatible HTTP:
+
+- providers are configured by base URL, model, capability flags, pricing, and
+  the *name* of the environment variable holding the key; presets exist for
+  OpenAI, OpenRouter, Groq, Together, Fireworks, DeepInfra, and DeepSeek, and
+  capabilities are conservative per preset and overridable per model;
+- routes map a logical name to an ordered provider list, selected per call, so
+  chat and embedding providers stay independent;
+- resilience: bounded retries with exponential backoff and jitter for
+  429/5xx/timeouts/network errors, per-provider circuit breakers with
+  half-open probes, health counters, and fallback to the next provider;
+- every result names the provider and model actually used and carries the
+  fallback records; models are never switched silently;
+- budgets: per-request token budget and an optional per-tenant budget;
+  per-tenant usage, provider/model counts, and cost estimates are kept in a
+  bounded LRU ledger;
+- structured output (`json_object`/`json_schema`) is validated with
+  `jsonschema`; tool calls are parsed and bounded but the gateway has no
+  execution capability, so provider tool calls cannot bypass policy,
+  approval, or execution;
+- streaming supports text, usage, and final tool calls, and falls back only
+  before the first token.
+
+The adapter and gateway are tested against a local threaded
+OpenAI-compatible stub: completion, streaming, tools, structured output,
+malformed responses, timeouts, 429/5xx retries, invalid credentials, fallback,
+circuit open/half-open/close, budgets, accounting, route selection, streaming
+fallback, cancellation, redaction, and registry validation. Live inference is
+unverified: `tests/integration/test_live_provider.py` runs only when
+`AI_ANALYST_LIVE_PROVIDER_TEST=1`, provider configuration, and credentials
+exist.
+
+The investigation workflow is a hand-written state machine, not LangGraph;
+the gateway backs its provider calls (and the ReAct planner and evaluation
+judge) through the `LLMProvider` protocol.
+
 #### Host inventory API and MCP tools
 
 `control.v1` now has tenant-scoped `ListHosts`/`GetHost` returning registered

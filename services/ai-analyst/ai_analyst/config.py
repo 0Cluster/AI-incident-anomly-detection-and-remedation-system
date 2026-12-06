@@ -88,6 +88,16 @@ class Settings(BaseSettings):
     llm_read_timeout_seconds: float = Field(default=60.0, gt=0, le=180)
     llm_write_timeout_seconds: float = Field(default=10.0, gt=0, le=60)
     llm_pool_timeout_seconds: float = Field(default=5.0, gt=0, le=60)
+    # Gateway configuration. Provider entries name the environment variable
+    # that holds their key; no key is ever stored in these JSON documents.
+    llm_providers_json: str | None = None
+    llm_routes_json: str | None = None
+    llm_max_attempts: int = Field(default=2, ge=1, le=5)
+    llm_backoff_base_seconds: float = Field(default=0.2, gt=0, le=10)
+    llm_backoff_max_seconds: float = Field(default=2.0, gt=0, le=60)
+    llm_circuit_failures: int = Field(default=5, ge=1, le=100)
+    llm_circuit_cooldown_seconds: float = Field(default=30.0, ge=1, le=3600)
+    llm_tenant_token_budget: int | None = Field(default=None, ge=1)
     provider_max_concurrency: int = Field(default=4, ge=1, le=32)
     provider_queue_wait_seconds: float = Field(default=2.0, gt=0, le=30)
     provider_max_retries: int = Field(default=0, ge=0, le=0)
@@ -156,7 +166,10 @@ class Settings(BaseSettings):
 
     @model_validator(mode="after")
     def _validate_combinations(self) -> Settings:
-        if self.llm_provider == "openai_compatible":
+        if self.llm_backoff_base_seconds > self.llm_backoff_max_seconds:
+            raise ValueError("llm backoff base must not exceed the maximum")
+
+        if self.llm_provider == "openai_compatible" and not self.llm_providers_json:
             if not self.llm_base_url or not self.llm_api_key or not self.llm_model:
                 raise ValueError(
                     "openai_compatible LLM requires AI_ANALYST_LLM_BASE_URL, "
@@ -259,6 +272,8 @@ class Settings(BaseSettings):
             "langfuse_host": _safe_url(self.langfuse_host),
             "auth_configured": self.auth_token is not None,
             "llm_key_configured": self.llm_api_key is not None,
+            "llm_gateway_configured": bool(self.llm_providers_json),
+            "llm_routes_configured": bool(self.llm_routes_json),
             "embedding_key_configured": self.embedding_api_key is not None,
             "qdrant_key_configured": self.qdrant_api_key is not None,
             "otlp_headers_configured": self.otlp_headers is not None,
