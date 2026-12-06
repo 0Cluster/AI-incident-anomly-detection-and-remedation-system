@@ -29,6 +29,9 @@ use agent_protocol::{OperationId, OperationResult};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+pub mod host_backend;
+pub mod sandbox;
+
 pub const HELPER_SCHEMA_VERSION: u32 = 1;
 pub const MAX_HELPER_FRAME_BYTES: usize = 256 * 1024;
 pub const DEFAULT_HELPER_TIMEOUT_MS: u64 = 5_000;
@@ -130,15 +133,67 @@ pub trait HelperAuditSink {
     fn record(&mut self, audit: &HelperAudit, now_ms: u64) -> Result<(), HelperError>;
 }
 
-const AUDIT_SCHEMA_VERSION: u32 = 1;
+const AUDIT_SCHEMA_VERSION: u32 = 2;
 const MAX_AUDIT_RECORDS: u64 = 1_000_000;
+const GENESIS_HASH: &str =
+    "0000000000000000000000000000000000000000000000000000000000000000";
 
+/// One audit record with a SHA-256 hash chain. `hash` covers the schema, seq,
+/// timestamp, previous hash, and the audit summary, so removing, reordering,
+/// or editing any record is detectable on reopen.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct AuditEntry {
     schema_version: u32,
     seq: u64,
     recorded_at_unix_ms: u64,
     audit: HelperAudit,
+    prev_hash: String,
+    hash: String,
+}
+
+impl AuditEntry {
+    fn compute_hash(
+        schema_version: u32,
+        seq: u64,
+        recorded_at_unix_ms: u64,
+        prev_hash: &str,
+        audit: &HelperAudit,
+    ) -> String {
+        // A fixed field order, independent of map/serializer ordering.
+        let canonical = serde_json::json!([
+            schema_version,
+            seq,
+            recorded_at_unix_ms,
+            prev_hash,
+            audit.request_id,
+            audit.operation_id,
+            audit.status,
+            audit.verification,
+            audit.error_code,
+        ]);
+        let bytes = serde_json::to_vec(&canonical).unwrap_or_default();
+        use sha2::Digest as _;
+        let digest = sha2::Sha256::digest(&bytes);
+        let mut output = String::with_capacity(64);
+        for byte in digest {
+            use std::fmt::Write as _;
+            let _ = write!(&mut output, "{byte:02x}");
+        }
+        output
+    }
+
+    fn verify(&self, expected_prev: &str) -> bool {
+        self.schema_version == AUDIT_SCHEMA_VERSION
+            && self.prev_hash == expected_prev
+            && self.hash
+                == Self::compute_hash(
+                    self.schema_version,
+                    self.seq,
+                    self.recorded_at_unix_ms,
+                    &self.prev_hash,
+                    &self.audit,
+                )
+    }
 }
 
 /// Append-only, fsynced audit log. It stores the secret-free [`HelperAudit`]
@@ -147,6 +202,7 @@ pub struct FileAuditSink {
     file: File,
     path: PathBuf,
     next_seq: u64,
+    prev_hash: String,
 }
 
 impl std::fmt::Debug for FileAuditSink {
@@ -169,6 +225,7 @@ impl FileAuditSink {
             .truncate(false)
             .open(&path)?;
         let mut next_seq = 0u64;
+        let mut prev_hash = GENESIS_HASH.to_owned();
         let mut reader = BufReader::new(file.try_clone()?);
         loop {
             let mut line = String::new();
@@ -183,9 +240,10 @@ impl FileAuditSink {
             }
             let entry: AuditEntry = serde_json::from_str(&line)
                 .map_err(|_| HelperError::InvalidField("audit_record"))?;
-            if entry.schema_version != AUDIT_SCHEMA_VERSION || entry.seq != next_seq {
+            if entry.seq != next_seq || !entry.verify(&prev_hash) {
                 return Err(HelperError::InvalidField("audit_record"));
             }
+            prev_hash = entry.hash;
             next_seq += 1;
         }
         file.seek(SeekFrom::End(0))?;
@@ -193,6 +251,7 @@ impl FileAuditSink {
             file,
             path,
             next_seq,
+            prev_hash,
         })
     }
 
@@ -213,11 +272,20 @@ impl HelperAuditSink for FileAuditSink {
         if self.next_seq >= MAX_AUDIT_RECORDS {
             return Err(HelperError::InvalidField("audit_full"));
         }
+        let hash = AuditEntry::compute_hash(
+            AUDIT_SCHEMA_VERSION,
+            self.next_seq,
+            now_ms,
+            &self.prev_hash,
+            audit,
+        );
         let entry = AuditEntry {
             schema_version: AUDIT_SCHEMA_VERSION,
             seq: self.next_seq,
             recorded_at_unix_ms: now_ms,
             audit: audit.clone(),
+            prev_hash: self.prev_hash.clone(),
+            hash: hash.clone(),
         };
         let mut line = serde_json::to_vec(&entry)?;
         line.push(b'\n');
@@ -226,6 +294,7 @@ impl HelperAuditSink for FileAuditSink {
         self.file.flush()?;
         self.file.sync_data()?;
         self.next_seq += 1;
+        self.prev_hash = hash;
         Ok(())
     }
 }
@@ -273,6 +342,8 @@ pub enum HelperError {
     ResponseInvalid,
     #[error("helper socket is not available: {0}")]
     Unavailable(String),
+    #[error("helper sandbox failed: {0}")]
+    Sandbox(#[from] sandbox::SandboxError),
 }
 
 impl HelperError {
@@ -289,6 +360,7 @@ impl HelperError {
             Self::Backend(_) => "helper_backend_failed",
             Self::ResponseInvalid => "helper_response_invalid",
             Self::Unavailable(_) => "helper_socket_unavailable",
+            Self::Sandbox(_) => "helper_sandbox_failed",
         }
     }
 }
@@ -298,11 +370,12 @@ impl HelperError {
 /// long-running daemon supervisor.
 pub struct HelperServer {
     listener: UnixListener,
-    socket_path: PathBuf,
+    socket_path: Option<PathBuf>,
     allowed_uid: u32,
     verifier: GrantVerifier,
     timeout: Duration,
     audit_sink: Option<Box<dyn HelperAuditSink>>,
+    prepare: Option<Box<dyn FnMut() -> Result<sandbox::SandboxReport, HelperError> + Send>>,
 }
 
 impl HelperServer {
@@ -316,24 +389,53 @@ impl HelperServer {
             std::fs::remove_file(&socket_path)?;
         }
         let listener = UnixListener::bind(&socket_path)?;
-        Ok(Self {
+        Ok(Self::from_listener(
+            listener,
+            Some(socket_path),
+            allowed_uid,
+            verifier,
+        ))
+    }
+
+    /// Adopt an already-bound listener (systemd socket activation). The
+    /// caller owns the socket path, so it is not removed on drop.
+    pub fn from_listener(
+        listener: UnixListener,
+        socket_path: Option<PathBuf>,
+        allowed_uid: u32,
+        verifier: GrantVerifier,
+    ) -> Self {
+        Self {
             listener,
             socket_path,
             allowed_uid,
             verifier,
             timeout: Duration::from_millis(DEFAULT_HELPER_TIMEOUT_MS),
             audit_sink: None,
-        })
+            prepare: None,
+        }
     }
 
-    pub fn socket_path(&self) -> &Path {
-        &self.socket_path
+    /// Path of the socket when this server created it.
+    pub fn socket_path(&self) -> Option<&Path> {
+        self.socket_path.as_deref()
     }
 
     /// Persist every handled request's audit summary. A sink error is returned
     /// to the caller instead of being dropped.
     pub fn with_audit_sink(mut self, sink: Box<dyn HelperAuditSink>) -> Self {
         self.audit_sink = Some(sink);
+        self
+    }
+
+    /// Run `prepare` once per connection after the request is validated and
+    /// before grant verification or backend execution. The helper binary uses
+    /// it to install the process sandbox, so even authorization runs confined.
+    pub fn with_prepare_hook(
+        mut self,
+        prepare: Box<dyn FnMut() -> Result<sandbox::SandboxReport, HelperError> + Send>,
+    ) -> Self {
+        self.prepare = Some(prepare);
         self
     }
 
@@ -361,6 +463,9 @@ impl HelperServer {
         let frame = read_frame(&mut stream)?;
         let request: HelperRequest = serde_json::from_slice(&frame)?;
         request.validate()?;
+        if let Some(prepare) = self.prepare.as_mut() {
+            prepare()?;
+        }
 
         let response = match self.authorize_and_execute(&request, backend, now_ms) {
             Ok((result, verification)) => HelperResponse {
@@ -421,7 +526,9 @@ impl HelperServer {
 
 impl Drop for HelperServer {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.socket_path);
+        if let Some(path) = &self.socket_path {
+            let _ = std::fs::remove_file(path);
+        }
     }
 }
 
@@ -680,7 +787,7 @@ mod tests {
                 .expect("bind");
         let mut backend = FakeBackend::new(VerificationOutcome::Verified);
 
-        let socket = server.socket_path().to_path_buf();
+        let socket = server.socket_path().expect("bound socket").to_path_buf();
         let client_request = request.clone();
         let client = std::thread::spawn(move || {
             call_helper(&socket, &client_request, Duration::from_secs(2))
@@ -711,7 +818,7 @@ mod tests {
                 .expect("bind");
         let mut backend = FakeBackend::new(VerificationOutcome::Verified);
 
-        let socket = server.socket_path().to_path_buf();
+        let socket = server.socket_path().expect("bound socket").to_path_buf();
         let client_request = request.clone();
         let client = std::thread::spawn(move || {
             call_helper(&socket, &client_request, Duration::from_secs(2))
@@ -740,7 +847,7 @@ mod tests {
 
         let mut responses = Vec::new();
         for _ in 0..2 {
-            let socket = server.socket_path().to_path_buf();
+            let socket = server.socket_path().expect("bound socket").to_path_buf();
             let client_request = request.clone();
             let client = std::thread::spawn(move || {
                 call_helper(&socket, &client_request, Duration::from_secs(2))
@@ -771,7 +878,7 @@ mod tests {
         .expect("bind");
         let mut backend = FakeBackend::new(VerificationOutcome::Verified);
 
-        let socket = server.socket_path().to_path_buf();
+        let socket = server.socket_path().expect("bound socket").to_path_buf();
         let client =
             std::thread::spawn(move || call_helper(&socket, &request, Duration::from_secs(2)));
         let error = server
@@ -790,7 +897,7 @@ mod tests {
             HelperServer::bind(dir.socket(), current_uid(), GrantVerifier::new(trusted))
                 .expect("bind");
         let mut backend = FakeBackend::new(VerificationOutcome::Verified);
-        let socket = server.socket_path().to_path_buf();
+        let socket = server.socket_path().expect("bound socket").to_path_buf();
         let writer = std::thread::spawn(move || {
             let mut stream = UnixStream::connect(socket).expect("connect");
             stream
@@ -832,7 +939,7 @@ mod tests {
                 .expect("bind");
         let mut backend = FakeBackend::new(VerificationOutcome::NotRequested);
         backend.fail = true;
-        let socket = server.socket_path().to_path_buf();
+        let socket = server.socket_path().expect("bound socket").to_path_buf();
         let client =
             std::thread::spawn(move || call_helper(&socket, &request, Duration::from_secs(2)));
         let audit = server
@@ -861,7 +968,7 @@ mod tests {
 
         let mut responses = Vec::new();
         for _ in 0..2 {
-            let socket = server.socket_path().to_path_buf();
+            let socket = server.socket_path().expect("bound socket").to_path_buf();
             let client_request = request.clone();
             let client = std::thread::spawn(move || {
                 call_helper(&socket, &client_request, Duration::from_secs(2))
@@ -887,6 +994,60 @@ mod tests {
 
         let reopened = FileAuditSink::open(&audit_path).expect("reopen");
         assert_eq!(reopened.record_count(), 2);
+    }
+
+    #[test]
+    fn audit_hash_chain_detects_edits_and_deletions() {
+        let dir = TempDir::new();
+        let audit_path = dir.path.join("chain.jsonl");
+        {
+            let mut sink = FileAuditSink::open(&audit_path).expect("sink");
+            for index in 0..3 {
+                sink.record(
+                    &HelperAudit {
+                        request_id: format!("req-{index}"),
+                        operation_id: "host.cpu.inspect".to_owned(),
+                        status: HelperStatus::Completed,
+                        verification: VerificationOutcome::Verified,
+                        error_code: None,
+                    },
+                    1_000 + index,
+                )
+                .expect("record");
+            }
+        }
+        let original = std::fs::read_to_string(&audit_path).expect("audit");
+        let lines: Vec<&str> = original.lines().collect();
+        assert_eq!(lines.len(), 3);
+        for line in &lines {
+            let entry: serde_json::Value = serde_json::from_str(line).expect("json");
+            assert_eq!(entry["schema_version"], 2);
+            assert_eq!(entry["hash"].as_str().map(str::len), Some(64));
+        }
+        assert!(FileAuditSink::open(&audit_path).is_ok());
+
+        // Editing a stored field breaks the chain.
+        let mut edited: serde_json::Value = serde_json::from_str(lines[1]).expect("json");
+        edited["audit"]["status"] = serde_json::json!("denied");
+        let tampered = format!("{}\n{}\n{}\n", lines[0], edited, lines[2]);
+        std::fs::write(&audit_path, tampered).expect("write");
+        assert_eq!(
+            FileAuditSink::open(&audit_path)
+                .expect_err("tampered")
+                .code(),
+            "helper_invalid_field"
+        );
+
+        // Removing a middle record breaks the sequence and the previous hash.
+        std::fs::write(&audit_path, format!("{}\n{}\n", lines[0], lines[2])).expect("write");
+        assert_eq!(
+            FileAuditSink::open(&audit_path)
+                .expect_err("reordered")
+                .code(),
+            "helper_invalid_field"
+        );
+        std::fs::write(&audit_path, original).expect("restore");
+        assert_eq!(FileAuditSink::open(&audit_path).expect("restored").record_count(), 3);
     }
 
     #[test]
@@ -920,7 +1081,7 @@ mod tests {
                 .expect("bind")
                 .with_audit_sink(Box::new(FailingSink));
         let mut backend = FakeBackend::new(VerificationOutcome::Verified);
-        let socket = server.socket_path().to_path_buf();
+        let socket = server.socket_path().expect("bound socket").to_path_buf();
         let client =
             std::thread::spawn(move || call_helper(&socket, &request, Duration::from_secs(2)));
         let error = server

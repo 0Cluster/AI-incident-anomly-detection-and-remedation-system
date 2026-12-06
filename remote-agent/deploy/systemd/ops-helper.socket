@@ -8,6 +8,8 @@ SocketMode=0660
 SocketUser=root
 SocketGroup=ops-helper
 DirectoryMode=0750
+# The helper binary receives this listener as fd 3 and serves one connection
+# per invocation.
 RemoveOnStop=true
 
 [Install]

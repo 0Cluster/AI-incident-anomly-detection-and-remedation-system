@@ -45,7 +45,7 @@ and Trino were last verified in earlier increments, not in the service increment
 | 4 Flink job | [x] local | `ServiceAnomalyJob` + Kafka source/sink schemas + keyed state/cooldown + detector-state refactor; incident consumer and runtime rule table remain |
 | 5 OTel/Langfuse | [x] local | Python OTLP/HTTP + Langfuse adapters; Java OTLP exporter + traceparent; Rust OTLP exporter + W3C context; bounded Prometheus/OTel/Grafana Compose profiles (YAML-validated, not run here) |
 | 6 OIDC/JWT | [~] local | Rust `agent-authn` + control-API `OidcAuth`; Java operations `OidcAuthenticator` (RS256/ES256, bounded JWKS cache, stale-while-error); local issuer fixture and production IdP/session/CSRF remain |
-| 7 Real helper | [ ] | protocol/mock exists |
+| 7 Real helper | [~] local | `ops-helper` binary with peer UID check, grant verification, bounded `/proc` backend, hash-chained audit, and a real Landlock+seccomp+capability-drop sandbox verified unprivileged (ABI 10); host-root installation and root-level verification remain |
 | 8 Fleet harness | [x] local | `agent-fleet-tests`: 3 in-process agents with separate identities/enrollments/channels, denied-enrollment isolation, aborted-agent unknown-outcome reconciliation, no blind retry; frame-level fault proxy and control-plane restart remain |
 | 9 Frontend | [~] local | allowlisted single-page operator console served by the operations facade (jobs/approvals/audit/operations, no external assets); OIDC login/session/CSRF and richer read APIs remain |
 | 10 Acceptance/docs | [ ] | |
@@ -169,8 +169,10 @@ tests that exist now, not documentation claims.
 - [ ] OTel application telemetry (JVM/Python/HTTP/Rust)
 - [x] Health checks: TCP, plain HTTP, verified HTTPS, DNS with thresholds and
       periodic reporting into the control plane. Database/app probes remain
-- [~] Privileged helper: protocol boundary, peer-UID check, grant verification,
-      audit, mock backend only; no real helper binary or sandbox
+- [x] Privileged helper binary (`ops-helper`) with peer-UID check, grant
+      verification, bounded read-only `/proc` backend, hash-chained audit, and
+      Landlock/seccomp/capability-drop sandbox (verified unprivileged); host-root
+      installation remains external
 - [~] systemd unit templates exist and were syntax-checked; no install package
 
 ## G. Identity, enrollment, and PKI
@@ -271,7 +273,8 @@ tests that exist now, not documentation claims.
 - [x] Redaction in execution core, MCP, workflow traces, telemetry, helper audit
 - [x] Threat model document
 - [x] systemd unit templates for agent/helper/socket (syntax-checked)
-- [!] Real privileged helper and verified host-root privilege separation
+- [~] Real helper implemented and sandbox-tested unprivileged; host-root
+      privilege separation is not verified in this environment
 - [!] Runtime verification of every systemd sandbox setting
 - [!] seccomp/Landlock profile for the helper
 - [ ] Production deployment (containers, TLS provisioning, operator auth)

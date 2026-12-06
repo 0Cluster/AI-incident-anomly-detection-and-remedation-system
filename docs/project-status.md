@@ -307,6 +307,19 @@ collector) and `observability-metrics` (Prometheus + Grafana) profiles with
 memory/CPU caps and 256 MB Prometheus retention. The profiles are YAML-validated
 only; the container images were not run in this environment.
 
+#### Privileged helper
+
+`apps/ops-helper` is a real one-connection-per-process helper (explicit bind or
+systemd fd 3). It checks the peer UID, verifies the signed grant and parameter
+hash, installs a sandbox (capabilities dropped, `no_new_privs`, Landlock
+filesystem restriction, seccomp allowlist), executes one allowlisted read-only
+`/proc` diagnostic with a bounded read, and appends a SHA-256 hash-chained audit
+record. The audit chain detects edits and deletions on reopen. The sandbox was
+exercised as an ordinary user: reads of allowed paths and `/proc` succeed while
+writes, outside reads, `execve`, socket creation, and `fork` are denied
+(Landlock ABI 10). That is not proof of host-root privilege separation, which
+still requires a real installation.
+
 #### Fleet harness
 
 `agent-fleet-tests` runs several real `AgentRunner` tasks against one

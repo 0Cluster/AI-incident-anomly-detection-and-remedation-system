@@ -1,0 +1,16 @@
+[package]
+name = "ops-helper"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "Socket-activated privileged helper with peer checks, grant verification, sandboxing, and hash-chained audit"
+
+[dependencies]
+agent-authorization.workspace = true
+agent-helper.workspace = true
+agent-protocol.workspace = true
+libc.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
