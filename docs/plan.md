@@ -99,8 +99,10 @@ tests that exist now, not documentation claims.
       incident creation, correlation/trend/seasonality, and a runtime rule table
       remain
 - [ ] Runtime-configurable rules with a durable rule table
-- [ ] Dedup scope documentation and evaluation dataset
-- [ ] High-cardinality label policy and retention
+- [x] Dedup scope documented (`docs/detection-dedup.md`) with a labelled
+      evaluation dataset and a regression test reporting precision/recall
+- [ ] High-cardinality label policy and retention (dedup scope is documented;
+      tenant/host are absent from the identity by contract)
 
 ## C. Incident management (Java)
 

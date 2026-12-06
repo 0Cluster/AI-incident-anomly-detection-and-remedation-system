@@ -410,6 +410,15 @@ failure, and backs off exponentially within bounds. It does not speak ACME or
 EST and does not install the certificate; a renewal takes effect on the next
 reconnect.
 
+#### Detection dedup and evaluation
+
+Alert identity is a pure function of rule, source, event type, and exact
+event-time window, so retries and replays deduplicate. Tenant and host are
+deliberately not part of it because the event contract does not carry them;
+`docs/detection-dedup.md` records that limitation. A hand-labelled 12-case
+dataset drives a regression test that reports per-rule precision/recall
+(currently 7 tp, 0 fp, 0 fn).
+
 #### Additional-evidence policy effect
 
 The Rust authorizer now models a fourth policy effect,

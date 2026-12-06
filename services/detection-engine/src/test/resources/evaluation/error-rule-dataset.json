@@ -1,0 +1,21 @@
+{
+  "schema_version": 1,
+  "description": "Hand-labelled (totalCount, errorCount) windows for the deterministic ERROR_RATIO and ERROR_RATE rules. Labels follow the documented thresholds: ratio strictly greater than 0.15, five-minute average at least 50 errors/min. This is a small regression set, not a statistical benchmark.",
+  "window_minutes": 5.0,
+  "error_ratio_threshold": 0.15,
+  "errors_per_minute_threshold": 50.0,
+  "cases": [
+    {"id": "healthy-quiet", "total": 1000, "errors": 10, "expected": []},
+    {"id": "healthy-busy", "total": 100000, "errors": 100, "expected": []},
+    {"id": "ratio-boundary-exact", "total": 1000, "errors": 150, "expected": []},
+    {"id": "ratio-just-over", "total": 1000, "errors": 151, "expected": ["ERROR_RATIO"]},
+    {"id": "rate-boundary-just-below", "total": 100000, "errors": 249, "expected": []},
+    {"id": "rate-boundary-exact", "total": 100000, "errors": 250, "expected": ["ERROR_RATE"]},
+    {"id": "rate-only-low-ratio", "total": 10000, "errors": 250, "expected": ["ERROR_RATE"]},
+    {"id": "ratio-only-low-rate", "total": 100, "errors": 20, "expected": ["ERROR_RATIO"]},
+    {"id": "both-rules", "total": 1000, "errors": 300, "expected": ["ERROR_RATIO", "ERROR_RATE"]},
+    {"id": "all-errors-small", "total": 50, "errors": 50, "expected": ["ERROR_RATIO"]},
+    {"id": "no-traffic", "total": 0, "errors": 0, "expected": []},
+    {"id": "errors-without-traffic", "total": 0, "errors": 5, "expected": []}
+  ]
+}
