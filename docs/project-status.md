@@ -305,9 +305,11 @@ The Rust control API can authenticate callers with OIDC/JWT bearer tokens via
 leeway, a TTL JWKS cache with key-id rotation, a minimum refresh interval, and an
 explicit fail-closed (default) or stale-while-error policy. Tokens, keys, and
 config secrets are redacted from `Debug`. The hashed static-token `ApiAuth`
-remains available. The Java operations facade still uses its header test seam;
-a production identity provider, Java OIDC filter, and token revocation are not
-implemented.
+remains available. The Java operations facade has an equivalent `OidcAuthenticator`
+(RS256/ES256, bounded JWKS cache, fail-closed default) and derives tenant and
+operator identity from verified claims when `OPS_OIDC_ISSUER` is configured;
+otherwise its header test seam remains. A local issuer fixture, sessions/CSRF, a
+production identity provider, and token revocation are not implemented.
 
 #### Service observability foundation
 

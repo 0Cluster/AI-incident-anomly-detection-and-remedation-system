@@ -27,10 +27,16 @@ public final class OpsHttpApi {
     private static final int MAX_BODY_BYTES = 64 * 1024;
     private final ObjectMapper mapper;
     private final OpsService service;
+    private final OidcAuthenticator oidc;
 
     public OpsHttpApi(ObjectMapper mapper, OpsService service) {
+        this(mapper, service, null);
+    }
+
+    public OpsHttpApi(ObjectMapper mapper, OpsService service, OidcAuthenticator oidc) {
         this.mapper = mapper;
         this.service = service;
+        this.oidc = oidc;
     }
 
     public HttpServer createServer(int port) throws IOException {
@@ -44,10 +50,25 @@ public final class OpsHttpApi {
         try {
             String path = exchange.getRequestURI().getPath();
             String method = exchange.getRequestMethod();
-            String tenant = exchange.getRequestHeaders().getFirst("X-Tenant-Id");
-            if (tenant == null || tenant.isBlank()) {
-                fail(exchange, 400, "tenant_header_required");
-                return;
+            String tenant;
+            String operator = null;
+            if (oidc != null) {
+                try {
+                    OidcAuthenticator.Principal principal = oidc.authenticate(
+                            exchange.getRequestHeaders().getFirst("Authorization"));
+                    tenant = principal.tenantId();
+                    operator = principal.subject();
+                } catch (OidcAuthenticator.OidcException error) {
+                    fail(exchange, 401, error.code());
+                    return;
+                }
+            } else {
+                tenant = exchange.getRequestHeaders().getFirst("X-Tenant-Id");
+                operator = exchange.getRequestHeaders().getFirst("X-Operator-Id");
+                if (tenant == null || tenant.isBlank()) {
+                    fail(exchange, 400, "tenant_header_required");
+                    return;
+                }
             }
             switch (path) {
                 case "/api/v1/operations" -> {
@@ -80,7 +101,7 @@ public final class OpsHttpApi {
                     requireMethod(exchange, method, "GET");
                     send(exchange, 200, mapper.writeValueAsBytes(Map.of("events", service.audit(tenant))));
                 }
-                default -> routeById(exchange, path, method, tenant);
+                default -> routeById(exchange, path, method, tenant, operator);
             }
         } catch (IllegalArgumentException error) {
             fail(exchange, 400, error.getMessage());
@@ -95,7 +116,9 @@ public final class OpsHttpApi {
         }
     }
 
-    private void routeById(HttpExchange exchange, String path, String method, String tenant) throws IOException {
+    private void routeById(
+            HttpExchange exchange, String path, String method, String tenant, String operator)
+            throws IOException {
         String[] parts = path.split("/");
         if (parts.length < 5 || !parts[3].equals("jobs") && !parts[3].equals("approvals")) {
             fail(exchange, 404, "not_found");
@@ -111,7 +134,7 @@ public final class OpsHttpApi {
                 return;
             }
             if (action && method.equals("POST") && (parts[5].equals("approve") || parts[5].equals("reject"))) {
-                decideApproval(exchange, tenant, id, parts[5].equals("approve"));
+                decideApproval(exchange, tenant, operator, id, parts[5].equals("approve"));
                 return;
             }
             requireMethod(exchange, method, "GET");
@@ -126,7 +149,7 @@ public final class OpsHttpApi {
         }
         if (action && method.equals("POST")
                 && (parts[5].equals("approve") || parts[5].equals("reject"))) {
-            decideApproval(exchange, tenant, id, parts[5].equals("approve"));
+            decideApproval(exchange, tenant, operator, id, parts[5].equals("approve"));
             return;
         }
         if (action && parts[5].equals("cancel")) {
@@ -161,8 +184,9 @@ public final class OpsHttpApi {
                 "job", job, "request_digest", service.digestFor(tenant, job.jobId()))));
     }
 
-    private void decideApproval(HttpExchange exchange, String tenant, String id, boolean approved) throws IOException {
-        String operator = exchange.getRequestHeaders().getFirst("X-Operator-Id");
+    private void decideApproval(
+            HttpExchange exchange, String tenant, String operator, String id, boolean approved)
+            throws IOException {
         if (operator == null || operator.isBlank()) {
             fail(exchange, 400, "operator_header_required");
             return;

@@ -19,7 +19,8 @@ public final class OpsApp {
         ObjectMapper mapper = new ObjectMapper().registerModule(new JavaTimeModule())
                 .setPropertyNamingStrategy(PropertyNamingStrategies.SNAKE_CASE);
         OpsService service = new OpsService(mapper, repository());
-        HttpServer server = new OpsHttpApi(mapper, service).createServer(port);
+        OidcAuthenticator oidc = OidcAuthenticator.fromEnvironment(mapper).orElse(null);
+        HttpServer server = new OpsHttpApi(mapper, service, oidc).createServer(port);
         server.start();
         System.out.println("operations-service listening on 127.0.0.1:" + port);
     }
