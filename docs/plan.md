@@ -220,7 +220,9 @@ tests that exist now, not documentation claims.
 - [ ] Full structured decision contract (decision ID, restrictions, window)
 - [ ] `REQUIRE_ADDITIONAL_EVIDENCE` in Rust policy/API
 - [ ] Multi-party approval and durable immutable approval history in MySQL
-- [ ] Approval revocation before execution; OPA integration
+- [~] Approval revocation before execution is implemented in the operations
+      facade (job cancelled, grant cleared, immutable audit); OPA integration
+      remains
 - [ ] Grant `grant_id`/`resource_scope`; playbook hash in grant
 - [ ] KMS/HSM signing-key custody and rotation
 
@@ -253,7 +255,8 @@ tests that exist now, not documentation claims.
 
 ## K. Database and APIs
 
-- [x] Flyway V1–V3: events, incidents, incident audit, operations
+- [x] Flyway V1–V5: events, incidents, incident audit, operations, service
+      observability, approval revocation
 - [x] JDBC repository, one transaction per mutation, unique intent key
 - [~] REST facade: `/api/v1/operations`, `/jobs`, `/approvals`, `/policies`,
       `/playbooks`, `/audit` (in-memory + JDBC variants)

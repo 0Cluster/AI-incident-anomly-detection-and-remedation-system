@@ -87,6 +87,13 @@ public final class InMemoryOperationsRepository implements OperationsRepository 
     }
 
     @Override
+    public synchronized void revokeApproval(Approval approval, Job job, List<AuditEvent> events) {
+        approvals.put(approval.approvalId(), approval);
+        jobs.put(job.jobId(), job);
+        audit.addAll(events);
+    }
+
+    @Override
     public synchronized void updateJob(Job job, List<AuditEvent> events) {
         jobs.put(job.jobId(), job);
         audit.addAll(events);

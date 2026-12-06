@@ -125,7 +125,8 @@ public final class JdbcOperationsRepository implements OperationsRepository {
         return query(connection -> {
             try (PreparedStatement statement = connection.prepareStatement(
                     "SELECT a.approval_id, a.job_id, a.proposal_digest, a.approver, a.approved, "
-                            + "a.reason, a.decided_at FROM operation_approvals a "
+                            + "a.reason, a.decided_at, a.revoked_at, a.revoked_by, "
+                            + "a.revocation_reason FROM operation_approvals a "
                             + "JOIN operation_jobs j ON j.job_id = a.job_id "
                             + "WHERE j.tenant_id = ? AND a.approval_id = ?")) {
                 statement.setString(1, tenantId);
@@ -143,7 +144,8 @@ public final class JdbcOperationsRepository implements OperationsRepository {
             List<Approval> result = new ArrayList<>();
             try (PreparedStatement statement = connection.prepareStatement(
                     "SELECT a.approval_id, a.job_id, a.proposal_digest, a.approver, a.approved, "
-                            + "a.reason, a.decided_at FROM operation_approvals a "
+                            + "a.reason, a.decided_at, a.revoked_at, a.revoked_by, "
+                            + "a.revocation_reason FROM operation_approvals a "
                             + "JOIN operation_jobs j ON j.job_id = a.job_id "
                             + "WHERE j.tenant_id = ? ORDER BY a.decided_at")) {
                 statement.setString(1, tenantId);
@@ -253,6 +255,24 @@ public final class JdbcOperationsRepository implements OperationsRepository {
                                 "grant_id", job.grantId() == null ? "" : job.grantId()),
                         approval.decidedAt());
             }
+            insertAudit(connection, events);
+            return null;
+        });
+    }
+
+    @Override
+    public void revokeApproval(Approval approval, Job job, List<AuditEvent> events) {
+        execute(connection -> {
+            try (PreparedStatement statement = connection.prepareStatement(
+                    "UPDATE operation_approvals SET revoked_at = ?, revoked_by = ?, "
+                            + "revocation_reason = ? WHERE approval_id = ? AND revoked_at IS NULL")) {
+                statement.setTimestamp(1, Timestamp.from(approval.revokedAt()));
+                statement.setString(2, approval.revokedBy());
+                statement.setString(3, approval.revocationReason());
+                statement.setString(4, approval.approvalId());
+                statement.executeUpdate();
+            }
+            updateJobRow(connection, job);
             insertAudit(connection, events);
             return null;
         });
@@ -374,9 +394,13 @@ public final class JdbcOperationsRepository implements OperationsRepository {
     }
 
     private static Approval approval(ResultSet rows) throws SQLException {
+        Timestamp revokedAt = rows.getTimestamp(8);
         return new Approval(
                 rows.getString(1), rows.getString(2), rows.getString(3), rows.getString(4),
-                rows.getBoolean(5), rows.getString(6), rows.getTimestamp(7).toInstant());
+                rows.getBoolean(5), rows.getString(6), rows.getTimestamp(7).toInstant(),
+                revokedAt == null ? null : revokedAt.toInstant(),
+                rows.getString(9),
+                rows.getString(10));
     }
 
     private interface Tx<T> {

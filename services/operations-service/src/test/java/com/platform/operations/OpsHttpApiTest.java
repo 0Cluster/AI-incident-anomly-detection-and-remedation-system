@@ -157,6 +157,72 @@ class OpsHttpApiTest {
     }
 
     @Test
+    void an_approved_job_can_be_revoked_before_execution() throws Exception {
+        HttpResponse<String> submitted = request("POST", "/jobs", "tenant-a", null,
+                jobBody("service.restart", "9", "agent-ai"));
+        JsonNode body = mapper.readTree(submitted.body());
+        String jobId = body.path("job").path("job_id").asText();
+        String digest = body.path("request_digest").asText();
+
+        HttpResponse<String> approved = request("POST", "/jobs/" + jobId + "/approve",
+                "tenant-a", "operator-1",
+                mapper.writeValueAsString(Map.of(
+                        "approved", true, "reason", "verified", "expected_digest", digest)));
+        assertThat(approved.statusCode()).isEqualTo(200);
+        JsonNode approvedBody = mapper.readTree(approved.body());
+        String approvalId = approvedBody.path("approval_id").asText();
+        assertThat(approvedBody.path("grant_id").asText()).startsWith("grant-");
+
+        // The proposer cannot revoke its own proposal's approval.
+        assertThat(request("POST", "/approvals/" + approvalId + "/revoke", "tenant-a",
+                "agent-ai", "{\"reason\":\"self\"}").statusCode()).isEqualTo(400);
+        // Another tenant cannot see it.
+        assertThat(request("POST", "/approvals/" + approvalId + "/revoke", "tenant-b",
+                "operator-2", "{\"reason\":\"x\"}").statusCode()).isEqualTo(404);
+
+        HttpResponse<String> revoked = request("POST", "/approvals/" + approvalId + "/revoke",
+                "tenant-a", "operator-2", "{\"reason\":\"incident closed\"}");
+        assertThat(revoked.statusCode()).isEqualTo(200);
+        JsonNode revokedBody = mapper.readTree(revoked.body());
+        assertThat(revokedBody.path("state").asText()).isEqualTo("CANCELLED");
+        assertThat(revokedBody.path("grant_id").isNull()).isTrue();
+        Model.Approval stored = service.approval("tenant-a", approvalId);
+        assertThat(stored.revoked()).isTrue();
+        assertThat(stored.revokedBy()).isEqualTo("operator-2");
+        assertThat(stored.revocationReason()).isEqualTo("incident closed");
+        assertThat(service.audit("tenant-a"))
+                .extracting(Model.AuditEvent::type)
+                .contains("approval_revoked", "job_cancelled");
+
+        // Idempotent second revocation.
+        assertThat(request("POST", "/approvals/" + approvalId + "/revoke", "tenant-a",
+                "operator-2", "{\"reason\":\"again\"}").statusCode()).isEqualTo(200);
+
+        // A rejected decision cannot be revoked.
+        // The proposer is not part of the intent digest, so vary the playbook
+        // version to avoid idempotent-intent reuse of the first job.
+        HttpResponse<String> second = request("POST", "/jobs", "tenant-a", null,
+                jobBody("service.restart", "10", "agent-ai")
+                        .replace("\"playbook_version\":3", "\"playbook_version\":4"));
+        JsonNode secondBody = mapper.readTree(second.body());
+        String secondJob = secondBody.path("job").path("job_id").asText();
+        String secondDigest = secondBody.path("request_digest").asText();
+        // The path decides approve vs reject; the body only carries the digest.
+        HttpResponse<String> rejected = request("POST", "/jobs/" + secondJob + "/reject",
+                "tenant-a", "operator-1",
+                mapper.writeValueAsString(Map.of(
+                        "approved", false, "reason", "no",
+                        "expected_digest", secondDigest)));
+        assertThat(rejected.statusCode()).as(rejected.body()).isEqualTo(200);
+        JsonNode rejectedBody = mapper.readTree(rejected.body());
+        assertThat(rejectedBody.path("state").asText()).isEqualTo("DENIED");
+        String rejectedId = rejectedBody.path("approval_id").asText();
+        assertThat(rejectedId).startsWith("appr-").isNotEqualTo(approvalId);
+        assertThat(request("POST", "/approvals/" + rejectedId + "/revoke", "tenant-a",
+                "operator-2", "{\"reason\":\"x\"}").statusCode()).isEqualTo(409);
+    }
+
+    @Test
     void high_risk_operations_are_denied_without_creating_a_job() throws Exception {
         HttpResponse<String> denied = request("POST", "/jobs", "tenant-a", null,
                 jobBody("config.apply", "1", "agent-ai"));

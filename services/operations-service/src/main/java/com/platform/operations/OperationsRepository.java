@@ -36,6 +36,9 @@ public interface OperationsRepository {
     /** Persist an approval decision and the resulting job state atomically. */
     void decideApproval(Approval approval, Job job, List<AuditEvent> events);
 
+    /** Revoke an approved approval, cancel its job, and audit atomically. */
+    void revokeApproval(Approval approval, Job job, List<AuditEvent> events);
+
     /** Persist a job state change and its audit events atomically. */
     void updateJob(Job job, List<AuditEvent> events);
 

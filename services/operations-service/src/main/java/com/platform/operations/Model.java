@@ -38,7 +38,31 @@ public final class Model {
             String approver,
             boolean approved,
             String reason,
-            Instant decidedAt) {}
+            Instant decidedAt,
+            Instant revokedAt,
+            String revokedBy,
+            String revocationReason) {
+        public Approval {
+            if (revokedAt != null) {
+                if (!approved) {
+                    throw new IllegalArgumentException("a rejection cannot be revoked");
+                }
+                if (revokedBy == null || revokedBy.isBlank()) {
+                    throw new IllegalArgumentException("revoked_by is required");
+                }
+            }
+        }
+
+        public boolean revoked() {
+            return revokedAt != null;
+        }
+
+        /** Decision-only view used where revocation is irrelevant. */
+        public Approval decided() {
+            return new Approval(approvalId, jobId, digest, approver, approved, reason,
+                    decidedAt, null, null, null);
+        }
+    }
 
     public record PolicyDecision(
             String decisionId, String effect, String riskClass, String policyVersion, String reasonCode) {}

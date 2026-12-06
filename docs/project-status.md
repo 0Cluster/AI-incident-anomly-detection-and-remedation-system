@@ -410,6 +410,16 @@ failure, and backs off exponentially within bounds. It does not speak ACME or
 EST and does not install the certificate; a renewal takes effect on the next
 reconnect.
 
+#### Approval revocation
+
+An approved approval can be revoked before execution through
+`POST /api/v1/approvals/{id}/revoke` (operator header or verified session). The
+job is cancelled, its grant reference cleared, and the who/when/why recorded in
+the immutable audit trail and on the approval row (V5). Revocation is idempotent
+and refused for rejected approvals, terminal jobs, or by the proposer. It cannot
+recall a grant already delivered to an agent; that remains a transport-level
+concern.
+
 #### Operations read API limits
 
 The operations facade paginates `jobs`, `approvals`, and `audit` with a

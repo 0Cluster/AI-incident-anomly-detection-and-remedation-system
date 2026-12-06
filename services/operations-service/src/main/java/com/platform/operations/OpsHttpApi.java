@@ -288,6 +288,16 @@ public final class OpsHttpApi {
                 decideApproval(exchange, tenant, operator, id, parts[5].equals("approve"));
                 return;
             }
+            if (action && method.equals("POST") && parts[5].equals("revoke")) {
+                if (operator == null || operator.isBlank()) {
+                    fail(exchange, 400, "operator_header_required");
+                    return;
+                }
+                JsonNode body = readBody(exchange);
+                send(exchange, 200, mapper.writeValueAsBytes(service.revokeApproval(
+                        tenant, id, operator, body.path("reason").asText("operator revocation"))));
+                return;
+            }
             requireMethod(exchange, method, "GET");
             send(exchange, 200, mapper.writeValueAsBytes(approval));
             return;

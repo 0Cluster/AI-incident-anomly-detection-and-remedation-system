@@ -117,15 +117,15 @@ async function loadApprovals() {
     cell(row, shortId(approval.approval_id)).title = approval.approval_id;
     cell(row, shortId(approval.job_id)).title = approval.job_id;
     cell(row, approval.approver);
-    cell(row, approval.approved ? "approved" : "rejected");
+    cell(row, approval.revoked_at ? "revoked" : approval.approved ? "approved" : "rejected");
     cell(row, shortId(approval.digest)).title = approval.digest;
     const actions = cell(row, "");
-    if (approval.approved === false) {
-      // Already decided; nothing to do.
+    if (approval.revoked_at) {
+      // Revocation is terminal for this approval.
+    } else if (approval.approved === false) {
+      // Already rejected; nothing to do.
     } else {
-      actions.appendChild(button("Approve", "", () => decide(approval, true)));
-      actions.appendChild(document.createTextNode(" "));
-      actions.appendChild(button("Reject", "danger", () => decide(approval, false)));
+      actions.appendChild(button("Revoke", "danger", () => revoke(approval)));
     }
     body.appendChild(row);
   }
@@ -145,6 +145,20 @@ async function decide(approval, approved) {
     await refresh();
   } catch (error) {
     window.alert("Decision failed: " + error.message);
+  }
+}
+
+async function revoke(approval) {
+  const reason = window.prompt("Revocation reason", "operator revocation");
+  if (reason === null) return;
+  try {
+    await api(
+      "/approvals/" + encodeURIComponent(approval.approval_id) + "/revoke",
+      { method: "POST", body: { reason } }
+    );
+    await refresh();
+  } catch (error) {
+    window.alert("Revoke failed: " + error.message);
   }
 }
 

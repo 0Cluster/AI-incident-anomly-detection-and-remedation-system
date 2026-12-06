@@ -151,7 +151,8 @@ public final class OpsService {
                 approvalId, grantId, job.createdAt());
         Approval approval = new Approval(
                 approvalId, jobId, request.expectedDigest(), approver, request.approved(),
-                request.reason() == null ? "" : request.reason(), Instant.now());
+                request.reason() == null ? "" : request.reason(), Instant.now(),
+                null, null, null);
         List<PendingAudit> pending = new ArrayList<>();
         pending.add(new PendingAudit(
                 "approval_decision", jobId, (request.approved() ? "approved" : "rejected") + ":" + approver));
@@ -160,6 +161,53 @@ public final class OpsService {
         }
         repository.decideApproval(approval, updated, auditEvents(tenantId, jobId, pending));
         return updated;
+    }
+
+    /**
+     * Revoke an approved approval before execution. The job is cancelled and
+     * its grant reference cleared; the immutable audit trail records who and
+     * why. Revoking twice is idempotent. A rejected approval, a terminal job,
+     * or a revocation by the proposer is refused.
+     */
+    public synchronized Job revokeApproval(
+            String tenantId, String approvalId, String operator, String reason) {
+        requireText(operator, "operator");
+        Approval approval = repository.approval(tenantId, approvalId);
+        if (approval == null) {
+            throw new IllegalArgumentException("approval_not_found");
+        }
+        Job job = repository.job(tenantId, approval.jobId());
+        if (job == null) {
+            throw new IllegalArgumentException("job_not_found");
+        }
+        if (approval.revoked()) {
+            return job;
+        }
+        if (!approval.approved()) {
+            throw new IllegalStateException("approval_not_revocable");
+        }
+        if (job.state().equals("SUCCEEDED") || job.state().equals("FAILED")
+                || job.state().equals("CANCELLED")) {
+            throw new IllegalStateException("terminal_job");
+        }
+        if (operator.equals(job.request().proposer())) {
+            throw new IllegalArgumentException("separation_of_duties");
+        }
+        Instant now = Instant.now();
+        Approval revoked = new Approval(
+                approval.approvalId(), approval.jobId(), approval.digest(), approval.approver(),
+                approval.approved(), approval.reason(), approval.decidedAt(), now, operator,
+                reason == null ? "" : reason);
+        Job cancelled = new Job(
+                job.jobId(), job.request(), "CANCELLED", job.policyVersion(), job.decisionId(),
+                job.approvalId(), null, job.createdAt());
+        repository.revokeApproval(
+                revoked,
+                cancelled,
+                auditEvents(tenantId, job.jobId(), List.of(
+                        new PendingAudit("approval_revoked", job.jobId(), operator),
+                        new PendingAudit("job_cancelled", job.jobId(), "approval_revoked"))));
+        return cancelled;
     }
 
     public synchronized Job cancel(String tenantId, String jobId, String reason) {
