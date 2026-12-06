@@ -266,6 +266,13 @@ class ResilientIncidentWriterTest {
         }
 
         @Override
+        public Incident createIfAbsent(
+                String incidentId, String serviceName, String status, String title) {
+            calls.incrementAndGet();
+            return behavior.get();
+        }
+
+        @Override
         public EpochRegistrationResult registerEpoch(String incidentId, long newEpoch) {
             calls.incrementAndGet();
             return EpochRegistrationResult.REGISTERED;

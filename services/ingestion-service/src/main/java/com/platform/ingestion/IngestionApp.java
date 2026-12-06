@@ -6,6 +6,10 @@ import com.platform.ingestion.config.IngestionConfig;
 import com.platform.ingestion.config.JsonSupport;
 import com.platform.ingestion.config.KafkaConfig;
 import com.platform.ingestion.config.KafkaConsumerConfig;
+import com.platform.ingestion.anomaly.AnomalyConsumer;
+import com.platform.ingestion.anomaly.AnomalyIncidentConfig;
+import com.platform.ingestion.anomaly.AnomalyIncidentProcessor;
+import com.platform.ingestion.anomaly.KafkaLifecyclePublisher;
 import com.platform.ingestion.incident.InMemoryIncidentStore;
 import com.platform.ingestion.incident.JdbcIncidentStore;
 import com.platform.ingestion.worker.LoggingEventProcessor;
@@ -54,6 +58,26 @@ public final class IngestionApp {
             return;
         }
 
+        AnomalyConsumer anomalyConsumer = null;
+        KafkaLifecyclePublisher lifecyclePublisher = null;
+        if (kafkaConfig.enabled() && resources.database() != null) {
+            AnomalyIncidentConfig anomalyConfig =
+                    AnomalyIncidentConfig.fromEnvironment(kafkaConfig.bootstrapServers());
+            if (anomalyConfig.enabled()) {
+                lifecyclePublisher = new KafkaLifecyclePublisher(
+                        anomalyConfig.bootstrapServers(),
+                        anomalyConfig.updatesTopic(),
+                        mapper,
+                        5_000);
+                AnomalyIncidentProcessor anomalyProcessor = new AnomalyIncidentProcessor(
+                        resources.database().incidentWriter(), lifecyclePublisher);
+                anomalyConsumer = new AnomalyConsumer(anomalyConfig, anomalyProcessor, mapper);
+                anomalyConsumer.start();
+                LOG.info("anomaly incident consumer started: topic={} group={}",
+                        anomalyConfig.anomalyTopic(), anomalyConfig.groupId());
+            }
+        }
+
         IngestionRuntime runtime = new IngestionRuntime(
                 config, resources.eventProcessor(), resources.rateLimiter(), resources,
                 resources.incidentCircuitBreakerSnapshotSupplier(),
@@ -71,6 +95,13 @@ public final class IngestionApp {
             LOG.error("ingestion service terminated with an error", ex);
             runtime.shutdown();
             System.exit(1);
+        } finally {
+            if (anomalyConsumer != null) {
+                anomalyConsumer.close();
+            }
+            if (lifecyclePublisher != null) {
+                lifecyclePublisher.close();
+            }
         }
     }
 }

@@ -18,6 +18,12 @@ public interface IncidentWriter {
     Incident create(String incidentId, String serviceName, String status, String title);
 
     /**
+     * Idempotent create for replaying consumers: returns the existing row
+     * instead of failing on a duplicate incident id.
+     */
+    Incident createIfAbsent(String incidentId, String serviceName, String status, String title);
+
+    /**
      * Registers a newer ownership epoch. Returns {@link EpochRegistrationResult#IDEMPOTENT}
      * when the same epoch is registered again. Throws
      * {@link StaleEpochException} for a lower epoch and

@@ -50,6 +50,16 @@ public final class JdbcIncidentWriter implements IncidentWriter {
     }
 
     @Override
+    public Incident createIfAbsent(
+            String incidentId, String serviceName, String status, String title) {
+        try {
+            return repository.createIfAbsent(incidentId, serviceName, status, title);
+        } catch (SQLException ex) {
+            throw persistenceFailure("create", ex);
+        }
+    }
+
+    @Override
     public EpochRegistrationResult registerEpoch(String incidentId, long newEpoch) {
         JdbcIncidentRepository.requireText(incidentId, "incidentId", 128);
         if (newEpoch < 0) {

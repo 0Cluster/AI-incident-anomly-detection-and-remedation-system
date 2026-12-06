@@ -26,6 +26,13 @@ public final class ResilientIncidentWriter implements IncidentWriter {
     }
 
     @Override
+    public Incident createIfAbsent(
+            String incidentId, String serviceName, String status, String title) {
+        return circuitBreaker.execute(
+                () -> delegate.createIfAbsent(incidentId, serviceName, status, title));
+    }
+
+    @Override
     public EpochRegistrationResult registerEpoch(String incidentId, long newEpoch) {
         return circuitBreaker.execute(
                 () -> delegate.registerEpoch(incidentId, newEpoch));

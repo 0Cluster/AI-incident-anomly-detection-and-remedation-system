@@ -40,6 +40,21 @@ public final class JdbcIncidentRepository {
      */
     Incident create(String incidentId, String serviceName, String status, String title)
             throws SQLException {
+        return insert(incidentId, serviceName, status, title, false);
+    }
+
+    /**
+     * Insert or return the existing row. Used by idempotent consumers where a
+     * replay must not fail or create a duplicate.
+     */
+    Incident createIfAbsent(String incidentId, String serviceName, String status, String title)
+            throws SQLException {
+        return insert(incidentId, serviceName, status, title, true);
+    }
+
+    private Incident insert(
+            String incidentId, String serviceName, String status, String title, boolean tolerate)
+            throws SQLException {
         requireText(incidentId, "incidentId", 128);
         requireText(serviceName, "serviceName", 128);
         requireText(status, "status", 32);
@@ -48,7 +63,8 @@ public final class JdbcIncidentRepository {
                 INSERT INTO incidents(incident_id, service_name, status, title, version, epoch,
                                       created_at, updated_at)
                 VALUES (?, ?, ?, ?, 0, 0, UTC_TIMESTAMP(6), UTC_TIMESTAMP(6))
-                """;
+                """
+                + (tolerate ? " ON DUPLICATE KEY UPDATE incident_id = incident_id" : "");
         try (Connection connection = dataSource.getConnection();
              PreparedStatement statement = connection.prepareStatement(sql)) {
             statement.setString(1, incidentId);

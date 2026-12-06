@@ -46,7 +46,7 @@ and Trino were last verified in earlier increments, not in the service increment
 | 1 Key custody | [x] local | `agent-keycustody` (file/memory/mock-PKCS#11), custody-backed `GrantIssuer` |
 | 2 Certificate lifecycle | [~] local | client CRL cache, renewal scheduler, ACME and EST clients, OCSP client with local responder fixture, `GetRevocationList` RPC, HTTPS CRL fetcher, CRL-enforcing rustls verifier, and a bounded CRL distribution endpoint; a live CA/EST server and live certificate installation remain |
 | 3 Service data plane | [~] local | full Rust data plane, bounded Prometheus exposition, MySQL V4 metadata, metadata REST routes and retention, Rust MCP stdio bridge, Python AI bridge, and a live two-service acceptance fixture (container + user unit: discovery, metrics, health transitions, restart detection); incident/AI/diagnostic steps remain fixture-backed |
-| 4 Flink job | [~] local | `ServiceAnomalyJob` + Kafka source/sink schemas + keyed state/cooldown + detector-state refactor; incident consumer and runtime rule table remain |
+| 4 Flink job | [~] local | `ServiceAnomalyJob` + Kafka source/sink schemas + keyed state/cooldown + detector-state refactor + Java anomaly-to-incident consumer with DLQ; the agent metric producer and runtime rule table remain |
 | 5 OTel/Langfuse | [~] local | Python OTLP/HTTP + Langfuse adapters; Java OTLP exporter + traceparent; Rust OTLP exporter + W3C context; bounded Prometheus/OTel/Grafana Compose profiles (YAML-validated, not run here) |
 | 6 OIDC/JWT | [~] local | Rust `agent-authn` + `OidcAuth`; Java `OidcAuthenticator`; browser login with PKCE, bounded sessions, and CSRF; a production IdP and refresh/revocation remain |
 | 7 Real helper | [~] local | `ops-helper` binary with peer UID check, grant verification, bounded `/proc` backend, hash-chained audit, and a real Landlock+seccomp+capability-drop sandbox verified unprivileged (ABI 10); host-root installation and root-level verification remain |
@@ -98,8 +98,12 @@ tests that exist now, not documentation claims.
       series state, evidence-carrying `ServiceAnomaly` in `detection-engine`
 - [x] Service anomaly job: bounded Kafka metrics source, keyed detector state
       with TTL and cooldown, `services.anomalies.v1` sink, local Flink test and
-      a recorded-metrics deterministic replay fixture; incident creation,
-      correlation/trend/seasonality, and a runtime rule table remain
+      a recorded-metrics deterministic replay fixture
+- [x] Anomaly-to-incident consumer in Java: bounded parsing/identity checks,
+      deterministic incident identity, idempotent MySQL creation, lifecycle
+      events, bounded retry, DLQ, and explicit commits
+- [ ] Metric producer from the agent to `services.metrics.v1`; correlation,
+      trend/seasonality, and a runtime rule table
 - [ ] Runtime-configurable rules with a durable rule table
 - [x] Dedup scope documented (`docs/detection-dedup.md`) with a labelled
       evaluation dataset and a regression test reporting precision/recall
@@ -475,10 +479,14 @@ reordered only where the dependency column allows it.
   median/MAD detector with 24 h TTL and cooldown, `services.anomalies.v1`
   sink, deterministic recorded-metrics replay test, dedup documentation, and a
   labelled evaluation dataset.
-- Remaining: Kafka → `services.metrics.v1` producer verification/contract,
-  anomaly → incident Java consumer (idempotent, retry/DLQ, lifecycle updates),
+- Implemented since: Java `services.anomalies.v1` consumer with bounded
+  validation, deterministic anomaly/incident identity, idempotent MySQL
+  incident creation, at-least-once `incidents.updated.v1` lifecycle events,
+  bounded retry, DLQ handoff, and explicit offset commits.
+- Remaining: Kafka producer from the Rust agent to `services.metrics.v1`
+  (the agent currently reports metrics over gRPC to the control store only),
   runtime-persisted rules, cross-metric correlation, trend/seasonality, and
-  replay/restart-from-checkpoint tests.
+  Flink restart-from-checkpoint tests.
 
 ## Batch 5 — OTel and Langfuse exporters (§6)
 

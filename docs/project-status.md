@@ -440,6 +440,20 @@ test) for the Python suite, and a single-node Kafka 3.9.0 KRaft broker gave
 2 passed for the Java outbox publisher and consumer tests. The containers were
 removed afterwards.
 
+#### Anomaly-to-incident consumer
+
+The ingestion service consumes `services.anomalies.v1` in a dedicated bounded
+Kafka loop. Each anomaly is validated (allowlisted metric, bounded identity,
+finite numbers, severity), mapped to a deterministic incident id derived from
+the full evidence tuple, and inserted idempotently (`ON DUPLICATE KEY`), so a
+replay after a crash or rebalance never duplicates an incident. A lifecycle
+event is published to `incidents.updated.v1` with broker acknowledgement
+(at-least-once, keyed by incident id). Transient failures get bounded retries,
+then the record is routed to `services.anomalies.dlq.v1`; offsets are committed
+explicitly only after durable handling. The remaining gap is the producer of
+`services.metrics.v1` from the Rust agent, which currently reports metrics over
+gRPC into the control store.
+
 #### Anomaly replay fixture
 
 A fixed recorded CPU series with two injected spikes is replayed through the
