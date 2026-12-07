@@ -25,8 +25,8 @@ mode only permits plan files there. A build agent should mirror it to
 ## Verified baseline (2026-12-07, this build)
 
 ```text
-Rust    cargo fmt --check + clippy -D warnings PASS   359 tests, 0 failed
-Java    mvn test                                      281 tests, 0 failures, 0 errors (26 opt-in skipped)
+Rust    cargo fmt --check + clippy -D warnings PASS   380 tests, 0 failed
+Java    mvn test                                      295 tests, 0 failures, 0 errors (26 opt-in skipped)
 Python  ruff check + mypy PASS                        188 passed, 5 skipped (no Qdrant/Redis/live provider)
 MySQL   V4 JDBC integration (real 8.0.40 container)   2 tests passed
 Sandbox unprivileged ops-helper sandbox-check         Landlock ABI 10, seccomp, caps dropped
@@ -85,7 +85,12 @@ tests that exist now, not documentation claims.
 - [~] Source identity: tenant bearer only; no OIDC/provider identity
 - [ ] gRPC ingestion
 - [ ] `events.normalized.v1`, `incidents.updated.v1`, `jobs.completed.v1`
-- [ ] HTTP 202 durability guarantee beyond queue admission
+- [x] HTTP 202 durability decision: 202 means queue admission only unless a
+      durable event store is configured. With persistence enabled the event is
+      written to MySQL (idempotent by event id) before 202; a failed durable
+      write returns 503 `urn:problem:ingestion:durability-unavailable` with
+      `Retry-After: 1` and the client retries safely. Queue-full and stopping
+      responses never claim durability
 
 ## B. Detection and anomaly detection (Flink 2.0)
 
@@ -370,7 +375,7 @@ tests that exist now, not documentation claims.
 
 ## N. Testing and performance
 
-- [x] Unit/integration tests (Rust 380, Java 287 with 26 opt-in skipped, Python
+- [x] Unit/integration tests (Rust 380, Java 295 with 26 opt-in skipped, Python
       188 passed with 5 opt-in skipped)
 - [x] Loopback mTLS, Unix socket, MySQL, Kafka integration tests
 - [x] Replay/tamper/tenant/revocation/approval/prompt-injection cases

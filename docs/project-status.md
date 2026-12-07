@@ -287,6 +287,15 @@ modification, separating what is implemented from what is missing.
 
 What moves and stores events. The data-plane implementation is the historical Day 2–Day 8 work (bounded ingestion, MySQL/Redis, Kafka, Flink 2.0 detection, Iceberg/Trino), documented in the merged architecture file and the historical sections below. It was not re-run in this increment; live Kafka/MySQL/Trino verification remains unverified here.
 
+The HTTP admission contract now has an explicit durability decision. Without a
+durable store, `202` means only that the event entered the bounded in-memory
+queue. When persistence is configured, admission writes the event to MySQL
+(idempotent by event id) before `202`; if that write fails the service returns
+`503` with `urn:problem:ingestion:durability-unavailable` and `Retry-After: 1`,
+and a retry with the same event id is safe. A queued event is offered before
+the durable write, so a `503` does not prove the event was not processed.
+Queue-full and stopping responses never claim durability.
+
 ### Intelligence Plane
 
 What investigates and proposes. The AI never approves or executes.

@@ -1665,7 +1665,7 @@ What moves and stores events: bounded ingestion, MySQL persistence, Redis admiss
 **Runtime:** Java 21.0.12.1, Maven 3.10.0, four-core Linux host.
 **Scope:** one process, in-memory queue, no durable store and no external infrastructure.
 
-> Historical Day 2 design. Day 3 adds worker-side MySQL persistence and a Redis admission limiter; the bounded HTTP/queue behavior below remains authoritative. `202` is still queue-only.
+> Historical Day 2 design. Day 3 adds worker-side MySQL persistence and a Redis admission limiter; the bounded HTTP/queue behavior below remains authoritative. When the service runs with persistence enabled, admission now also writes the event to MySQL before `202` (idempotent by event id); without a durable store, `202` remains queue-only. A failed durable write returns `503` with `Retry-After: 1`.
 
 #### 1. Goal and non-goal
 
@@ -1750,7 +1750,7 @@ For `POST /events`:
 
 | Status | Trigger | Important nuance |
 |---|---|---|
-| `202` | Valid event offered to the queue | Queued only; not durable and not processed yet |
+| `202` | Valid event offered to the queue | Queued; persisted first when durable admission is configured. Not processed yet |
 | `400` | Malformed JSON, empty body, invalid Content-Length, invalid timestamp syntax | Syntax/parse class of failure |
 | `404` | Unknown path | Problem body |
 | `405` | Wrong method on `/events` or `/healthz` | `Allow` header set |
@@ -1758,7 +1758,7 @@ For `POST /events`:
 | `415` | Unsupported Content-Type or Content-Encoding | Rejected before body consumption |
 | `422` | Field/schema validation failure | `errors[]` lists field and message |
 | `500` | Unexpected internal failure | Generic detail; stack trace only in logs |
-| `503` | Queue full or stopping | `Retry-After: 1` or `Retry-After: 5` |
+| `503` | Queue full, durability unconfirmed, limiter unavailable, or stopping | `Retry-After: 1` (5 while stopping) |
 
 Why not use `201 Created`? Nothing is created durably. Why not `200`? The work is not complete; only admission happened. `202` is the most honest status for “accepted for later processing,” with the boundary documented.
 
@@ -3772,7 +3772,7 @@ Neither payload contains an enrollment token, private key, execution grant, appr
 | Topic | State |
 |---|---|
 | `events.normalized.v1` | Not implemented as a separate topic; normalization happens in the Flink job. |
-| `incidents.updated.v1` | Not implemented. |
+| `incidents.updated.v1` | Published by the ingestion anomaly-to-incident consumer after idempotent incident creation (at-least-once, broker-acknowledged). |
 | `jobs.completed.v1` | Not implemented. Job results currently travel over the agent transport and are recorded in the control store. |
 
 #### 5. Operational notes
