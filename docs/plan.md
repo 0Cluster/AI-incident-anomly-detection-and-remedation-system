@@ -49,7 +49,7 @@ and Trino were last verified in earlier increments, not in the service increment
 | 4 Flink job | [~] local | `ServiceAnomalyJob` + Kafka source/sink schemas + keyed state/cooldown + detector-state refactor + Java anomaly-to-incident consumer with DLQ; the agent metric producer and runtime rule table remain |
 | 5 OTel/Langfuse | [~] local | Python OTLP/HTTP + Langfuse adapters; Java OTLP exporter + traceparent; Rust OTLP exporter + W3C context; bounded Prometheus/OTel/Grafana Compose profiles (YAML-validated, not run here) |
 | 6 OIDC/JWT | [~] local | Rust `agent-authn` + `OidcAuth`; Java `OidcAuthenticator`; browser login with PKCE, bounded sessions, and CSRF; loopback JWKS issuer fixture exercised by both verifiers for real HTTP fetch, rotation, and fail-closed revocation, plus exact role checks; a production IdP and refresh/revocation remain |
-| 7 Real helper | [~] local | `ops-helper` binary with peer UID check, grant verification, bounded `/proc` backend, hash-chained audit, and a real Landlock+seccomp+capability-drop sandbox verified unprivileged (ABI 10); one narrow mutating `service.restart` with an exact unit allowlist, direct `systemctl` execution, bounded timeout, unknown-outcome handling, and post-execution active-state verification; host-root installation and root-level verification remain |
+| 7 Real helper | [~] local | `ops-helper` binary with peer UID check, grant verification, bounded `/proc` backend, hash-chained audit, and a real Landlock+seccomp+capability-drop sandbox verified unprivileged (ABI 10); one narrow mutating `service.restart` with an exact unit allowlist, direct `systemctl` execution, bounded timeout, unknown-outcome handling, post-execution active-state verification, and node-agent-to-helper forwarding over the Unix socket; a separate spawn-capable seccomp/Landlock profile (TCP denied, execute only the fixed binary and its ELF interpreter) is verified in a subprocess; host-root installation and root-level verification remain |
 | 8 Fleet harness | [~] local | `agent-fleet-tests`: 3 in-process agents with separate identities/enrollments/channels, denied-enrollment isolation, aborted-agent unknown-outcome reconciliation, no blind retry; frame-level fault proxy and control-plane restart remain |
 | 9 Frontend | [~] local | allowlisted console with jobs/approvals/audit/operations plus OIDC login, bounded sessions, and CSRF-aware mutations; richer read APIs remain |
 | 10 Acceptance/docs | [~] local | `docs/ACCEPTANCE.md` records executed suites and the external split; multi-VPS, hosted providers, HSM, and host-root helper proof remain external |
@@ -200,8 +200,12 @@ tests that exist now, not documentation claims.
       periodic reporting into the control plane. Database/app probes remain
 - [x] Privileged helper binary (`ops-helper`) with peer-UID check, grant
       verification, bounded read-only `/proc` backend, hash-chained audit, and
-      Landlock/seccomp/capability-drop sandbox (verified unprivileged); host-root
+      Landlock/seccomp/capability-drop sandbox (verified unprivileged), plus one
+      allowlisted mutating `service.restart` with direct fixed-binary
+      execution, a bounded timeout, and post-execution verification; host-root
       installation remains external
+- [x] Node agent forwards `service.restart` assignments to the helper over its
+      Unix socket (`helper_socket` config); it never executes them itself
 - [~] systemd unit templates exist and were syntax-checked; no install package
 
 ## G. Identity, enrollment, and PKI
@@ -366,7 +370,7 @@ tests that exist now, not documentation claims.
 
 ## N. Testing and performance
 
-- [x] Unit/integration tests (Rust 374, Java 287 with 26 opt-in skipped, Python
+- [x] Unit/integration tests (Rust 380, Java 287 with 26 opt-in skipped, Python
       188 passed with 5 opt-in skipped)
 - [x] Loopback mTLS, Unix socket, MySQL, Kafka integration tests
 - [x] Replay/tamper/tenant/revocation/approval/prompt-injection cases
@@ -537,10 +541,17 @@ duplicate binary.
   the configured `systemctl` binary directly without a shell under a separate
   sandbox profile, reports a timeout as unknown outcome, and verifies the unit
   is active afterwards.
-- Remaining: node-agent-to-helper forwarding over the Unix socket; root
-  installation in the KVM guest; real socket ownership/permission and
-  cross-UID verification; runtime systemd sandbox-setting verification;
-  install/upgrade/rollback/uninstall scripts.
+- Implemented forwarding: the node agent routes `service.restart` assignments
+  to the helper socket (`helper_socket` config, `OPS_AGENT_HELPER_SOCKET`); the
+  helper independently re-verifies the grant and enforces its unit allowlist.
+  The service-control sandbox profile keeps seccomp (spawn/socket syscalls
+  only), drops capabilities, sets `no_new_privs`, restricts writes with
+  Landlock, denies TCP bind/connect, and grants execute only to the configured
+  binary and its ELF interpreter. It is verified in a subprocess: the fixed
+  binary runs, another binary cannot, writes and TCP are denied.
+- Remaining: root installation in the KVM guest; real socket
+  ownership/permission and cross-UID verification; runtime systemd
+  sandbox-setting verification; install/upgrade/rollback/uninstall scripts.
 
 ## Batch 8 — Fleet and fault-injection harness (§7)
 

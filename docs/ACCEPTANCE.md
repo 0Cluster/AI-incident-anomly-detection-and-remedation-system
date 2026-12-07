@@ -48,7 +48,7 @@ Live dependency runs (rootless Podman, containers removed afterwards):
 
 | Check | Result |
 |-------|--------|
-| Rust workspace tests | 374 passed, 0 failed |
+| Rust workspace tests | 380 passed, 0 failed |
 | Rust clippy (`-D warnings`) | clean |
 | Java suite (`mvn test`) | 287 tests, 0 failures, 0 errors, 26 opt-in skipped |
 | Python suite | 188 passed, 5 skipped (Qdrant/Redis absent in the default run) |
@@ -57,6 +57,8 @@ Live dependency runs (rootless Podman, containers removed afterwards):
 | MySQL V4 repository integration | 2 passed against MySQL 8.0.40 (rootless Podman) |
 | `ops-helper sandbox-check` | allowed read and `/proc` read succeed; write, outside read, exec, socket, and fork denied (Landlock ABI 10) |
 | `service.restart` helper unit tests | exact allowlist and argument rejection, failure vs unknown outcome, real fixed-binary execution with timeout, and `is-active` verification through a fake `systemctl` |
+| `service.restart` forwarding | gate forwards a verified assignment to the helper instead of the local runtime (and denies without one); an end-to-end test forwards over a real Unix socket to a helper that re-verifies the grant |
+| Service-control sandbox | subprocess check: the configured binary runs, another binary cannot, writes are denied, and TCP connect is denied; seccomp, capability drop, and Landlock remain active |
 | Local OIDC issuer fixture | Rust and Java verifiers fetch a loopback JWKS document, rotate keys, fail closed on an unknown old key, and enforce exact roles |
 | Property-based state machines | 4,000 random job operations and 2,000 random lease operations per run, deterministic seed, state survives reopen |
 

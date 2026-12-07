@@ -37,7 +37,7 @@ Observed:
 ```text
 cargo fmt --check: PASS
 cargo clippy -D warnings: PASS
-cargo test --workspace: 374 passed, 0 failed
+cargo test --workspace: 380 passed, 0 failed
 ```
 
 Test groups (unit tests unless noted):
@@ -345,12 +345,18 @@ start (an absent or empty allowlist denies every restart), and executes the
 configured `systemctl` binary directly with a bounded timeout and no shell. A
 timeout is reported as an unknown outcome, never a clean failure or success.
 After a successful restart the helper re-reads `systemctl is-active` and
-requires `active`. This operation uses a separate sandbox profile that allows
-execute on the configured binary while retaining `no_new_privs`, dropped
-capabilities, and Landlock filesystem confinement. Tests cover argument and
-allowlist rejection, failure versus unknown outcome, a real fixed-binary
-execution with timeout, and verification through a fake `systemctl`. Forwarding
-from the node agent to the helper over the Unix socket is not wired yet.
+requires `active`. This operation uses a separate sandbox profile: seccomp still denies everything
+except the syscalls needed to spawn the fixed binary and talk to systemd over
+its Unix socket, capabilities stay dropped, `no_new_privs` stays set, Landlock
+still denies writes and TCP bind/connect, and execute is granted only to the
+configured binary and its ELF interpreter. A subprocess test proves the fixed
+binary runs while another binary, writes, and TCP connections are denied. Unit
+tests cover argument and allowlist rejection, failure versus unknown outcome,
+real fixed-binary execution with timeout, and verification through a fake
+`systemctl`. The node agent forwards `service.restart` assignments to the
+helper socket (`helper_socket` config or `OPS_AGENT_HELPER_SOCKET`) and never
+executes them itself; an end-to-end test forwards over a real Unix socket to a
+helper that independently verifies the grant.
 
 #### Fleet harness
 
