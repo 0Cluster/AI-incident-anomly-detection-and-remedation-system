@@ -48,7 +48,7 @@ Live dependency runs (rootless Podman, containers removed afterwards):
 
 | Check | Result |
 |-------|--------|
-| Rust workspace tests | 380 passed, 0 failed |
+| Rust workspace tests | 381 passed, 0 failed |
 | Rust clippy (`-D warnings`) | clean |
 | Java suite (`mvn test`) | 295 tests, 0 failures, 0 errors, 26 opt-in skipped |
 | Python suite | 188 passed, 5 skipped (Qdrant/Redis absent in the default run) |
@@ -78,6 +78,43 @@ This covers discovery, mapping, metrics, health transitions, and restart
 detection in about 30 seconds. Incident creation, AI investigation, remote
 diagnostics, and root-cause assessment in the same fixture remain open; they
 are covered separately by fixture-backed suites.
+
+## Root helper on a KVM guest
+
+The helper was installed on the KVM guest (`paradox`, Arch Linux, kernel
+7.3.7) as a socket-activated root service:
+
+- `ops-helper.socket` listening on `/run/ops-helper/helper.sock`,
+  `root:ops-helper 0660`; the agent user `vnm` is in `ops-helper`.
+- `ops-helper.service` running as root under the full unit hardening
+  (no capabilities, `no_new_privs`, `PrivateNetwork`, `ProtectSystem=strict`,
+  systemd `@system-service` filter) plus the helper's own seccomp/Landlock
+  profile. The guest kernel reports Landlock ABI 11.
+- The grant key was the fixed non-deployment proof key in
+  `remote-agent/apps/ops-helper/tests/live_root_helper.rs`.
+
+Executed with the ignored live tests (`--ignored --test-threads=1`), three
+consecutive runs, all passing:
+
+```text
+restart_of_a_unit_outside_the_allowlist_is_denied ... ok
+restart_of_the_allowlisted_unit_is_executed_and_verified ... ok
+the_root_helper_still_serves_read_only_diagnostics ... ok
+```
+
+The allowlisted `capstone-demo.service` `MainPID` changed after each proof run
+(for example 3466 → 3623 → 3652 → 3681), the audit chain recorded the denied
+unit and the `completed`/`verified` restart, and a unit outside the allowlist
+was denied with `helper_unit_not_allowed`.
+
+What this run corrected in the deployment template: `StandardInput=socket`
+prevented systemd from passing `LISTEN_FDS`; the one-process-per-connection
+service needs a disabled start-rate limit; the socket directory needs group
+traversal; and the helper's sandbox needed the `bind`, `sendto`/`recvfrom`,
+`setsockopt`, and related syscalls used by `systemctl`/sd-bus.
+
+Not verified: rejection of a peer outside `allowed-uid` (cross-UID), and any
+production-host deployment.
 
 ## Split topology on a single KVM/VPS guest
 

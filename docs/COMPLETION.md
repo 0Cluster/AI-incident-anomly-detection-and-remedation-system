@@ -9,12 +9,13 @@ per-item state is tracked in [plan.md](plan.md).
 
 | Suite | Result |
 |-------|--------|
-| Rust workspace (`cargo test --workspace`) | 380 passed, 0 failed |
+| Rust workspace (`cargo test --workspace`) | 381 passed, 0 failed |
 | Rust `cargo fmt --check` / `clippy -D warnings` | clean |
 | Java (`mvn test`) | 295 tests, 0 failures, 0 errors, 26 opt-in skipped |
 | Python (`pytest -q`, default env) | 188 passed, 5 skipped (Qdrant/Redis/live provider absent) |
 | `ops-helper sandbox-check` (read-only) | allowed reads succeed; write, outside read, exec, socket, fork denied (Landlock ABI 10) |
 | `ops-helper sandbox-check --profile service-control` | fixed binary runs; another binary, writes, and TCP connect denied; seccomp + capability drop + Landlock active |
+| KVM guest root helper | socket-activated root service; 3 consecutive live runs passed: allowlisted restart (MainPID changed), allowlist denial, read-only diagnostics, `verified`, audit chain (Landlock ABI 11) |
 
 ## Increments in this build
 
@@ -105,8 +106,9 @@ local host, measured with `getrusage(RUSAGE_CHILDREN)`: maximum RSS 12.5 MiB,
 
 ## Not verified here (external)
 
-- Host-root helper installation, real privilege separation, and runtime
-  systemd sandbox verification.
+- Host-root helper installation on a production host (a KVM guest install was
+  verified), cross-UID helper rejection, and individual verification of every
+  systemd sandbox setting.
 - A real HSM/PKCS#11 token, public CA, or live EST/ACME/OCSP servers.
 - A production identity provider, token rotation/revocation, and tenant
   delegation for MCP.

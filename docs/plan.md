@@ -25,12 +25,13 @@ mode only permits plan files there. A build agent should mirror it to
 ## Verified baseline (2026-12-07, this build)
 
 ```text
-Rust    cargo fmt --check + clippy -D warnings PASS   380 tests, 0 failed
+Rust    cargo fmt --check + clippy -D warnings PASS   381 tests, 0 failed
 Java    mvn test                                      295 tests, 0 failures, 0 errors (26 opt-in skipped)
 Python  ruff check + mypy PASS                        188 passed, 5 skipped (no Qdrant/Redis/live provider)
 MySQL   V4 JDBC integration (real 8.0.40 container)   2 tests passed
 Sandbox unprivileged ops-helper sandbox-check         Landlock ABI 10, seccomp, caps dropped
 VPS     single KVM guest, split topology              job dispatched and recorded Succeeded
+KVM     root helper as socket-activated service      restart verified, allowlist denial, read-only op, audit chain (Landlock ABI 11)
 Host    Arch Linux, Intel i3-10110U, 7.7 GiB RAM, Rust 1.99.0, Java 21, Python 3.14.8
 Deps    crates.io index reachable; PyPI and Maven Central reachable
 ```
@@ -49,7 +50,7 @@ and Trino were last verified in earlier increments, not in the service increment
 | 4 Flink job | [~] local | `ServiceAnomalyJob` + Kafka source/sink schemas + keyed state/cooldown + detector-state refactor + Java anomaly-to-incident consumer with DLQ; the agent metric producer and runtime rule table remain |
 | 5 OTel/Langfuse | [~] local | Python OTLP/HTTP + Langfuse adapters; Java OTLP exporter + traceparent; Rust OTLP exporter + W3C context; bounded Prometheus/OTel/Grafana Compose profiles (YAML-validated, not run here) |
 | 6 OIDC/JWT | [~] local | Rust `agent-authn` + `OidcAuth`; Java `OidcAuthenticator`; browser login with PKCE, bounded sessions, and CSRF; loopback JWKS issuer fixture exercised by both verifiers for real HTTP fetch, rotation, and fail-closed revocation, plus exact role checks; a production IdP and refresh/revocation remain |
-| 7 Real helper | [~] local | `ops-helper` binary with peer UID check, grant verification, bounded `/proc` backend, hash-chained audit, and a real Landlock+seccomp+capability-drop sandbox verified unprivileged (ABI 10); one narrow mutating `service.restart` with an exact unit allowlist, direct `systemctl` execution, bounded timeout, unknown-outcome handling, post-execution active-state verification, and node-agent-to-helper forwarding over the Unix socket; a separate spawn-capable seccomp/Landlock profile (TCP denied, execute only the fixed binary and its ELF interpreter) is verified in a subprocess; host-root installation and root-level verification remain |
+| 7 Real helper | [x] local | `ops-helper` binary with peer UID check, grant verification, bounded `/proc` backend, hash-chained audit, and a real Landlock+seccomp+capability-drop sandbox verified unprivileged (ABI 10); one narrow mutating `service.restart` with an exact unit allowlist, direct `systemctl` execution, bounded timeout, unknown-outcome handling, post-execution active-state verification, and node-agent-to-helper forwarding over the Unix socket; installed as a socket-activated root systemd service on a KVM guest (Landlock ABI 11) and verified there: allowlisted restart changed the unit's `MainPID`, non-allowlisted denial, read-only diagnostics, `verified` result, audit chain; cross-UID rejection and install scripts remain |
 | 8 Fleet harness | [~] local | `agent-fleet-tests`: 3 in-process agents with separate identities/enrollments/channels, denied-enrollment isolation, aborted-agent unknown-outcome reconciliation, no blind retry; frame-level fault proxy and control-plane restart remain |
 | 9 Frontend | [~] local | allowlisted console with jobs/approvals/audit/operations plus OIDC login, bounded sessions, and CSRF-aware mutations; richer read APIs remain |
 | 10 Acceptance/docs | [~] local | `docs/ACCEPTANCE.md` records executed suites and the external split; multi-VPS, hosted providers, HSM, and host-root helper proof remain external |
@@ -207,8 +208,9 @@ tests that exist now, not documentation claims.
       verification, bounded read-only `/proc` backend, hash-chained audit, and
       Landlock/seccomp/capability-drop sandbox (verified unprivileged), plus one
       allowlisted mutating `service.restart` with direct fixed-binary
-      execution, a bounded timeout, and post-execution verification; host-root
-      installation remains external
+      execution, a bounded timeout, and post-execution verification; installed
+      as a socket-activated root service and verified on a KVM guest, while a
+      production host deployment remains external
 - [x] Node agent forwards `service.restart` assignments to the helper over its
       Unix socket (`helper_socket` config); it never executes them itself
 - [~] systemd unit templates exist and were syntax-checked; no install package
@@ -340,11 +342,15 @@ tests that exist now, not documentation claims.
 - [x] Redaction in execution core, MCP, workflow traces, telemetry, helper audit
 - [x] Threat model document
 - [x] systemd unit templates for agent/helper/socket (syntax-checked)
-- [~] Real helper implemented and sandbox-tested unprivileged, including one
-      narrow allowlisted `service.restart` with direct binary execution,
-      bounded timeout, unknown-outcome handling, and post-execution
-      verification; host-root privilege separation is not verified in this
-      environment
+- [x] Real helper implemented, installed as a socket-activated root systemd
+      service on a KVM guest, and verified there: the agent user reaches the
+      root-owned socket, a signed grant restarts an allowlisted unit
+      (`MainPID` changes), a non-allowlisted unit is denied, read-only
+      diagnostics still work, post-execution verification reports `verified`,
+      and the hash-chained audit records each outcome. The service ran with the
+      full unit hardening (no capabilities, `no_new_privs`, `PrivateNetwork`,
+      `ProtectSystem=strict`, systemd syscall filter) plus the helper's own
+      seccomp/Landlock profile (Landlock ABI 11 in the guest)
 - [!] Runtime verification of every systemd sandbox setting
 - [x] seccomp/Landlock profile for the helper (applied and tested
       unprivileged; host-root verification remains external)
@@ -554,9 +560,16 @@ duplicate binary.
   Landlock, denies TCP bind/connect, and grants execute only to the configured
   binary and its ELF interpreter. It is verified in a subprocess: the fixed
   binary runs, another binary cannot, writes and TCP are denied.
-- Remaining: root installation in the KVM guest; real socket
-  ownership/permission and cross-UID verification; runtime systemd
-  sandbox-setting verification; install/upgrade/rollback/uninstall scripts.
+- Verified on the KVM guest: root installation as `ops-helper.socket` +
+  `ops-helper.service`, socket `root:ops-helper 0660`, the agent user in
+  `ops-helper`, grant verification, allowlisted restart with a changed
+  `MainPID`, non-allowlisted denial, read-only diagnostics, `verified`
+  post-execution check, and the audit chain. The deployment template was
+  corrected from this run: `StandardInput=socket` prevented fd-3 activation,
+  and the one-process-per-connection service needs `StartLimitIntervalSec=0`.
+- Remaining: cross-UID rejection of a peer outside the allowed UID;
+  install/upgrade/rollback/uninstall scripts; a tmpfiles snippet is now
+  provided for the socket directory group.
 
 ## Batch 8 — Fleet and fault-injection harness (§7)
 
@@ -599,7 +612,8 @@ foundation.
 # Part 3 — External-only or explicitly unverifiable here
 
 ```text
-[!] Genuine host-root privilege separation (requires root install on a real host)
+[!] Genuine host-root privilege separation on a production host (verified on a
+    KVM guest; production installation remains)
 [!] Production HSM/TPM key custody (no SoftHSM/token; PKCS#11 provider tested with mock)
 [!] Public CA / real ACME or EST endpoint and OCSP responder
 [!] Hosted LLM/embedding quality (stub + mock only; no credentials)
@@ -607,7 +621,9 @@ foundation.
 [!] Multi-VPS/network-partition validation (single-VPS split topology verified;
     a second node is unavailable)
 [!] Production identity provider (local issuer/JWKS only)
-[!] Host-level systemd sandbox verification (units can be syntax-checked only)
+[!] Individual runtime verification of every systemd sandbox setting (the full
+    hardened unit ran successfully on the KVM guest, but settings were not
+    tested one by one)
 ```
 
 Everything else above is locally implementable and must be implemented, not left

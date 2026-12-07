@@ -37,7 +37,7 @@ Observed:
 ```text
 cargo fmt --check: PASS
 cargo clippy -D warnings: PASS
-cargo test --workspace: 380 passed, 0 failed
+cargo test --workspace: 381 passed, 0 failed
 ```
 
 Test groups (unit tests unless noted):
@@ -366,6 +366,18 @@ real fixed-binary execution with timeout, and verification through a fake
 helper socket (`helper_socket` config or `OPS_AGENT_HELPER_SOCKET`) and never
 executes them itself; an end-to-end test forwards over a real Unix socket to a
 helper that independently verifies the grant.
+
+The helper was also installed as a socket-activated root systemd service on the
+KVM guest and verified there with the ignored live tests: an allowlisted unit
+restart changed its `MainPID`, a unit outside the allowlist was denied, the
+read-only diagnostics still worked, the post-execution check reported
+`verified`, and the audit chain recorded each outcome. The guest kernel reports
+Landlock ABI 11. That run corrected the deployment template
+(`StandardInput=socket` broke fd-3 activation, the per-connection service needs
+`StartLimitIntervalSec=0`, the socket directory needs group traversal) and the
+helper's service-control sandbox (sd-bus needs `bind`, `sendto`/`recvfrom`,
+`setsockopt`, and related syscalls). Cross-UID rejection and a production-host
+install are still not verified.
 
 #### Fleet harness
 
