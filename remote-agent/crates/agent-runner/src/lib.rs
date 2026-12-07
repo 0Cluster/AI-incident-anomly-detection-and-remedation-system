@@ -7,6 +7,7 @@
 //! caller-supplied number of accepted results so a test or supervisor can
 //! bound the run.
 
+use std::collections::{HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -15,7 +16,7 @@ use agent_authorization::{Approval, AuthorizationRequest, ExecutionGrant, GrantV
 use agent_contracts::v1::agent_message;
 use agent_contracts::v1::agent_transport_client::AgentTransportClient;
 use agent_contracts::v1::server_message;
-use agent_contracts::{AgentMessage, JobResult, PROTOCOL_VERSION, ResultStatus};
+use agent_contracts::{AgentMessage, JobResult, PROTOCOL_VERSION, ResultStatus, ServerMessage};
 use agent_core::AgentRuntime;
 use agent_gate::{AuthorizedExecutor, GateError, PrivilegedForwarder, SessionBinding};
 use agent_helper::{HELPER_SCHEMA_VERSION, HelperRequest, HelperStatus, call_helper};
@@ -161,6 +162,173 @@ pub struct RunnerSummary {
     pub service_report_error: Option<String>,
 }
 
+/// Deterministic frame-level faults for the in-process fleet harness.
+///
+/// Production code never enables these. They only change which protocol frames
+/// the runner observes or sends; they do not widen authority or alter the
+/// journal/verification semantics. Faults are matched by frame kind rather than
+/// by index so a heartbeat cadence cannot make a test flaky.
+#[derive(Debug, Clone, Default)]
+pub struct FrameFaults {
+    /// Drop the next N inbound assignment frames (server -> agent).
+    pub drop_assignments: usize,
+    /// Deliver each inbound assignment frame twice.
+    pub duplicate_assignments: bool,
+    /// Delay inbound assignment frames before processing them.
+    pub delay_assignments: Option<Duration>,
+    /// Deliver a heartbeat acknowledgement before the next assignment.
+    pub swap_heartbeat_before_assignment: bool,
+    /// Drop the next N outbound result frames (agent -> server).
+    pub drop_results: usize,
+    /// Deliver each outbound result frame twice.
+    pub duplicate_results: bool,
+}
+
+impl FrameFaults {
+    pub fn drop_assignments(mut self, count: usize) -> Self {
+        self.drop_assignments = count;
+        self
+    }
+
+    pub fn duplicate_assignments(mut self) -> Self {
+        self.duplicate_assignments = true;
+        self
+    }
+
+    pub fn delay_assignments(mut self, duration: Duration) -> Self {
+        self.delay_assignments = Some(duration);
+        self
+    }
+
+    pub fn swap_heartbeat_before_assignment(mut self) -> Self {
+        self.swap_heartbeat_before_assignment = true;
+        self
+    }
+
+    pub fn drop_results(mut self, count: usize) -> Self {
+        self.drop_results = count;
+        self
+    }
+
+    pub fn duplicate_results(mut self) -> Self {
+        self.duplicate_results = true;
+        self
+    }
+}
+
+#[derive(Debug, Default)]
+struct FrameFaultState {
+    faults: FrameFaults,
+    dropped_assignments: usize,
+    dropped_results: usize,
+    pending: VecDeque<ServerMessage>,
+    deferred_heartbeat: Option<ServerMessage>,
+}
+
+impl FrameFaultState {
+    fn new(faults: FrameFaults) -> Self {
+        Self {
+            faults,
+            ..Self::default()
+        }
+    }
+
+    /// Read one server frame, applying inbound faults.
+    async fn recv(
+        &mut self,
+        stream: &mut tonic::Streaming<ServerMessage>,
+    ) -> Result<Option<ServerMessage>, tonic::Status> {
+        if let Some(frame) = self.pending.pop_front() {
+            return Ok(Some(frame));
+        }
+        loop {
+            let frame = match stream.message().await {
+                Ok(Some(frame)) => frame,
+                Ok(None) => return Ok(None),
+                Err(error) => return Err(error),
+            };
+            match &frame.body {
+                Some(server_message::Body::Assignment(_)) => {
+                    if self.dropped_assignments < self.faults.drop_assignments {
+                        self.dropped_assignments += 1;
+                        continue;
+                    }
+                    if let Some(delay) = self.faults.delay_assignments {
+                        tokio::time::sleep(delay).await;
+                    }
+                    // Reordering: a heartbeat ack that arrived first is held
+                    // back, so the assignment is observed before it.
+                    if let Some(heartbeat) = self.deferred_heartbeat.take() {
+                        self.pending.push_back(heartbeat);
+                    }
+                    if self.faults.duplicate_assignments {
+                        self.pending.push_back(frame.clone());
+                    }
+                    return Ok(Some(frame));
+                }
+                Some(server_message::Body::HeartbeatAck(_)) => {
+                    if self.faults.swap_heartbeat_before_assignment
+                        && self.deferred_heartbeat.is_none()
+                    {
+                        self.deferred_heartbeat = Some(frame);
+                        continue;
+                    }
+                    return Ok(Some(frame));
+                }
+                _ => return Ok(Some(frame)),
+            }
+        }
+    }
+
+    /// Apply outbound faults to one agent frame. Returns the frames to send.
+    fn send(&mut self, frame: AgentMessage) -> Vec<AgentMessage> {
+        if matches!(frame.body, Some(agent_message::Body::Result(_))) {
+            if self.dropped_results < self.faults.drop_results {
+                self.dropped_results += 1;
+                return Vec::new();
+            }
+            let mut frames = vec![frame.clone()];
+            if self.faults.duplicate_results {
+                frames.push(frame);
+            }
+            return frames;
+        }
+        vec![frame]
+    }
+}
+
+async fn recv_frame(
+    stream: &mut tonic::Streaming<ServerMessage>,
+    faults: Option<&mut FrameFaultState>,
+) -> Result<Option<ServerMessage>, tonic::Status> {
+    match faults {
+        Some(faults) => faults.recv(stream).await,
+        None => match stream.message().await {
+            Ok(Some(frame)) => Ok(Some(frame)),
+            Ok(None) => Ok(None),
+            Err(error) => Err(error),
+        },
+    }
+}
+
+async fn send_frame(
+    sender: &mpsc::Sender<AgentMessage>,
+    faults: Option<&mut FrameFaultState>,
+    frame: AgentMessage,
+) -> Result<(), RunnerError> {
+    let frames = match faults {
+        Some(faults) => faults.send(frame),
+        None => vec![frame],
+    };
+    for frame in frames {
+        sender
+            .send(frame)
+            .await
+            .map_err(|_| RunnerError::Transport("frame send failed".to_owned()))?;
+    }
+    Ok(())
+}
+
 /// One bounded agent session.
 pub struct AgentRunner {
     config: RunnerConfig,
@@ -170,6 +338,7 @@ pub struct AgentRunner {
     service_reporting: Option<DiscoveryConfig>,
     service_health_checks: Vec<HealthCheckConfig>,
     service_report_interval: Option<Duration>,
+    frame_faults: Option<FrameFaults>,
 }
 
 impl AgentRunner {
@@ -182,6 +351,7 @@ impl AgentRunner {
             service_reporting: None,
             service_health_checks: Vec::new(),
             service_report_interval: None,
+            frame_faults: None,
         }
     }
 
@@ -218,6 +388,13 @@ impl AgentRunner {
         self
     }
 
+    /// Inject deterministic frame-level faults. Test seam only; production
+    /// callers leave this unset.
+    pub fn with_frame_faults(mut self, faults: FrameFaults) -> Self {
+        self.frame_faults = Some(faults);
+        self
+    }
+
     pub fn session_id(&self) -> Option<&str> {
         self.session_id.as_deref()
     }
@@ -231,8 +408,11 @@ impl AgentRunner {
     ) -> Result<RunnerSummary, RunnerError> {
         let mut client = agent_transport_client(channel);
         let (sender, receiver) = mpsc::channel(SESSION_CHANNEL_CAPACITY);
-        sender
-            .send(AgentMessage {
+        let mut faults = self.frame_faults.take().map(FrameFaultState::new);
+        send_frame(
+            &sender,
+            faults.as_mut(),
+            AgentMessage {
                 protocol_version: PROTOCOL_VERSION,
                 body: Some(agent_message::Body::Hello(
                     agent_contracts::v1::AgentHello {
@@ -246,9 +426,9 @@ impl AgentRunner {
                         sent_at_unix_ms: now_unix_ms(),
                     },
                 )),
-            })
-            .await
-            .map_err(|_| RunnerError::Transport("hello send failed".to_owned()))?;
+            },
+        )
+        .await?;
 
         let mut stream = client
             .open(ReceiverStream::new(receiver))
@@ -256,7 +436,7 @@ impl AgentRunner {
             .map_err(|error| RunnerError::Transport(error.to_string()))?
             .into_inner();
 
-        let hello = match stream.message().await {
+        let hello = match recv_frame(&mut stream, faults.as_mut()).await {
             Ok(Some(agent_contracts::ServerMessage {
                 body: Some(server_message::Body::Hello(hello)),
                 ..
@@ -337,14 +517,21 @@ impl AgentRunner {
         let mut heartbeats_acknowledged = 0u64;
         let mut assignments_executed = 0usize;
         let mut results_accepted = 0usize;
+        // A duplicated frame must not re-execute the same job. The transport's
+        // journal protects the server side; the runner keeps the same guard on
+        // the agent side so grant nonces are not consumed twice.
+        let mut seen_jobs: HashSet<String> = HashSet::new();
         while results_accepted < max_results {
-            let message = match stream.message().await {
+            let message = match recv_frame(&mut stream, faults.as_mut()).await {
                 Ok(Some(message)) => message,
                 Ok(None) => break,
                 Err(error) => return Err(RunnerError::Transport(error.to_string())),
             };
             match message.body {
                 Some(server_message::Body::Assignment(assignment)) => {
+                    if !seen_jobs.insert(assignment.job_id.clone()) {
+                        continue;
+                    }
                     let (tenant, host, environment) = self
                         .binding
                         .clone()
@@ -378,18 +565,18 @@ impl AgentRunner {
                                     result.payload_json.clear();
                                     result.truncated = false;
                                 }
-                                sender
-                                    .send(AgentMessage {
+                                send_frame(
+                                    &sender,
+                                    faults.as_mut(),
+                                    AgentMessage {
                                         protocol_version: PROTOCOL_VERSION,
                                         body: Some(agent_message::Body::Result(result)),
-                                    })
-                                    .await
-                                    .map_err(|_| RunnerError::Transport(
-                                        "result send failed".to_owned(),
-                                    ))?;
+                                    },
+                                )
+                                .await?;
                                 break;
                             }
-                            incoming = stream.message() => {
+                            incoming = recv_frame(&mut stream, faults.as_mut()) => {
                                 let incoming = match incoming {
                                     Ok(Some(message)) => message,
                                     Ok(None) => return Err(RunnerError::Transport(
@@ -407,8 +594,10 @@ impl AgentRunner {
                                         // mark the running operation. It cannot
                                         // revoke an already signed grant.
                                         cancelled = true;
-                                        sender
-                                            .send(AgentMessage {
+                                        send_frame(
+                                            &sender,
+                                            faults.as_mut(),
+                                            AgentMessage {
                                                 protocol_version: PROTOCOL_VERSION,
                                                 body: Some(agent_message::Body::CancellationAck(
                                                     agent_contracts::v1::JobCancellationAck {
@@ -417,15 +606,15 @@ impl AgentRunner {
                                                         error_code: String::new(),
                                                     },
                                                 )),
-                                            })
-                                            .await
-                                            .map_err(|_| RunnerError::Transport(
-                                                "cancellation ack failed".to_owned(),
-                                            ))?;
+                                            },
+                                        )
+                                        .await?;
                                     }
                                     Some(server_message::Body::Cancellation(request)) => {
-                                        sender
-                                            .send(AgentMessage {
+                                        send_frame(
+                                            &sender,
+                                            faults.as_mut(),
+                                            AgentMessage {
                                                 protocol_version: PROTOCOL_VERSION,
                                                 body: Some(agent_message::Body::CancellationAck(
                                                     agent_contracts::v1::JobCancellationAck {
@@ -434,11 +623,9 @@ impl AgentRunner {
                                                         error_code: "unknown_job".to_owned(),
                                                     },
                                                 )),
-                                            })
-                                            .await
-                                            .map_err(|_| RunnerError::Transport(
-                                                "cancellation ack failed".to_owned(),
-                                            ))?;
+                                            },
+                                        )
+                                        .await?;
                                     }
                                     Some(server_message::Body::HeartbeatAck(_)) => {
                                         heartbeats_acknowledged += 1;
