@@ -48,7 +48,7 @@ Live dependency runs (rootless Podman, containers removed afterwards):
 
 | Check | Result |
 |-------|--------|
-| Rust workspace tests | 381 passed, 0 failed |
+| Rust workspace tests | 386 passed, 0 failed |
 | Rust clippy (`-D warnings`) | clean |
 | Java suite (`mvn test`) | 295 tests, 0 failures, 0 errors, 26 opt-in skipped |
 | Python suite | 188 passed, 5 skipped (Qdrant/Redis absent in the default run) |
@@ -112,6 +112,16 @@ prevented systemd from passing `LISTEN_FDS`; the one-process-per-connection
 service needs a disabled start-rate limit; the socket directory needs group
 traversal; and the helper's sandbox needed the `bind`, `sendto`/`recvfrom`,
 `setsockopt`, and related syscalls used by `systemctl`/sd-bus.
+
+Full loop on the same guest: the host control plane queued
+`service.restart` with `{"unit":"capstone-demo.service"}`; the unprivileged
+agent on the guest advertised the helper-backed capability, received the
+assignment, verified the grant, and forwarded it over the helper socket; the
+root helper re-verified it, restarted the unit, and confirmed `is-active`. The
+control plane recorded the result as `verifying` and then `Succeeded` after an
+explicit verification. `capstone-demo.service` `MainPID` changed
+(5032 → 5192 in the final run), `ActiveEnterTimestamp` advanced, and the audit
+chain recorded `completed`/`verified` (seq 20).
 
 Not verified: rejection of a peer outside `allowed-uid` (cross-UID), and any
 production-host deployment.

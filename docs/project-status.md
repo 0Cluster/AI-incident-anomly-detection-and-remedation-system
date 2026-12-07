@@ -37,7 +37,7 @@ Observed:
 ```text
 cargo fmt --check: PASS
 cargo clippy -D warnings: PASS
-cargo test --workspace: 381 passed, 0 failed
+cargo test --workspace: 386 passed, 0 failed
 ```
 
 Test groups (unit tests unless noted):
@@ -378,6 +378,18 @@ Landlock ABI 11. That run corrected the deployment template
 helper's service-control sandbox (sd-bus needs `bind`, `sendto`/`recvfrom`,
 `setsockopt`, and related syscalls). Cross-UID rejection and a production-host
 install are still not verified.
+
+The whole loop was then exercised on the guest: the host control plane queued
+`service.restart` with a unit argument, the unprivileged agent on the guest
+opened a session advertising the helper-backed capability, received the
+assignment, verified the grant, and forwarded it to the root helper. The helper
+re-verified the grant independently, restarted the unit, and confirmed it
+active; the control plane recorded the job `Succeeded` after explicit
+verification, and the audit chain recorded `completed`/`verified`. The restart
+changed the unit's `MainPID` each run. Supporting this required bounded argument
+persistence in the control store and dispatch, `--arguments` in the control CLI,
+and one canonical parameter-hash definition shared by the control plane,
+session, and gate.
 
 #### Fleet harness
 

@@ -25,13 +25,14 @@ mode only permits plan files there. A build agent should mirror it to
 ## Verified baseline (2026-12-07, this build)
 
 ```text
-Rust    cargo fmt --check + clippy -D warnings PASS   381 tests, 0 failed
+Rust    cargo fmt --check + clippy -D warnings PASS   386 tests, 0 failed
 Java    mvn test                                      295 tests, 0 failures, 0 errors (26 opt-in skipped)
 Python  ruff check + mypy PASS                        188 passed, 5 skipped (no Qdrant/Redis/live provider)
 MySQL   V4 JDBC integration (real 8.0.40 container)   2 tests passed
 Sandbox unprivileged ops-helper sandbox-check         Landlock ABI 10, seccomp, caps dropped
 VPS     single KVM guest, split topology              job dispatched and recorded Succeeded
 KVM     root helper as socket-activated service      restart verified, allowlist denial, read-only op, audit chain (Landlock ABI 11)
+KVM     full loop op→agent→helper→systemctl          job Succeeded, MainPID changed, audit completed/verified
 Host    Arch Linux, Intel i3-10110U, 7.7 GiB RAM, Rust 1.99.0, Java 21, Python 3.14.8
 Deps    crates.io index reachable; PyPI and Maven Central reachable
 ```
@@ -381,7 +382,7 @@ tests that exist now, not documentation claims.
 
 ## N. Testing and performance
 
-- [x] Unit/integration tests (Rust 380, Java 295 with 26 opt-in skipped, Python
+- [x] Unit/integration tests (Rust 386, Java 295 with 26 opt-in skipped, Python
       188 passed with 5 opt-in skipped)
 - [x] Loopback mTLS, Unix socket, MySQL, Kafka integration tests
 - [x] Replay/tamper/tenant/revocation/approval/prompt-injection cases
@@ -567,6 +568,17 @@ duplicate binary.
   post-execution check, and the audit chain. The deployment template was
   corrected from this run: `StandardInput=socket` prevented fd-3 activation,
   and the one-process-per-connection service needs `StartLimitIntervalSec=0`.
+- Verified end-to-end on the KVM guest: the control plane on the host queued
+  `service.restart` with `{"unit":"capstone-demo.service"}`, the unprivileged
+  agent on the guest opened a session advertising the helper-backed
+  capability, received the assignment, verified the grant, and forwarded it
+  over the helper socket. The root helper independently re-verified the grant,
+  restarted the unit, confirmed it active, and the control plane recorded the
+  job `Succeeded` after explicit verification. `MainPID` changed on each run
+  (5032 → 5192 in the final run) and the audit chain recorded
+  `completed`/`verified`. This required bounded argument persistence in the
+  control store and dispatch, and canonical parameter hashing shared by the
+  control plane, session, and gate.
 - Remaining: cross-UID rejection of a peer outside the allowed UID;
   install/upgrade/rollback/uninstall scripts; a tmpfiles snippet is now
   provided for the socket directory group.
