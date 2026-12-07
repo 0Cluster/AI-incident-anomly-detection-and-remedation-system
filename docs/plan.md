@@ -25,7 +25,7 @@ mode only permits plan files there. A build agent should mirror it to
 ## Verified baseline (2026-12-07, this build)
 
 ```text
-Rust    cargo fmt --check + clippy -D warnings PASS   398 tests, 0 failed
+Rust    cargo fmt --check + clippy -D warnings PASS   399 tests, 0 failed
 Java    mvn test                                      295 tests, 0 failures, 0 errors (26 opt-in skipped)
 Python  ruff check + mypy PASS                        188 passed, 5 skipped (no Qdrant/Redis/live provider)
 MySQL   V4 JDBC integration (real 8.0.40 container)   2 tests passed
@@ -320,7 +320,10 @@ tests that exist now, not documentation claims.
 - [x] Transactional MySQL outbox + Kafka relay + bounded consumer/DLQ
 - [~] State set is CREATED/DISPATCHED/SUCCEEDED/FAILED/CANCELLED/UNKNOWN_OUTCOME
 - [ ] Full state machine (POLICY_EVALUATION … EXPIRED)
-- [ ] Job attempts, result hashes, explicit agent acknowledgements
+- [x] Job attempts, result hashes, explicit agent acknowledgements: bounded
+      per-job attempt history with the exact result hash and an idempotent
+      acknowledgement record, written at the transport result boundary and
+      surviving reopen
 - [x] Best-effort cancellation: an explicit CLI sends one bounded cancellation
       frame to the connected agent during execution, the agent acknowledges and
       reports a cancelled result, and the store keeps the operator decision
@@ -398,7 +401,7 @@ tests that exist now, not documentation claims.
 
 ## N. Testing and performance
 
-- [x] Unit/integration tests (Rust 398, Java 301 with 26 opt-in skipped, Python
+- [x] Unit/integration tests (Rust 399, Java 301 with 26 opt-in skipped, Python
       188 passed with 5 opt-in skipped)
 - [x] Loopback mTLS, Unix socket, MySQL, Kafka integration tests
 - [x] Replay/tamper/tenant/revocation/approval/prompt-injection cases

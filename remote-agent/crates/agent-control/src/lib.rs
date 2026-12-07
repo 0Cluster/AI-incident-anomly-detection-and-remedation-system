@@ -632,6 +632,7 @@ struct State {
     session_tokens: BTreeMap<String, String>,
     reconciliations: BTreeMap<(String, String), Vec<ReconciliationRecord>>,
     verifications: BTreeMap<(String, String), Vec<VerificationRecord>>,
+    attempts: BTreeMap<(String, String), Vec<JobAttempt>>,
     leases: BTreeMap<(String, String), JobLease>,
     services: BTreeMap<(String, String), ManagedService>,
     inventory_metadata: BTreeMap<(String, String, String), InventoryMetadata>,
@@ -1335,6 +1336,101 @@ impl ControlStore {
         self.transition(tenant_id, job_id, state, code, now_ms)
     }
 
+    /// Record one bounded execution attempt with the exact result identity.
+    /// Attempt numbers advance per job and never wrap; the hash is the only
+    /// result payload stored here.
+    pub fn record_attempt(
+        &mut self,
+        tenant_id: &str,
+        job_id: &str,
+        status: &str,
+        result_hash: &str,
+        error_code: Option<&str>,
+        now_ms: u64,
+    ) -> Result<JobAttempt, ControlError> {
+        validate_timestamp(now_ms)?;
+        if !is_lower_hex_64(result_hash) || status.is_empty() || status.len() > 32 {
+            return Err(ControlError::InvalidField("attempt"));
+        }
+        if self.job(tenant_id, job_id).is_none() {
+            return Err(ControlError::NotFound {
+                kind: "job",
+                id: job_id.to_owned(),
+            });
+        }
+        let key = (tenant_id.to_owned(), job_id.to_owned());
+        let attempts = self.state.attempts.entry(key.clone()).or_default();
+        if attempts.len() >= MAX_ATTEMPTS_PER_JOB {
+            return Err(ControlError::InvalidField("attempt_limit"));
+        }
+        let attempt = JobAttempt {
+            tenant_id: tenant_id.to_owned(),
+            job_id: job_id.to_owned(),
+            attempt: attempts.len() as u32 + 1,
+            status: status.to_owned(),
+            result_hash: result_hash.to_owned(),
+            error_code: error_code.map(str::to_owned),
+            recorded_at_unix_ms: now_ms,
+            acknowledged_at_unix_ms: None,
+            ack_id: None,
+        };
+        self.append(Event::JobAttemptRecorded(attempt.clone()), now_ms)?;
+        Ok(attempt)
+    }
+
+    /// Bind an explicit acknowledgement to a recorded attempt. Idempotent for
+    /// the same attempt and acknowledgement id.
+    pub fn acknowledge_attempt(
+        &mut self,
+        tenant_id: &str,
+        job_id: &str,
+        attempt: u32,
+        ack_id: &str,
+        now_ms: u64,
+    ) -> Result<(), ControlError> {
+        validate_timestamp(now_ms)?;
+        if ack_id.is_empty()
+            || ack_id.len() > MAX_ACK_ID_CHARS
+            || ack_id.chars().any(char::is_control)
+        {
+            return Err(ControlError::InvalidField("ack_id"));
+        }
+        let key = (tenant_id.to_owned(), job_id.to_owned());
+        let existing = self
+            .state
+            .attempts
+            .get(&key)
+            .and_then(|attempts| attempts.iter().find(|a| a.attempt == attempt))
+            .cloned()
+            .ok_or(ControlError::NotFound {
+                kind: "attempt",
+                id: job_id.to_owned(),
+            })?;
+        if existing.ack_id.as_deref() == Some(ack_id) {
+            return Ok(());
+        }
+        self.append(
+            Event::JobResultAcknowledged(ResultAcknowledgement {
+                tenant_id: tenant_id.to_owned(),
+                job_id: job_id.to_owned(),
+                attempt,
+                ack_id: ack_id.to_owned(),
+                acknowledged_at_unix_ms: now_ms,
+            }),
+            now_ms,
+        )?;
+        Ok(())
+    }
+
+    /// Bounded attempt history for one job.
+    pub fn attempts(&self, tenant_id: &str, job_id: &str) -> &[JobAttempt] {
+        self.state
+            .attempts
+            .get(&(tenant_id.to_owned(), job_id.to_owned()))
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+
     /// Acquire or renew a coordinator lease on a non-terminal job.
     pub fn acquire_lease(
         &mut self,
@@ -1955,6 +2051,33 @@ fn chain_hash(
     Ok(output)
 }
 
+/// One bounded execution attempt for a job, with the exact result identity.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JobAttempt {
+    pub tenant_id: String,
+    pub job_id: String,
+    pub attempt: u32,
+    pub status: String,
+    pub result_hash: String,
+    pub error_code: Option<String>,
+    pub recorded_at_unix_ms: u64,
+    pub acknowledged_at_unix_ms: Option<u64>,
+    pub ack_id: Option<String>,
+}
+
+/// Explicit acknowledgement of one reported result.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResultAcknowledgement {
+    pub tenant_id: String,
+    pub job_id: String,
+    pub attempt: u32,
+    pub ack_id: String,
+    pub acknowledged_at_unix_ms: u64,
+}
+
+pub const MAX_ATTEMPTS_PER_JOB: usize = 32;
+pub const MAX_ACK_ID_CHARS: usize = 128;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", content = "data", rename_all = "snake_case")]
 enum Event {
@@ -1969,6 +2092,8 @@ enum Event {
     JobAuthorized(Box<JobAuthorization>),
     JobDispatched(JobDispatch),
     JobStateChanged(JobTransition),
+    JobAttemptRecorded(JobAttempt),
+    JobResultAcknowledged(ResultAcknowledgement),
     JobReconciled(ReconciliationRecord),
     JobVerified(VerificationRecord),
     JobLeased(JobLease),
@@ -2384,6 +2509,43 @@ impl State {
                 if dispatch.dispatched_at_unix_ms < job.created_at_unix_ms {
                     return Err(ControlError::InvalidField("dispatched_at_unix_ms"));
                 }
+                Ok(())
+            }
+            Event::JobAttemptRecorded(attempt) => {
+                validate_id(&attempt.tenant_id, "tenant_id")
+                    .map_err(|_| ControlError::InvalidField("tenant_id"))?;
+                validate_id(&attempt.job_id, "job_id")
+                    .map_err(|_| ControlError::InvalidField("job_id"))?;
+                if attempt.attempt == 0
+                    || attempt.status.is_empty()
+                    || attempt.status.len() > 32
+                    || !is_lower_hex_64(&attempt.result_hash)
+                {
+                    return Err(ControlError::InvalidField("attempt"));
+                }
+                if let Some(code) = &attempt.error_code {
+                    validate_error_code(code, "error_code")
+                        .map_err(|_| ControlError::InvalidField("error_code"))?;
+                }
+                validate_timestamp(attempt.recorded_at_unix_ms)?;
+                if let Some(at) = attempt.acknowledged_at_unix_ms {
+                    validate_timestamp(at)?;
+                }
+                Ok(())
+            }
+            Event::JobResultAcknowledged(ack) => {
+                validate_id(&ack.tenant_id, "tenant_id")
+                    .map_err(|_| ControlError::InvalidField("tenant_id"))?;
+                validate_id(&ack.job_id, "job_id")
+                    .map_err(|_| ControlError::InvalidField("job_id"))?;
+                if ack.attempt == 0
+                    || ack.ack_id.is_empty()
+                    || ack.ack_id.len() > MAX_ACK_ID_CHARS
+                    || ack.ack_id.chars().any(char::is_control)
+                {
+                    return Err(ControlError::InvalidField("ack_id"));
+                }
+                validate_timestamp(ack.acknowledged_at_unix_ms)?;
                 Ok(())
             }
             Event::JobStateChanged(transition) => {
@@ -2851,6 +3013,22 @@ impl State {
                 job.session_id = Some(dispatch.session_id.clone());
                 job.dispatched_at_unix_ms = Some(dispatch.dispatched_at_unix_ms);
             }
+            Event::JobAttemptRecorded(attempt) => {
+                self.attempts
+                    .entry((attempt.tenant_id.clone(), attempt.job_id.clone()))
+                    .or_default()
+                    .push(attempt.clone());
+            }
+            Event::JobResultAcknowledged(ack) => {
+                if let Some(attempts) = self
+                    .attempts
+                    .get_mut(&(ack.tenant_id.clone(), ack.job_id.clone()))
+                    && let Some(attempt) = attempts.iter_mut().find(|a| a.attempt == ack.attempt)
+                {
+                    attempt.acknowledged_at_unix_ms = Some(ack.acknowledged_at_unix_ms);
+                    attempt.ack_id = Some(ack.ack_id.clone());
+                }
+            }
             Event::JobStateChanged(transition) => {
                 let job = self
                     .jobs
@@ -3293,6 +3471,11 @@ fn generate_token() -> Result<String, ControlError> {
     Ok(token)
 }
 
+/// Hash opaque result bytes into a bounded, comparable result identity.
+pub fn result_hash(bytes: &[u8]) -> String {
+    sha256_hex(bytes)
+}
+
 fn sha256_hex(bytes: &[u8]) -> String {
     let digest = Sha256::digest(bytes);
     let mut output = String::with_capacity(64);
@@ -3535,12 +3718,12 @@ mod tests {
 
     static NEXT_DIR: AtomicU64 = AtomicU64::new(0);
 
-    struct TempDir {
-        path: PathBuf,
+    pub(super) struct TempDir {
+        pub(super) path: PathBuf,
     }
 
     impl TempDir {
-        fn new() -> Self {
+        pub(super) fn new() -> Self {
             let unique = NEXT_DIR.fetch_add(1, Ordering::Relaxed);
             let nanos = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
@@ -3567,7 +3750,7 @@ mod tests {
         }
     }
 
-    const NOW: u64 = 1_000_000;
+    pub(super) const NOW: u64 = 1_000_000;
     const PARAM_HASH: &str = "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a";
 
     fn public_key() -> String {
@@ -3589,7 +3772,7 @@ mod tests {
             .expect("binding")
     }
 
-    fn seed(store: &mut ControlStore) {
+    pub(super) fn seed(store: &mut ControlStore) {
         store
             .register_host("tenant-a", "host-1", "prod", NOW)
             .expect("host");
@@ -3611,7 +3794,7 @@ mod tests {
             .expect("issue")
     }
 
-    fn create_job(store: &mut ControlStore, tenant: &str, job_id: &str) -> ControlJob {
+    pub(super) fn create_job(store: &mut ControlStore, tenant: &str, job_id: &str) -> ControlJob {
         store
             .create_job(
                 tenant,
@@ -5781,5 +5964,62 @@ mod tests {
         assert!(result_transition(ResultStatus::Unspecified, None).is_err());
         assert!(result_transition(ResultStatus::Ok, Some("agent_error")).is_err());
         assert!(result_transition(ResultStatus::Failed, None).is_err());
+    }
+}
+
+#[cfg(test)]
+mod attempt_tests {
+    use super::tests::{NOW, TempDir, create_job, seed};
+    use super::*;
+
+    const HASH: &str = "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a";
+
+    #[test]
+    fn attempts_and_acknowledgements_are_durable_and_bounded() {
+        let dir = TempDir::new();
+        let path = dir.path.join("control.jsonl");
+        {
+            let mut store = ControlStore::open(&path).expect("open");
+            seed(&mut store);
+            create_job(&mut store, "tenant-a", "job-1");
+            let first = store
+                .record_attempt("tenant-a", "job-1", "Ok", HASH, None, NOW + 2)
+                .expect("first attempt");
+            assert_eq!(first.attempt, 1);
+            assert_eq!(first.result_hash, HASH);
+            store
+                .acknowledge_attempt("tenant-a", "job-1", 1, "ack-1", NOW + 3)
+                .expect("ack");
+            // Same ack id is idempotent; a different one advances the record.
+            store
+                .acknowledge_attempt("tenant-a", "job-1", 1, "ack-1", NOW + 4)
+                .expect("idempotent ack");
+            assert_eq!(store.attempts("tenant-a", "job-1").len(), 1);
+            assert_eq!(
+                store.attempts("tenant-a", "job-1")[0].ack_id.as_deref(),
+                Some("ack-1")
+            );
+            let second = store
+                .record_attempt("tenant-a", "job-1", "Ok", &"a".repeat(64), None, NOW + 5)
+                .expect("second attempt");
+            assert_eq!(second.attempt, 2);
+        }
+        let store = ControlStore::open(&path).expect("reopen");
+        let attempts = store.attempts("tenant-a", "job-1");
+        assert_eq!(attempts.len(), 2);
+        assert_eq!(attempts[0].attempt, 1);
+        assert_eq!(attempts[0].ack_id.as_deref(), Some("ack-1"));
+        assert_eq!(attempts[1].attempt, 2);
+
+        drop(store);
+        let mut store = ControlStore::open(&path).expect("reopen again");
+        let error = store
+            .record_attempt("tenant-a", "job-1", "Ok", "not-a-hash", None, NOW + 6)
+            .expect_err("invalid hash");
+        assert!(matches!(error, ControlError::InvalidField("attempt")));
+        let error = store
+            .acknowledge_attempt("tenant-a", "job-1", 99, "ack-x", NOW + 6)
+            .expect_err("unknown attempt");
+        assert!(matches!(error, ControlError::NotFound { .. }));
     }
 }

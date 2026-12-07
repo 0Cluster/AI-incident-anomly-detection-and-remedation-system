@@ -614,7 +614,8 @@ fn verify(args: &[String]) -> Result<(), String> {
     if let (Ok(bootstrap), Ok(enabled)) = (
         std::env::var("KAFKA_BOOTSTRAP_SERVERS"),
         std::env::var("JOBS_COMPLETED_ENABLED"),
-    ) && enabled == "1" && !bootstrap.is_empty()
+    ) && enabled == "1"
+        && !bootstrap.is_empty()
     {
         match agent_kafka::KafkaMetricProducer::new(&bootstrap, "ops-control-jobs") {
             Ok(producer) => {
@@ -631,9 +632,8 @@ fn verify(args: &[String]) -> Result<(), String> {
                         .enable_all()
                         .build();
                     if let Ok(runtime) = runtime
-                        && let Err(error) = runtime.block_on(
-                            agent_kafka::publish_job_completion(&producer, &event),
-                        )
+                        && let Err(error) =
+                            runtime.block_on(agent_kafka::publish_job_completion(&producer, &event))
                     {
                         eprintln!("jobs.completed.v1 publication failed: {error}");
                     }

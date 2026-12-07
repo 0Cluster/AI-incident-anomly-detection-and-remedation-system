@@ -281,10 +281,7 @@ impl JobCompletionEvent {
 
     fn validate(&self) -> Result<(), PublishError> {
         let bounded = |value: &str, field: &'static str| {
-            if value.is_empty()
-                || value.len() > 256
-                || value.chars().any(char::is_control)
-            {
+            if value.is_empty() || value.len() > 256 || value.chars().any(char::is_control) {
                 Err(PublishError::InvalidPayload(field))
             } else {
                 Ok(())
@@ -345,10 +342,11 @@ mod job_completion_tests {
             key: &str,
             payload: &[u8],
         ) -> Result<(), PublishError> {
-            self.records
-                .lock()
-                .expect("lock")
-                .push((topic.to_owned(), key.to_owned(), payload.to_vec()));
+            self.records.lock().expect("lock").push((
+                topic.to_owned(),
+                key.to_owned(),
+                payload.to_vec(),
+            ));
             Ok(())
         }
     }
@@ -356,8 +354,13 @@ mod job_completion_tests {
     #[tokio::test]
     async fn publishes_a_bounded_terminal_contract() {
         let event = JobCompletionEvent::new(
-            "tenant-a", "job-1", "service.restart", "succeeded",
-            "kvm:helper:verified", None, 1_700_000_000_000,
+            "tenant-a",
+            "job-1",
+            "service.restart",
+            "succeeded",
+            "kvm:helper:verified",
+            None,
+            1_700_000_000_000,
         )
         .expect("event");
         let publisher = Recording::default();
@@ -378,22 +381,53 @@ mod job_completion_tests {
 
     #[test]
     fn invalid_contracts_are_rejected() {
-        assert!(JobCompletionEvent::new(
-            "tenant-a", "job-1", "service.restart", "running", "e", None, 1,
-        )
-        .is_err());
-        assert!(JobCompletionEvent::new(
-            "tenant-a", "job-1", "service.restart", "succeeded", "", None, 1,
-        )
-        .is_err());
-        assert!(JobCompletionEvent::new(
-            "tenant-a", "job-1", "service.restart", "succeeded", "e", None, 0,
-        )
-        .is_err());
-        assert!(JobCompletionEvent::new(
-            "tenant-a", "job-1", "service.restart", "succeeded", "e",
-            Some("a".repeat(257)), 1,
-        )
-        .is_err());
+        assert!(
+            JobCompletionEvent::new(
+                "tenant-a",
+                "job-1",
+                "service.restart",
+                "running",
+                "e",
+                None,
+                1,
+            )
+            .is_err()
+        );
+        assert!(
+            JobCompletionEvent::new(
+                "tenant-a",
+                "job-1",
+                "service.restart",
+                "succeeded",
+                "",
+                None,
+                1,
+            )
+            .is_err()
+        );
+        assert!(
+            JobCompletionEvent::new(
+                "tenant-a",
+                "job-1",
+                "service.restart",
+                "succeeded",
+                "e",
+                None,
+                0,
+            )
+            .is_err()
+        );
+        assert!(
+            JobCompletionEvent::new(
+                "tenant-a",
+                "job-1",
+                "service.restart",
+                "succeeded",
+                "e",
+                Some("a".repeat(257)),
+                1,
+            )
+            .is_err()
+        );
     }
 }

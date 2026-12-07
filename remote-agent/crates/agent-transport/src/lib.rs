@@ -1183,6 +1183,29 @@ impl TransportService {
                     {
                         return Some(server_error(error.code(), &result.job_id));
                     }
+                    if !terminal {
+                        // Record the exact result identity and the bounded
+                        // acknowledgement used to bind this delivery. Store
+                        // failures are logged, never reported as a bad result.
+                        let hash = agent_control::result_hash(&result.payload_json);
+                        let attempt = format!("{}-{}", result.job_id, hash);
+                        if let Ok(recorded) = store.record_attempt(
+                            &tenant,
+                            &result.job_id,
+                            &format!("{status:?}"),
+                            &hash,
+                            error_code,
+                            now_ms,
+                        ) {
+                            let _ = store.acknowledge_attempt(
+                                &tenant,
+                                &result.job_id,
+                                recorded.attempt,
+                                &attempt,
+                                now_ms,
+                            );
+                        }
+                    }
                 }
                 Some(match outcome {
                     Ok(ack) => server_message(server_message::Body::ResultAck(ack)),
