@@ -25,7 +25,7 @@ mode only permits plan files there. A build agent should mirror it to
 ## Verified baseline (2026-12-07, this build)
 
 ```text
-Rust    cargo fmt --check + clippy -D warnings PASS   392 tests, 0 failed
+Rust    cargo fmt --check + clippy -D warnings PASS   396 tests, 0 failed
 Java    mvn test                                      295 tests, 0 failures, 0 errors (26 opt-in skipped)
 Python  ruff check + mypy PASS                        188 passed, 5 skipped (no Qdrant/Redis/live provider)
 MySQL   V4 JDBC integration (real 8.0.40 container)   2 tests passed
@@ -50,7 +50,7 @@ and Trino were last verified in earlier increments, not in the service increment
 | 1 Key custody | [x] local | `agent-keycustody` (file/memory/mock-PKCS#11), custody-backed `GrantIssuer` |
 | 2 Certificate lifecycle | [~] local | client CRL cache, renewal scheduler, ACME and EST clients, OCSP client with local responder fixture, `GetRevocationList` RPC, HTTPS CRL fetcher, CRL-enforcing rustls verifier, and a bounded CRL distribution endpoint; a live CA/EST server and live certificate installation remain |
 | 3 Service data plane | [~] local | full Rust data plane, bounded Prometheus exposition, MySQL V4 metadata, metadata REST routes and retention, Rust MCP stdio bridge, Python AI bridge, and a live two-service acceptance fixture (container + user unit: discovery, metrics, health transitions, restart detection); incident/AI/diagnostic steps remain fixture-backed |
-| 4 Flink job | [~] local | `ServiceAnomalyJob` + Kafka source/sink schemas + keyed state/cooldown + detector-state refactor + Java anomaly-to-incident consumer with DLQ + durable detector rule loading; the agent metric producer remains |
+| 4 Flink job | [~] local | `ServiceAnomalyJob` + Kafka source/sink schemas + keyed state/cooldown + detector-state refactor + Java anomaly-to-incident consumer with DLQ + durable detector rule loading + Rust metric producer to `services.metrics.v1`; correlation and trend/seasonality remain |
 | 5 OTel/Langfuse | [~] local | Python OTLP/HTTP + Langfuse adapters; Java OTLP exporter + traceparent; Rust OTLP exporter + W3C context; bounded Prometheus/OTel/Grafana Compose profiles (YAML-validated, not run here) |
 | 6 OIDC/JWT | [~] local | Rust `agent-authn` + `OidcAuth`; Java `OidcAuthenticator`; browser login with PKCE, bounded sessions, and CSRF; loopback JWKS issuer fixture exercised by both verifiers for real HTTP fetch, rotation, and fail-closed revocation, plus exact role checks; a production IdP and refresh/revocation remain |
 | 7 Real helper | [x] local | `ops-helper` binary with peer UID check, grant verification, bounded `/proc` backend, hash-chained audit, and a real Landlock+seccomp+capability-drop sandbox verified unprivileged (ABI 10); one narrow mutating `service.restart` with an exact unit allowlist, direct `systemctl` execution, bounded timeout, unknown-outcome handling, post-execution active-state verification, and node-agent-to-helper forwarding over the Unix socket; installed as a socket-activated root systemd service on a KVM guest (Landlock ABI 11) and verified there: allowlisted restart changed the unit's `MainPID`, non-allowlisted denial, read-only diagnostics, `verified` result, audit chain; cross-UID rejection and install scripts remain |
@@ -111,8 +111,11 @@ tests that exist now, not documentation claims.
 - [x] Anomaly-to-incident consumer in Java: bounded parsing/identity checks,
       deterministic incident identity, idempotent MySQL creation, lifecycle
       events, bounded retry, DLQ, and explicit commits
-- [ ] Metric producer from the agent to `services.metrics.v1`; correlation and
-      trend/seasonality
+- [x] Service metric producer: the Rust control plane receives bounded metric
+      reports from agents, stores them authoritatively, and optionally projects
+      flat, bounded samples to `services.metrics.v1` for Flink (`rdkafka` with
+      an async publisher seam; broker failures are non-fatal). Correlation and
+      trend/seasonality remain
 - [x] Runtime-configurable detector rules from a durable rule table: the V4
       `service_detector_configs` row is resolved to the highest valid version,
       every numeric field is validated against the detector's own bounds, an
@@ -389,7 +392,7 @@ tests that exist now, not documentation claims.
 
 ## N. Testing and performance
 
-- [x] Unit/integration tests (Rust 392, Java 299 with 26 opt-in skipped, Python
+- [x] Unit/integration tests (Rust 396, Java 299 with 26 opt-in skipped, Python
       188 passed with 5 opt-in skipped)
 - [x] Loopback mTLS, Unix socket, MySQL, Kafka integration tests
 - [x] Replay/tamper/tenant/revocation/approval/prompt-injection cases
@@ -530,10 +533,9 @@ reordered only where the dependency column allows it.
   validation, deterministic anomaly/incident identity, idempotent MySQL
   incident creation, at-least-once `incidents.updated.v1` lifecycle events,
   bounded retry, DLQ handoff, and explicit offset commits.
-- Remaining: Kafka producer from the Rust agent to `services.metrics.v1`
-  (the agent currently reports metrics over gRPC to the control store only),
-  cross-metric correlation, trend/seasonality, and Flink
-  restart-from-checkpoint tests.
+- Remaining: cross-metric correlation, trend/seasonality, and Flink
+  restart-from-checkpoint tests. The Rust control plane now projects received
+  metrics to `services.metrics.v1`.
 
 ## Batch 5 — OTel and Langfuse exporters (§6)
 

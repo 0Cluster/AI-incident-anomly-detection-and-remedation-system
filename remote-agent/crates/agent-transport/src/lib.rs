@@ -374,6 +374,9 @@ struct Inner {
     certificate_authority: Mutex<Option<Arc<Mutex<CertificateAuthority>>>>,
     session_config: Mutex<SessionConfig>,
     metrics: TransportMetrics,
+    /// Optional downstream projection of received metrics. It is never part
+    /// of the authoritative control store or of result acknowledgement.
+    metric_publisher: Mutex<Option<std::sync::Arc<dyn agent_kafka::MetricPublisher>>>,
 }
 
 /// Cloneable gRPC service and control-side handle.
@@ -405,6 +408,7 @@ impl TransportService {
                 certificate_authority: Mutex::new(None),
                 session_config: Mutex::new(SessionConfig::default()),
                 metrics: TransportMetrics::default(),
+                metric_publisher: Mutex::new(None),
             }),
         }
     }
@@ -440,6 +444,19 @@ impl TransportService {
             *current = config;
         }
         Ok(self)
+    }
+
+    /// Add a downstream metric publisher. Publication is best effort: a
+    /// broker failure is logged but never rewrites the durable control store
+    /// or changes an agent result.
+    pub fn with_metric_publisher(
+        self,
+        publisher: std::sync::Arc<dyn agent_kafka::MetricPublisher>,
+    ) -> Self {
+        if let Ok(mut current) = self.inner.metric_publisher.lock() {
+            *current = Some(publisher);
+        }
+        self
     }
 
     /// Choose how a failed send is reflected in durable job state.
@@ -1295,9 +1312,10 @@ impl TransportService {
                         session.agent_id().to_owned(),
                     )
                 };
-                let samples = report
+                let samples: Vec<agent_control::ManagedMetricSample> = report
                     .samples
                     .iter()
+                    .take(agent_kafka::MAX_SAMPLES_PER_REPORT)
                     .map(|sample| agent_control::ManagedMetricSample {
                         service_id: sample.service_id.clone(),
                         instance_id: sample.instance_id.clone(),
@@ -1320,20 +1338,40 @@ impl TransportService {
                         }),
                     })
                     .collect();
-                let mut authority = self.inner.authority.lock().ok()?;
-                let EnrollmentSource::Durable(store) = &mut *authority else {
-                    return Some(server_error("service_metrics_requires_durable_store", ""));
+                let publisher = self.inner.metric_publisher.lock().ok()?.clone();
+                let outcome = {
+                    let mut authority = self.inner.authority.lock().ok()?;
+                    let EnrollmentSource::Durable(store) = &mut *authority else {
+                        return Some(server_error("service_metrics_requires_durable_store", ""));
+                    };
+                    store.record_service_metrics(
+                        &identity.0,
+                        &identity.1,
+                        &identity.2,
+                        observed,
+                        samples.clone(),
+                    )
                 };
-                match store.record_service_metrics(
-                    &identity.0,
-                    &identity.1,
-                    &identity.2,
-                    observed,
-                    samples,
-                ) {
-                    Ok(_) => None,
-                    Err(error) => Some(server_error(error.code(), "")),
+                if let Err(error) = outcome {
+                    return Some(server_error(error.code(), ""));
                 }
+                // Downstream projection only. A failed publish never rewrites
+                // the durable record or the agent's acknowledgement.
+                if let Some(publisher) = publisher {
+                    for stored in &samples {
+                        for (key, payload) in
+                            agent_kafka::service_metric_payload(&identity.0, &identity.1, stored)
+                        {
+                            if let Err(error) = publisher
+                                .publish(agent_kafka::SERVICES_METRICS_TOPIC, &key, &payload)
+                                .await
+                            {
+                                eprintln!("service metric publication failed: {error}");
+                            }
+                        }
+                    }
+                }
+                None
             }
             agent_message::Body::ServiceHealth(report) => {
                 if agent_contracts::validate_service_health(&report).is_err() {
@@ -1569,16 +1607,16 @@ mod tests {
     use tokio::net::TcpListener;
     use tokio_stream::wrappers::TcpListenerStream;
 
-    struct TestPki {
-        ca_pem: String,
-        server_cert_pem: String,
-        server_key_pem: String,
-        client_cert_pem: String,
-        client_key_pem: String,
+    pub(super) struct TestPki {
+        pub(super) ca_pem: String,
+        pub(super) server_cert_pem: String,
+        pub(super) server_key_pem: String,
+        pub(super) client_cert_pem: String,
+        pub(super) client_key_pem: String,
     }
 
     impl TestPki {
-        fn generate() -> Self {
+        pub(super) fn generate() -> Self {
             let ca_key = KeyPair::generate().expect("ca key");
             let mut ca_params = CertificateParams::new(Vec::<String>::new()).expect("ca params");
             ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
@@ -1707,7 +1745,7 @@ mod tests {
         values.iter().map(|value| (*value).to_owned()).collect()
     }
 
-    fn hello(token: &str) -> AgentMessage {
+    pub(super) fn hello(token: &str) -> AgentMessage {
         AgentMessage {
             protocol_version: PROTOCOL_VERSION,
             body: Some(agent_message::Body::Hello(AgentHello {
@@ -2827,5 +2865,169 @@ mod tests {
             }
             other => panic!("expected server error, got {other:?}"),
         }
+    }
+}
+
+#[cfg(test)]
+mod kafka_publisher_tests {
+    use super::*;
+    use agent_enrollment::MIN_TTL_MS;
+    use agent_kafka::{MetricPublisher, PublishError};
+    use async_trait::async_trait;
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+    use tokio::net::TcpListener;
+    use tokio_stream::wrappers::TcpListenerStream;
+
+    use super::tests::{TestPki, hello};
+
+    #[derive(Default)]
+    struct RecordingPublisher {
+        records: Mutex<Vec<(String, String, Vec<u8>)>>,
+    }
+
+    #[async_trait]
+    impl MetricPublisher for RecordingPublisher {
+        async fn publish(
+            &self,
+            topic: &str,
+            key: &str,
+            payload: &[u8],
+        ) -> Result<(), PublishError> {
+            self.records.lock().expect("lock").push((
+                topic.to_owned(),
+                key.to_owned(),
+                payload.to_vec(),
+            ));
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn received_metrics_are_projected_to_the_metrics_topic() {
+        let directory = std::env::temp_dir().join(format!(
+            "agent-transport-metrics-{}-{}",
+            std::process::id(),
+            now_unix_ms()
+        ));
+        std::fs::create_dir_all(&directory).expect("temp dir");
+        let mut store = ControlStore::open(directory.join("control.jsonl")).expect("store");
+        store
+            .register_host("tenant-a", "host-1", "prod", now_unix_ms())
+            .expect("host");
+        store
+            .register_agent(
+                "tenant-a",
+                "host-1",
+                "agent-1",
+                "a".repeat(64),
+                now_unix_ms(),
+            )
+            .expect("agent");
+        let journal = Journal::open(directory.join("journal.jsonl")).expect("journal");
+        let recording = Arc::new(RecordingPublisher::default());
+        let service = TransportService::with_control_store(store, journal)
+            .with_metric_publisher(recording.clone());
+
+        let issued = service
+            .issue_enrollment(
+                "tenant-a",
+                "host-1",
+                "prod",
+                "agent-1",
+                std::collections::BTreeSet::from(["host.uptime.inspect".to_owned()]),
+                MIN_TTL_MS,
+                now_unix_ms(),
+            )
+            .expect("enrollment");
+        let token = issued.expose_secret().to_owned();
+
+        let pki = TestPki::generate();
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let address = listener.local_addr().expect("addr");
+        let tls = server_tls_config(&pki.server_cert_pem, &pki.server_key_pem, &pki.ca_pem);
+        let router = tonic::transport::Server::builder()
+            .tls_config(tls)
+            .expect("tls")
+            .add_service(server(service));
+        let handle = tokio::spawn(async move {
+            let _ = router
+                .serve_with_incoming(TcpListenerStream::new(listener))
+                .await;
+        });
+
+        let tls = client_tls_config(
+            &pki.ca_pem,
+            &pki.client_cert_pem,
+            &pki.client_key_pem,
+            "localhost",
+        );
+        let channel = Channel::from_shared(format!("https://localhost:{}", address.port()))
+            .expect("endpoint")
+            .tls_config(tls)
+            .expect("client tls")
+            .connect()
+            .await
+            .expect("connect");
+        let mut client = client(channel);
+        let (sender, receiver) = mpsc::channel(8);
+        sender.send(hello(&token)).await.expect("hello");
+        let mut stream = client
+            .open(ReceiverStream::new(receiver))
+            .await
+            .expect("open")
+            .into_inner();
+        let _server_hello = stream
+            .message()
+            .await
+            .expect("server hello")
+            .expect("frame");
+
+        sender
+            .send(AgentMessage {
+                protocol_version: PROTOCOL_VERSION,
+                body: Some(agent_message::Body::ServiceMetrics(
+                    agent_contracts::v1::ServiceMetricsReport {
+                        samples: vec![agent_contracts::v1::ServiceMetricSample {
+                            service_id: "unit:worker".to_owned(),
+                            instance_id: "worker-1".to_owned(),
+                            pid: 42,
+                            sampled_at_unix_ms: now_unix_ms(),
+                            cpu_percent: Some(12.5),
+                            rss_kib: Some(8192),
+                            threads: None,
+                            fd_count: None,
+                            uptime_ms: None,
+                            vsz_kib: None,
+                            io_read_bytes: None,
+                            io_write_bytes: None,
+                            pressure: None,
+                        }],
+                    },
+                )),
+            })
+            .await
+            .expect("metrics report");
+
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let records = recording.records.lock().expect("lock").clone();
+        handle.abort();
+        let _ = std::fs::remove_dir_all(&directory);
+
+        assert_eq!(
+            records.len(),
+            2,
+            "expected cpu and rss samples: {records:?}"
+        );
+        assert!(
+            records
+                .iter()
+                .all(|(topic, _, _)| topic == agent_kafka::SERVICES_METRICS_TOPIC)
+        );
+        assert!(
+            records
+                .iter()
+                .all(|(_, key, _)| key.starts_with("tenant-a|host-1|unit:worker|worker-1|"))
+        );
     }
 }

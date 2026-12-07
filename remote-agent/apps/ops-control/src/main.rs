@@ -769,6 +769,23 @@ async fn serve(args: &[String]) -> Result<(), String> {
     let transport = TransportService::with_control_store(store, journal)
         .require_authorization(GrantVerifier::new(trusted))
         .with_certificate_authority(authority);
+    // Optional downstream projection of received service metrics to Kafka.
+    // No broker connection is created unless both settings are present.
+    let transport = match (
+        std::env::var("KAFKA_BOOTSTRAP_SERVERS").ok(),
+        std::env::var("SERVICES_METRICS_ENABLED").ok(),
+    ) {
+        (Some(bootstrap), Some(enabled)) if enabled == "1" && !bootstrap.is_empty() => {
+            match agent_kafka::KafkaMetricProducer::new(&bootstrap, "ops-control-metrics") {
+                Ok(publisher) => transport.with_metric_publisher(std::sync::Arc::new(publisher)),
+                Err(error) => {
+                    eprintln!("metric publisher unavailable: {error}");
+                    transport
+                }
+            }
+        }
+        _ => transport,
+    };
 
     let tls = server_tls_config(
         read(&dir.join("server.pem"))?,

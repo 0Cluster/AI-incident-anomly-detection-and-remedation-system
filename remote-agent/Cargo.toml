@@ -30,6 +30,7 @@ members = [
   "crates/agent-policy",
   "crates/agent-diagnostics",
   "crates/agent-journal",
+  "crates/agent-kafka",
   "crates/agent-core",
   "apps/node-agent",
   "apps/ops-console",
@@ -73,6 +74,9 @@ agent-policy = { path = "crates/agent-policy" }
 agent-protocol = { path = "crates/agent-protocol" }
 agent-session = { path = "crates/agent-session" }
 agent-transport = { path = "crates/agent-transport" }
+agent-kafka = { path = "crates/agent-kafka" }
+async-trait = "0.1"
+rdkafka = { version = "0.37", default-features = false, features = ["cmake-build", "libz", "ssl", "tokio"] }
 getrandom = "=0.4.3"
 ring = "=0.17.14"
 rustls = { version = "=0.23.48", default-features = false, features = ["ring", "std"] }
