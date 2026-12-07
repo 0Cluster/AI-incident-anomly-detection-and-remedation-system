@@ -391,6 +391,16 @@ persistence in the control store and dispatch, `--arguments` in the control CLI,
 and one canonical parameter-hash definition shared by the control plane,
 session, and gate.
 
+Two-VM validation followed, with a second KVM guest cloned from the first and
+the control plane on one guest, the agent on the other. A queued job completed
+and verified. A real network partition was then created with
+`virsh domif-setlink` while a helper-backed restart was in flight: after the
+link healed, TCP recovery delivered exactly one result and the job succeeded.
+In a second run the control plane was killed during the partition; the job
+remained `Dispatched`, a reconnected agent got no blind retry, and the operator
+reconciled it to `UnknownOutcome` while the unit had restarted exactly once.
+Frame-level fault injection and per-process network attribution remain open.
+
 #### Fleet harness
 
 `agent-fleet-tests` runs several real `AgentRunner` tasks against one

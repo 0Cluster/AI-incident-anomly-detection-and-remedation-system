@@ -33,6 +33,8 @@ Sandbox unprivileged ops-helper sandbox-check         Landlock ABI 10, seccomp, 
 VPS     single KVM guest, split topology              job dispatched and recorded Succeeded
 KVM     root helper as socket-activated service      restart verified, allowlist denial, read-only op, audit chain (Landlock ABI 11)
 KVM     full loop op→agent→helper→systemctl          job Succeeded, MainPID changed, audit completed/verified
+KVM×2   control plane on VM1, agent on VM2            job dispatched and verified Succeeded
+KVM×2   network partition (domif-setlink)             healed: one result, Succeeded; persistent + server restart: Dispatched → no retry → UnknownOutcome
 Host    Arch Linux, Intel i3-10110U, 7.7 GiB RAM, Rust 1.99.0, Java 21, Python 3.14.8
 Deps    crates.io index reachable; PyPI and Maven Central reachable
 ```
@@ -389,11 +391,21 @@ tests that exist now, not documentation claims.
 - [x] Idle and one-shot resource measurements
 - [~] In-process fleet/fault harness (3 agents, denied enrollment, aborted
       agent, unknown-outcome reconciliation, no blind retry); frame-level fault
-      proxy, network partition, control-plane restart, soak, and load remain
-- [~] Split agent/control-plane topology verified on a single KVM/VPS guest
+      proxy, soak, and load remain. A real two-VM network partition and a
+      control-plane restart were exercised on KVM (see below)
+- [x] Split agent/control-plane topology verified on a single KVM/VPS guest
       (agent on the guest, control plane on the host; job dispatched and
-      recorded `Succeeded`). Multi-VPS/network-partition validation is not
-      possible in this environment, and per-process network measurement remains
+      recorded `Succeeded`) and then across two KVM guests: control plane on
+      `archlinux` (`192.168.122.36`), agent on the clone `archlinux2`
+      (`192.168.122.241`); job dispatched and verified `Succeeded`.
+- [x] Real network partition across the two KVM guests (`virsh domif-setlink`):
+      with a helper-backed restart in flight, the link was cut. In the healed
+      case the result was delivered exactly once after TCP recovery and the job
+      reached `Succeeded`. In the persistent case the control plane was killed
+      during the partition: the job stayed `Dispatched`, a reconnected agent
+      received no re-dispatch, the operator reconciled it `UnknownOutcome`, and
+      the unit had been restarted exactly once. Per-process network measurement
+      remains open
 - [x] Property-based tests for the journal and control-plane state machines and
       leases using a deterministic xorshift generator (no new dependency):
       random operation sequences never escape the transition rules, rejected
@@ -589,12 +601,16 @@ duplicate binary.
 foundation.
 
 - Implemented: multiple distinct agent identities, enrollment isolation,
-  aborted-agent unknown-outcome reconciliation, no blind retry, and a verified
-  single-KVM split topology via `ops-control`.
-- Remaining: frame loss/duplication/reordering/delay proxy, agent and control-
-  plane restarts, lost acknowledgements, revocation during execution, lost
-  results, network partition, and multi-VPS validation (external). Property-
-  based journal/control-plane state-machine tests are implemented.
+  aborted-agent unknown-outcome reconciliation, no blind retry, a verified
+  single-KVM split topology via `ops-control`, and two-VM validation:
+  control plane on one KVM guest and agent on a cloned second guest, plus a
+  real `virsh domif-setlink` network partition. The healed partition delivered
+  one result after TCP recovery; the persistent partition with a control-plane
+  restart left the job `Dispatched`, got no blind re-dispatch on reconnect, and
+  was reconciled `UnknownOutcome` while the unit had restarted exactly once.
+- Remaining: frame loss/duplication/reordering/delay proxy, lost
+  acknowledgements, revocation during execution, and soak/load. Property-based
+  journal/control-plane state-machine tests are implemented.
 
 ## Batch 9 — Operator frontend and Java read APIs (§9)
 
@@ -630,8 +646,8 @@ foundation.
 [!] Public CA / real ACME or EST endpoint and OCSP responder
 [!] Hosted LLM/embedding quality (stub + mock only; no credentials)
 [!] Real Langfuse/OTel collector deployment (local stubs + optional Compose profile)
-[!] Multi-VPS/network-partition validation (single-VPS split topology verified;
-    a second node is unavailable)
+[!] Production multi-host deployment (two KVM guests and a real network
+    partition were validated; per-process network attribution remains)
 [!] Production identity provider (local issuer/JWKS only)
 [!] Individual runtime verification of every systemd sandbox setting (the full
     hardened unit ran successfully on the KVM guest, but settings were not

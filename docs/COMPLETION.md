@@ -17,6 +17,8 @@ per-item state is tracked in [plan.md](plan.md).
 | `ops-helper sandbox-check --profile service-control` | fixed binary runs; another binary, writes, and TCP connect denied; seccomp + capability drop + Landlock active |
 | KVM guest root helper | socket-activated root service; 3 consecutive live runs passed: allowlisted restart (MainPID changed), allowlist denial, read-only diagnostics, `verified`, audit chain (Landlock ABI 11) |
 | KVM full loop | control plane (host) → agent (guest) → root helper (guest) → `systemctl restart` → `is-active` → job `Succeeded`; MainPID 5032 → 5192, audit `completed`/`verified` |
+| KVM two-VM split | control plane on `archlinux` (.36), agent on cloned `archlinux2` (.241); job dispatched and verified `Succeeded` |
+| KVM network partition | `virsh domif-setlink` mid-restart; healed: one result and `Succeeded`; persistent + control-plane kill: `Dispatched` → no re-dispatch → reconciled `UnknownOutcome`, unit restarted once |
 
 ## Increments in this build
 
@@ -117,7 +119,9 @@ local host, measured with `getrusage(RUSAGE_CHILDREN)`: maximum RSS 12.5 MiB,
   delegation for MCP.
 - Hosted LLM/embedding providers, a deployed OTel collector/Langfuse,
   Prometheus/Grafana images, or a Kafka/MySQL cluster.
-- Multi-VPS behavior, network partitions, and per-process network attribution.
+- Production multi-host behavior and per-process network attribution. (A
+  two-VM split and a real network partition were verified on KVM; frame-level
+  fault injection and soak/load remain.)
 
 ## Remaining local work (tracked in plan.md)
 

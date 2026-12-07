@@ -126,6 +126,33 @@ chain recorded `completed`/`verified` (seq 20).
 Not verified: rejection of a peer outside `allowed-uid` (cross-UID), and any
 production-host deployment.
 
+## Two-VM split and network partition on KVM
+
+A second KVM guest was cloned from the first (`archlinux2`, `192.168.122.241`)
+while the first (`archlinux`, `192.168.122.36`) was shut down. The control
+plane ran on the first guest and the unprivileged agent on the clone, with UFW
+opened only for `192.168.122.0/24:7443`.
+
+- Baseline: a queued `host.uptime.inspect` job was dispatched, reported, and
+  explicitly verified to `Succeeded`.
+- Healed partition: a helper-backed `service.restart` was dispatched, and the
+  clone's virtual link was cut with `virsh domif-setlink ... down` while the
+  privileged helper was still running the restart. After the link was restored,
+  TCP retransmission delivered the single result; the job reached `Verifying`
+  and then `Succeeded`, and the unit had restarted once.
+- Persistent partition with control-plane restart: the link was cut the same
+  way and the control plane was killed during the partition. The helper still
+  completed and verified the restart (the unit's `MainPID` changed), but the
+  agent observed a connection reset and could not deliver a result. The job
+  stayed `Dispatched`; after the link was restored a freshly connected agent
+  received no re-dispatch of that job. It was explicitly reconciled to
+  `UnknownOutcome` with reason `network_partition`, and the unit had restarted
+  exactly once.
+
+The KVM guests are development VMs; this is not a production network-partition
+claim. Frame loss/duplication/reordering and per-process network attribution
+remain unverified.
+
 ## Split topology on a single KVM/VPS guest
 
 Verified: the control plane (`ops-control`) ran on this host and the
