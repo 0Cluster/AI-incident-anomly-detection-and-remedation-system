@@ -601,31 +601,7 @@ tests wherever the runtime enforces them.
 
 ---
 
-## 14. Interview quick answers
-
-**Why Kafka and Flink instead of calling the LLM per event?** Stream processing
-is deterministic, scalable and replayable; LLM calls are slow, costly and
-nondeterministic, so they are reserved for investigation.
-
-**Why Rust for the agent?** A small, bounded, memory-safe host process with
-explicit error handling and a compact footprint. Rust does not replace
-authorization or sandboxing.
-
-**Why can't the AI run shell commands?** Model output is untrusted and prompt
-injection is real. The AI gets read-only evidence and can propose a typed
-operation; policy, human approval and an independently verifying helper gate
-execution.
-
-**Is Kafka exactly-once?** No. Guarantees are scoped per boundary: outbox,
-idempotent consumers, checkpoints and explicit unknown-outcome reconciliation.
-
-**What if the agent disconnects during a restart?** The outcome is recorded as
-unknown, reconciled against the journal and real service state, and never
-automatically retried for non-idempotent work.
-
----
-
-## 15. Roadmap and future implementation
+## 14. Roadmap and future implementation
 
 Ordered by the project's own priority: close the horizontal workflow before
 adding more isolated features. Items are marked local (can be built and tested
