@@ -9,7 +9,7 @@
 //! has only been exercised unprivileged (see the `sandbox-check` mode), not in
 //! a host-root installation.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 pub const MAX_READ_PATHS: usize = 16;
 pub const MAX_EXEC_PATHS: usize = 4;
@@ -54,13 +54,16 @@ impl SandboxConfig {
 
     /// Profile for the narrow `service.restart` helper operation. Reads are
     /// limited to the fixed service-control paths; execute is limited to the
-    /// configured `systemctl` binary. Process creation is permitted because
-    /// the operation is implemented by executing that fixed binary directly.
+    /// configured `systemctl` binary and its ELF interpreter. Process creation
+    /// is permitted because the operation is implemented by executing that
+    /// fixed binary directly.
     pub fn service_control(
         systemctl: impl Into<PathBuf>,
         read_paths: impl IntoIterator<Item = PathBuf>,
     ) -> Result<Self, SandboxError> {
-        Self::build(read_paths, vec![systemctl.into()], true)
+        let systemctl = systemctl.into();
+        let interpreter = elf_interpreter(&systemctl)?;
+        Self::build(read_paths, vec![systemctl, interpreter], true)
     }
 
     fn build(
@@ -104,6 +107,114 @@ impl SandboxConfig {
     }
 }
 
+/// Largest ELF header region read before seeking to the interpreter string.
+const MAX_ELF_HEADER_BYTES: usize = 64 * 1024;
+/// Bound on a PT_INTERP string.
+const MAX_INTERPRETER_BYTES: u64 = 4 * 1024;
+
+/// Read the ELF `PT_INTERP` path of a binary.
+///
+/// Executing a dynamically linked binary also executes its interpreter, so
+/// Landlock must grant `EXECUTE` on that exact path too. Only a regular ELF
+/// file with one bounded interpreter string is accepted; scripts are rejected.
+fn elf_interpreter(path: &Path) -> Result<PathBuf, SandboxError> {
+    use std::io::{Read as _, Seek as _, SeekFrom};
+
+    let mut file =
+        std::fs::File::open(path).map_err(|_| SandboxError::InvalidConfig("exec_path"))?;
+    let mut header = vec![0u8; MAX_ELF_HEADER_BYTES];
+    let read = file
+        .read(&mut header)
+        .map_err(|_| SandboxError::InvalidConfig("exec_path"))?;
+    let bytes = &header[..read];
+    if bytes.len() < 52 || &bytes[0..4] != b"\x7fELF" {
+        return Err(SandboxError::Unsupported("elf_required"));
+    }
+    let class = bytes[4];
+    let endian = bytes[5];
+    let read_u16 = |offset: usize| -> Option<u16> {
+        let raw = bytes.get(offset..offset + 2)?;
+        Some(match endian {
+            1 => u16::from_le_bytes([raw[0], raw[1]]),
+            2 => u16::from_be_bytes([raw[0], raw[1]]),
+            _ => return None,
+        })
+    };
+    let read_u32 = |offset: usize| -> Option<u32> {
+        let raw = bytes.get(offset..offset + 4)?;
+        let array = [raw[0], raw[1], raw[2], raw[3]];
+        Some(match endian {
+            1 => u32::from_le_bytes(array),
+            2 => u32::from_be_bytes(array),
+            _ => return None,
+        })
+    };
+    let read_u64 = |offset: usize| -> Option<u64> {
+        let raw = bytes.get(offset..offset + 8)?;
+        let mut array = [0u8; 8];
+        array.copy_from_slice(raw);
+        Some(match endian {
+            1 => u64::from_le_bytes(array),
+            2 => u64::from_be_bytes(array),
+            _ => return None,
+        })
+    };
+    let (program_offset, entry_size, entry_count) = match class {
+        2 => (
+            read_u64(32).ok_or(SandboxError::Unsupported("elf"))?,
+            read_u16(54).ok_or(SandboxError::Unsupported("elf"))?,
+            read_u16(56).ok_or(SandboxError::Unsupported("elf"))?,
+        ),
+        1 => (
+            u64::from(read_u32(28).ok_or(SandboxError::Unsupported("elf"))?),
+            read_u16(42).ok_or(SandboxError::Unsupported("elf"))?,
+            read_u16(44).ok_or(SandboxError::Unsupported("elf"))?,
+        ),
+        _ => return Err(SandboxError::Unsupported("elf")),
+    };
+    if entry_count == 0 || entry_count > 128 || !(32..=128).contains(&entry_size) {
+        return Err(SandboxError::Unsupported("elf"));
+    }
+    for index in 0..u64::from(entry_count) {
+        let base = program_offset
+            .checked_add(index.saturating_mul(u64::from(entry_size)))
+            .ok_or(SandboxError::Unsupported("elf"))? as usize;
+        let kind = read_u32(base).ok_or(SandboxError::Unsupported("elf"))?;
+        if kind != 3 {
+            continue;
+        }
+        let (offset, size) = match class {
+            2 => (
+                read_u64(base + 8).ok_or(SandboxError::Unsupported("elf"))?,
+                read_u64(base + 32).ok_or(SandboxError::Unsupported("elf"))?,
+            ),
+            _ => (
+                u64::from(read_u32(base + 4).ok_or(SandboxError::Unsupported("elf"))?),
+                u64::from(read_u32(base + 16).ok_or(SandboxError::Unsupported("elf"))?),
+            ),
+        };
+        if size == 0 || size > MAX_INTERPRETER_BYTES {
+            return Err(SandboxError::Unsupported("elf_interpreter"));
+        }
+        file.seek(SeekFrom::Start(offset))
+            .map_err(|_| SandboxError::InvalidConfig("exec_path"))?;
+        let mut raw = vec![0u8; size as usize];
+        file.read_exact(&mut raw)
+            .map_err(|_| SandboxError::InvalidConfig("exec_path"))?;
+        let end = raw.iter().position(|byte| *byte == 0).unwrap_or(raw.len());
+        let text = std::str::from_utf8(&raw[..end])
+            .map_err(|_| SandboxError::Unsupported("elf_interpreter"))?;
+        if !text.starts_with('/')
+            || text.len() > MAX_PATH_CHARS
+            || text.chars().any(|character| character == '\0')
+        {
+            return Err(SandboxError::Unsupported("elf_interpreter"));
+        }
+        return Ok(PathBuf::from(text));
+    }
+    Err(SandboxError::Unsupported("elf_interpreter"))
+}
+
 /// What the sandbox actually enabled, for the audit record.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SandboxReport {
@@ -123,14 +234,25 @@ pub fn apply(config: &SandboxConfig) -> Result<SandboxReport, SandboxError> {
         return Err(SandboxError::Syscall("prctl_no_new_privs", errno()));
     }
     let landlock_abi = apply_landlock(config)?;
-    if !config.allows_spawn() {
-        install_seccomp()?;
-    }
+    install_seccomp(if config.allows_spawn() {
+        SeccompProfile::ServiceControl
+    } else {
+        SeccompProfile::ReadOnly
+    })?;
     Ok(SandboxReport {
         landlock_abi,
-        seccomp_installed: !config.allows_spawn(),
+        seccomp_installed: true,
         capabilities_dropped: true,
     })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SeccompProfile {
+    /// No process creation, exec, or network.
+    ReadOnly,
+    /// The narrow `service.restart` profile: it can spawn the configured
+    /// binary and speak to systemd over its Unix socket, nothing more.
+    ServiceControl,
 }
 
 fn errno() -> i32 {
@@ -179,6 +301,7 @@ fn drop_capabilities() -> Result<(), SandboxError> {
 #[repr(C)]
 struct LandlockRulesetAttr {
     handled_access_fs: u64,
+    handled_access_net: u64,
 }
 
 #[repr(C)]
@@ -204,6 +327,8 @@ const ACCESS_FS_MAKE_BLOCK: u64 = 1 << 11;
 const ACCESS_FS_MAKE_SYM: u64 = 1 << 12;
 const ACCESS_FS_REFER: u64 = 1 << 13;
 const ACCESS_FS_TRUNCATE: u64 = 1 << 14;
+const ACCESS_NET_BIND_TCP: u64 = 1 << 0;
+const ACCESS_NET_CONNECT_TCP: u64 = 1 << 1;
 
 fn apply_landlock(config: &SandboxConfig) -> Result<u32, SandboxError> {
     // SAFETY: a null ruleset with a zero size is the documented ABI probe.
@@ -241,15 +366,29 @@ fn apply_landlock(config: &SandboxConfig) -> Result<u32, SandboxError> {
     if abi >= 3 {
         handled |= ACCESS_FS_TRUNCATE;
     }
+    // ABI 4 adds TCP bind/connect. With no network rules, every TCP bind and
+    // connect is denied; AF_UNIX sockets (systemd's private socket) remain
+    // usable. Older kernels do not know the field, so only pass it when the
+    // running ABI supports it.
     let attr = LandlockRulesetAttr {
         handled_access_fs: handled,
+        handled_access_net: if abi >= 4 {
+            ACCESS_NET_BIND_TCP | ACCESS_NET_CONNECT_TCP
+        } else {
+            0
+        },
+    };
+    let attr_size = if abi >= 4 {
+        std::mem::size_of::<LandlockRulesetAttr>()
+    } else {
+        std::mem::size_of::<u64>()
     };
     // SAFETY: the attribute is initialized and its size is passed exactly.
     let ruleset_fd = unsafe {
         libc::syscall(
             libc::SYS_landlock_create_ruleset,
             std::ptr::from_ref(&attr),
-            std::mem::size_of::<LandlockRulesetAttr>(),
+            attr_size,
             0u32,
         )
     };
@@ -346,15 +485,15 @@ fn apply_landlock(config: &SandboxConfig) -> Result<u32, SandboxError> {
     Ok(abi)
 }
 
-fn install_seccomp() -> Result<(), SandboxError> {
+fn install_seccomp(profile: SeccompProfile) -> Result<(), SandboxError> {
     use libc::{
         BPF_JUMP, BPF_STMT, SECCOMP_RET_ALLOW, SECCOMP_RET_ERRNO, SECCOMP_RET_KILL_PROCESS,
     };
 
-    // Deny by default. The allowlist covers only what the helper needs after
-    // installation: bounded file reads, memory, the already-open socket, and
-    // the audit write. Any process creation, exec, network, or privilege
-    // change is absent and therefore returns EPERM.
+    // Deny by default. The read-only allowlist covers only what the helper
+    // needs after installation: bounded file reads, memory, the already-open
+    // socket, and the audit write. Any process creation, exec, network, or
+    // privilege change is absent and therefore returns EPERM.
     const ALLOWED: &[libc::c_long] = &[
         libc::SYS_read,
         libc::SYS_write,
@@ -397,6 +536,64 @@ fn install_seccomp() -> Result<(), SandboxError> {
         libc::SYS_exit_group,
     ];
 
+    // Additional syscalls needed to spawn the fixed binary and speak to
+    // systemd over its private Unix socket. Privilege changes, mounts, ptrace,
+    // BPF, and namespace manipulation remain absent. TCP is denied separately
+    // by Landlock, so `socket`/`connect` here only serve AF_UNIX.
+    const SERVICE_CONTROL: &[libc::c_long] = &[
+        libc::SYS_clone,
+        libc::SYS_clone3,
+        libc::SYS_fork,
+        libc::SYS_vfork,
+        libc::SYS_execve,
+        libc::SYS_wait4,
+        libc::SYS_waitid,
+        libc::SYS_pipe2,
+        libc::SYS_dup,
+        libc::SYS_dup2,
+        libc::SYS_dup3,
+        libc::SYS_fcntl,
+        libc::SYS_prctl,
+        libc::SYS_getrandom,
+        libc::SYS_socket,
+        libc::SYS_socketpair,
+        libc::SYS_connect,
+        libc::SYS_sendto,
+        libc::SYS_sendmsg,
+        libc::SYS_recvfrom,
+        libc::SYS_recvmsg,
+        libc::SYS_getsockopt,
+        libc::SYS_getsockname,
+        libc::SYS_getpeername,
+        libc::SYS_shutdown,
+        libc::SYS_ppoll,
+        libc::SYS_poll,
+        libc::SYS_epoll_create1,
+        libc::SYS_epoll_ctl,
+        libc::SYS_epoll_wait,
+        libc::SYS_epoll_pwait,
+        libc::SYS_ioctl,
+        libc::SYS_access,
+        libc::SYS_faccessat,
+        libc::SYS_faccessat2,
+        libc::SYS_statfs,
+        libc::SYS_fstatfs,
+        libc::SYS_sched_getaffinity,
+        libc::SYS_getresuid,
+        libc::SYS_getresgid,
+        libc::SYS_getgroups,
+        libc::SYS_set_tid_address,
+        libc::SYS_set_robust_list,
+        libc::SYS_rseq,
+        libc::SYS_clock_getres,
+        libc::SYS_arch_prctl,
+        libc::SYS_prlimit64,
+    ];
+    let mut allowed: Vec<libc::c_long> = ALLOWED.to_vec();
+    if profile == SeccompProfile::ServiceControl {
+        allowed.extend_from_slice(SERVICE_CONTROL);
+    }
+
     // Load the architecture word and refuse anything but x86_64 or aarch64.
     let arch = std::env::consts::ARCH;
     let expected_arch: u32 = match arch {
@@ -410,14 +607,14 @@ fn install_seccomp() -> Result<(), SandboxError> {
     const BPF_JEQ_K: u16 = 0x15;
     const BPF_RET_K: u16 = 0x06;
 
-    let mut filter: Vec<libc::sock_filter> = Vec::with_capacity(4 + ALLOWED.len() * 2);
+    let mut filter: Vec<libc::sock_filter> = Vec::with_capacity(4 + allowed.len() * 2);
     // SAFETY: BPF_STMT/BPF_JUMP only construct plain data.
     unsafe {
         filter.push(BPF_STMT(BPF_LD_W_ABS, AUDIT_ARCH_OFFSET));
         filter.push(BPF_JUMP(BPF_JEQ_K, expected_arch, 1, 0));
         filter.push(BPF_STMT(BPF_RET_K, SECCOMP_RET_KILL_PROCESS));
         filter.push(BPF_STMT(BPF_LD_W_ABS, SYSCALL_NR_OFFSET));
-        for number in ALLOWED {
+        for number in &allowed {
             filter.push(BPF_JUMP(BPF_JEQ_K, *number as u32, 0, 1));
             filter.push(BPF_STMT(BPF_RET_K, SECCOMP_RET_ALLOW));
         }
@@ -466,13 +663,19 @@ mod tests {
         assert!(SandboxConfig::new(too_many).is_err());
         assert!(SandboxConfig::new(vec![PathBuf::from("/proc")]).is_ok());
 
+        // Use this test binary as a real ELF subject so the interpreter is
+        // discovered from the file itself.
+        let self_binary = std::env::current_exe().expect("current exe");
         let control = SandboxConfig::service_control(
-            PathBuf::from("/usr/bin/systemctl"),
+            self_binary.clone(),
             vec![PathBuf::from("/proc"), PathBuf::from("/run")],
         )
         .expect("service control");
         assert!(control.allows_spawn());
-        assert_eq!(control.exec_paths(), [PathBuf::from("/usr/bin/systemctl")]);
+        assert_eq!(control.exec_paths()[0], self_binary);
+        assert_eq!(control.exec_paths().len(), 2);
+        assert!(control.exec_paths()[1].is_absolute());
+        assert!(control.exec_paths()[1].exists());
         assert!(
             SandboxConfig::service_control(
                 PathBuf::from("systemctl"),
@@ -480,5 +683,19 @@ mod tests {
             )
             .is_err()
         );
+        // A script has no ELF interpreter and is rejected.
+        let script = std::env::temp_dir().join(format!(
+            "agent-helper-script-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::write(&script, b"#!/bin/sh\nexit 0\n").expect("script");
+        assert!(
+            SandboxConfig::service_control(script.clone(), vec![PathBuf::from("/proc")]).is_err()
+        );
+        let _ = std::fs::remove_file(script);
     }
 }

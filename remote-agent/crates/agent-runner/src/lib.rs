@@ -7,17 +7,19 @@
 //! caller-supplied number of accepted results so a test or supervisor can
 //! bound the run.
 
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use agent_authorization::GrantVerifier;
+use agent_authorization::{Approval, AuthorizationRequest, ExecutionGrant, GrantVerifier};
 use agent_contracts::v1::agent_message;
 use agent_contracts::v1::agent_transport_client::AgentTransportClient;
 use agent_contracts::v1::server_message;
 use agent_contracts::{AgentMessage, JobResult, PROTOCOL_VERSION, ResultStatus};
 use agent_core::AgentRuntime;
-use agent_gate::{AuthorizedExecutor, GateError, SessionBinding};
-use agent_protocol::OperationStatus;
+use agent_gate::{AuthorizedExecutor, GateError, PrivilegedForwarder, SessionBinding};
+use agent_helper::{HELPER_SCHEMA_VERSION, HelperRequest, HelperStatus, call_helper};
+use agent_protocol::{OperationResult, OperationStatus};
 use agent_services::{
     DiscoveryConfig, HealthCheckConfig, HealthStatus, MonitorOptions, ServiceError, ServiceMonitor,
 };
@@ -30,6 +32,58 @@ pub const MAX_RESULT_PAYLOAD_BYTES: usize = 64 * 1024;
 pub const SESSION_CHANNEL_CAPACITY: usize = 8;
 pub const MIN_SERVICE_REPORT_INTERVAL_MS: u64 = 1_000;
 pub const MAX_SERVICE_REPORT_INTERVAL_MS: u64 = 10 * 60 * 1_000;
+/// Bound on one helper round trip. The helper's own restart timeout is
+/// validated separately; this also covers socket connect and response read.
+pub const HELPER_CALL_TIMEOUT_MS: u64 = 35_000;
+
+/// Forwards the verified `service.restart` assignment to the privileged helper
+/// over its Unix socket. The helper re-verifies the grant and enforces its own
+/// exact unit allowlist; the unprivileged agent never executes the operation.
+struct UnixHelperForwarder {
+    socket: PathBuf,
+    timeout: Duration,
+}
+
+impl UnixHelperForwarder {
+    fn new(socket: impl Into<PathBuf>) -> Self {
+        Self {
+            socket: socket.into(),
+            timeout: Duration::from_millis(HELPER_CALL_TIMEOUT_MS),
+        }
+    }
+}
+
+impl PrivilegedForwarder for UnixHelperForwarder {
+    fn forward(
+        &mut self,
+        request_id: &str,
+        authorization: &AuthorizationRequest,
+        grant: &ExecutionGrant,
+        approval: Option<&Approval>,
+        arguments: &Value,
+        now_ms: u64,
+    ) -> Result<OperationResult, String> {
+        let request = HelperRequest {
+            schema_version: HELPER_SCHEMA_VERSION,
+            request_id: request_id.to_owned(),
+            authorization: authorization.clone(),
+            grant: grant.clone(),
+            approval: approval.cloned(),
+            arguments: arguments.clone(),
+            requested_at_unix_ms: now_ms,
+        };
+        let response = call_helper(&self.socket, &request, self.timeout)
+            .map_err(|error| error.code().to_owned())?;
+        match response.status {
+            HelperStatus::Completed => response
+                .result
+                .ok_or_else(|| "helper_response_invalid".to_owned()),
+            HelperStatus::Denied | HelperStatus::Error => Err(response
+                .error_code
+                .unwrap_or_else(|| "helper_denied".to_owned())),
+        }
+    }
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum RunnerError {
@@ -153,6 +207,14 @@ impl AgentRunner {
             ..=MAX_SERVICE_REPORT_INTERVAL_MS)
             .contains(&millis)
             .then_some(interval);
+        self
+    }
+
+    /// Route `service.restart` assignments to the privileged helper socket.
+    /// Without this, the runner denies the operation locally.
+    pub fn with_helper_socket(mut self, socket: impl Into<PathBuf>) -> Self {
+        self.executor
+            .set_forwarder(Box::new(UnixHelperForwarder::new(socket)));
         self
     }
 
@@ -723,12 +785,14 @@ mod tests {
     use std::time::Duration;
 
     use agent_authorization::{
-        AuthorizationRequest, Authorizer, GrantIssuer, PolicyEffect, PolicyRule, PolicySet,
-        TrustedKey,
+        AuthorizationRequest, Authorizer, GrantEnvelope, GrantIssuer, PolicyEffect, PolicyRule,
+        PolicySet, TrustedKey,
     };
+    use agent_contracts::JobAssignment;
     use agent_control::{ControlJobState, ControlStore};
     use agent_diagnostics::{DiagnosticError, Diagnostics};
     use agent_enrollment::MIN_TTL_MS;
+    use agent_helper::{HelperBackend, HelperError, HelperRequest, VerificationOutcome};
     use agent_journal::{JobState, Journal};
     use agent_policy::LocalPolicy;
     use agent_protocol::OperationId;
@@ -998,5 +1062,151 @@ mod tests {
         assert!(summary.services_reported >= 1);
         assert!(summary.service_report_error.is_none());
         assert!(!service.services("tenant-a").expect("services").is_empty());
+    }
+
+    struct RecordingHelperBackend {
+        seen: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl HelperBackend for RecordingHelperBackend {
+        fn execute(
+            &mut self,
+            request_id: &str,
+            operation: OperationId,
+            arguments: &Value,
+            now_ms: u64,
+        ) -> Result<OperationResult, HelperError> {
+            let unit = arguments["unit"].as_str().unwrap_or("").to_owned();
+            self.seen.lock().expect("lock").push(unit.clone());
+            Ok(OperationResult {
+                request_id: request_id.to_owned(),
+                operation_id: operation.as_str().to_owned(),
+                operation_version: operation.spec().version,
+                status: OperationStatus::Ok,
+                policy: agent_protocol::PolicyDecision::allow(
+                    "helper-test-v1",
+                    agent_protocol::RiskClass::R3,
+                    "test",
+                ),
+                observed_at_unix_ms: now_ms,
+                duration_ms: 1,
+                data: Some(json!({"unit": unit, "restarted": true})),
+                truncated: false,
+                error: None,
+            })
+        }
+
+        fn verify(
+            &mut self,
+            _request: &HelperRequest,
+            _result: &OperationResult,
+        ) -> VerificationOutcome {
+            VerificationOutcome::Verified
+        }
+    }
+
+    #[tokio::test]
+    async fn service_restart_is_forwarded_over_a_real_helper_socket() {
+        let directory = std::env::temp_dir().join(format!(
+            "agent-runner-helper-{}-{}",
+            std::process::id(),
+            now_unix_ms()
+        ));
+        std::fs::create_dir_all(&directory).expect("temp dir");
+        let socket = directory.join("helper.sock");
+        let now = now_unix_ms();
+
+        let issuer = GrantIssuer::from_seed("key-1", [5u8; 32]).expect("issuer");
+        let trusted = TrustedKey::new(issuer.key_id(), issuer.public_key_hex()).expect("trusted");
+        let policy = PolicySet::new(
+            1,
+            vec![
+                PolicyRule::new(
+                    "tenant-a",
+                    "prod",
+                    "service.restart",
+                    1,
+                    PolicyEffect::Allow,
+                )
+                .expect("rule"),
+            ],
+        )
+        .expect("policy");
+        let authorizer = Authorizer::new(policy, issuer);
+        let parameter_hash =
+            agent_gate::canonical_parameter_hash(&json!({"unit": "worker.service"}))
+                .expect("parameter hash");
+        let request = AuthorizationRequest::new(
+            "tenant-a",
+            "host-1",
+            "prod",
+            "agent-1",
+            "job-restart",
+            "service.restart",
+            1,
+            parameter_hash,
+            1,
+        )
+        .expect("request");
+        let grant = authorizer
+            .authorize(&request, None, now, 60_000)
+            .expect("grant");
+        let envelope = GrantEnvelope::new(grant, None).expect("envelope");
+        let assignment = JobAssignment {
+            job_id: request.job_id.clone(),
+            operation_id: request.operation_id.clone(),
+            operation_version: request.operation_version,
+            parameter_hash: request.parameter_hash.clone(),
+            arguments_json: serde_json::to_vec(&json!({"unit": "worker.service"}))
+                .expect("arguments"),
+            issued_at_unix_ms: now,
+            expires_at_unix_ms: now + 60_000,
+            nonce: "assignment-nonce-restart".to_owned(),
+            playbook_version: request.playbook_version,
+            authorization_json: envelope.to_json().expect("envelope json"),
+        };
+
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        // SAFETY: getuid is always safe and has no preconditions.
+        let uid = unsafe { libc::getuid() };
+        let mut server =
+            agent_helper::HelperServer::bind(&socket, uid, GrantVerifier::new(trusted.clone()))
+                .expect("helper");
+        let thread_seen = seen.clone();
+        let helper_thread = std::thread::spawn(move || {
+            let mut backend = RecordingHelperBackend { seen: thread_seen };
+            server
+                .accept_and_serve(&mut backend, now_unix_ms())
+                .expect("serve")
+        });
+
+        let runtime = AgentRuntime::new(
+            Arc::new(LocalPolicy::r0_diagnostics()),
+            Arc::new(FakeDiagnostics),
+            65_536,
+        );
+        let mut executor = AuthorizedExecutor::new(GrantVerifier::new(trusted), runtime)
+            .with_forwarder(Box::new(UnixHelperForwarder::new(&socket)));
+        let binding = SessionBinding {
+            tenant_id: "tenant-a",
+            host_id: "host-1",
+            environment: "prod",
+            agent_id: "agent-1",
+        };
+        let outcome = executor
+            .execute_assignment(&binding, &assignment, now_unix_ms())
+            .await
+            .expect("outcome");
+        assert_eq!(outcome.status, OperationStatus::Ok);
+        assert_eq!(outcome.data.expect("data")["unit"], "worker.service");
+
+        let audit = helper_thread.join().expect("join");
+        assert_eq!(audit.status, agent_helper::HelperStatus::Completed);
+        assert_eq!(audit.verification, VerificationOutcome::Verified);
+        assert_eq!(
+            seen.lock().expect("lock").as_slice(),
+            ["worker.service".to_owned()]
+        );
+        let _ = std::fs::remove_dir_all(&directory);
     }
 }

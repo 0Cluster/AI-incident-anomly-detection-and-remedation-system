@@ -17,9 +17,10 @@ use agent_authorization::{
 };
 use agent_contracts::JobAssignment;
 use agent_core::AgentRuntime;
-use agent_protocol::{OperationRequest, OperationStatus};
+use agent_protocol::{OperationId, OperationRequest, OperationStatus};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
+use std::time::Instant;
 
 /// Canonical parameters for v1 R0 operations. Every v1 R0 operation accepts no
 /// arguments, so the canonical object is exactly `{}`.
@@ -40,6 +41,8 @@ pub enum GateError {
     AuthorizationRequired,
     #[error("assignment has expired")]
     AssignmentExpired,
+    #[error("privileged helper forwarding failed: {0}")]
+    PrivilegedForwarder(String),
 }
 
 impl GateError {
@@ -51,8 +54,27 @@ impl GateError {
             Self::Serialization(_) => "gate_serialization_error",
             Self::AuthorizationRequired => "gate_authorization_required",
             Self::AssignmentExpired => "gate_assignment_expired",
+            Self::PrivilegedForwarder(_) => "gate_privileged_forwarder_failed",
         }
     }
+}
+
+/// Forwards a verified mutating assignment to the privileged helper.
+///
+/// The agent never executes `service.restart` itself. It forwards the exact
+/// verified grant, approval, and arguments over the helper socket; the helper
+/// independently verifies the grant and enforces its own unit allowlist. The
+/// returned error is a bounded code, never raw helper output.
+pub trait PrivilegedForwarder: Send {
+    fn forward(
+        &mut self,
+        request_id: &str,
+        authorization: &AuthorizationRequest,
+        grant: &ExecutionGrant,
+        approval: Option<&Approval>,
+        arguments: &Value,
+        now_ms: u64,
+    ) -> Result<agent_protocol::OperationResult, String>;
 }
 
 /// The identity a transport established for the connected agent. A grant is
@@ -135,15 +157,32 @@ pub fn verify_assignment(
 pub struct AuthorizedExecutor {
     verifier: GrantVerifier,
     runtime: AgentRuntime,
+    forwarder: Option<Box<dyn PrivilegedForwarder>>,
 }
 
 impl AuthorizedExecutor {
     pub fn new(verifier: GrantVerifier, runtime: AgentRuntime) -> Self {
-        Self { verifier, runtime }
+        Self {
+            verifier,
+            runtime,
+            forwarder: None,
+        }
     }
 
     pub fn verifier(&self) -> &GrantVerifier {
         &self.verifier
+    }
+
+    /// Route the one mutating operation to the privileged helper. Without a
+    /// forwarder, `service.restart` is denied locally rather than executed by
+    /// the unprivileged runtime.
+    pub fn with_forwarder(mut self, forwarder: Box<dyn PrivilegedForwarder>) -> Self {
+        self.forwarder = Some(forwarder);
+        self
+    }
+
+    pub fn set_forwarder(&mut self, forwarder: Box<dyn PrivilegedForwarder>) {
+        self.forwarder = Some(forwarder);
     }
 
     /// Verify the grant, bind it to the canonical argument hash, then execute
@@ -171,6 +210,27 @@ impl AuthorizedExecutor {
 
         self.verifier
             .verify(grant, authorization, approval, now_ms)?;
+
+        if authorization.operation_id == OperationId::ServiceRestart.as_str() {
+            let Some(forwarder) = self.forwarder.as_mut() else {
+                return Ok(denied_result(
+                    request_id,
+                    authorization,
+                    now_ms,
+                    "privileged helper is not configured",
+                ));
+            };
+            return forwarder
+                .forward(
+                    request_id,
+                    authorization,
+                    grant,
+                    approval,
+                    &arguments,
+                    now_ms,
+                )
+                .map_err(GateError::PrivilegedForwarder);
+        }
 
         let request = OperationRequest {
             request_id: request_id.to_owned(),
@@ -231,6 +291,17 @@ impl AuthorizedExecutor {
         } else {
             serde_json::from_slice(&assignment.arguments_json)?
         };
+        if verified.authorization.operation_id == OperationId::ServiceRestart.as_str() {
+            return Ok(self.execute_privileged(
+                assignment,
+                &verified.authorization,
+                &verified.envelope.grant,
+                verified.envelope.approval.as_ref(),
+                arguments,
+                now_ms,
+            ));
+        }
+
         // The grant was verified above. Build the request directly: calling
         // `execute` again would re-verify the same grant and consume its
         // single-use nonce a second time.
@@ -254,6 +325,58 @@ impl AuthorizedExecutor {
         })
     }
 
+    fn execute_privileged(
+        &mut self,
+        assignment: &JobAssignment,
+        authorization: &AuthorizationRequest,
+        grant: &ExecutionGrant,
+        approval: Option<&Approval>,
+        arguments: Value,
+        now_ms: u64,
+    ) -> AssignmentExecution {
+        let started = Instant::now();
+        let Some(forwarder) = self.forwarder.as_mut() else {
+            return AssignmentExecution {
+                job_id: assignment.job_id.clone(),
+                operation_id: authorization.operation_id.clone(),
+                operation_version: authorization.operation_version,
+                status: OperationStatus::Denied,
+                data: None,
+                error_code: Some("helper_unavailable".to_owned()),
+                duration_ms: 0,
+            };
+        };
+        match forwarder.forward(
+            &assignment.job_id,
+            authorization,
+            grant,
+            approval,
+            &arguments,
+            now_ms,
+        ) {
+            Ok(result) => AssignmentExecution {
+                job_id: assignment.job_id.clone(),
+                operation_id: result.operation_id,
+                operation_version: result.operation_version,
+                status: result.status,
+                data: result.data,
+                error_code: result
+                    .error
+                    .map(|error| format!("{:?}", error.code).to_lowercase()),
+                duration_ms: result.duration_ms,
+            },
+            Err(code) => AssignmentExecution {
+                job_id: assignment.job_id.clone(),
+                operation_id: authorization.operation_id.clone(),
+                operation_version: authorization.operation_version,
+                status: OperationStatus::Error,
+                data: None,
+                error_code: Some(code),
+                duration_ms: started.elapsed().as_millis().min(u64::MAX as u128) as u64,
+            },
+        }
+    }
+
     /// Execute assignments sequentially with a fixed bound on how many are
     /// accepted. The first gate failure stops the batch; a runtime failure is
     /// returned as a typed outcome rather than retried.
@@ -269,6 +392,33 @@ impl AuthorizedExecutor {
             outcomes.push(self.execute_assignment(binding, assignment, now_ms).await?);
         }
         Ok(outcomes)
+    }
+}
+
+fn denied_result(
+    request_id: &str,
+    authorization: &AuthorizationRequest,
+    now_ms: u64,
+    reason: &str,
+) -> agent_protocol::OperationResult {
+    agent_protocol::OperationResult {
+        request_id: request_id.to_owned(),
+        operation_id: authorization.operation_id.clone(),
+        operation_version: authorization.operation_version,
+        status: OperationStatus::Denied,
+        policy: agent_protocol::PolicyDecision::deny(
+            "gate-v1",
+            Some(agent_protocol::RiskClass::R3),
+            reason,
+        ),
+        observed_at_unix_ms: now_ms,
+        duration_ms: 0,
+        data: None,
+        truncated: false,
+        error: Some(agent_protocol::OperationError::new(
+            agent_protocol::ErrorCode::PolicyDenied,
+            reason,
+        )),
     }
 }
 
@@ -474,6 +624,174 @@ mod tests {
             .await
             .expect("execute");
         assert_eq!(result.status, OperationStatus::Denied);
+    }
+
+    fn restart_request() -> AuthorizationRequest {
+        let hash = canonical_parameter_hash(&json!({"unit": "worker.service"})).expect("hash");
+        AuthorizationRequest::new(
+            "tenant-a",
+            "host-1",
+            "prod",
+            "agent-1",
+            "job-restart",
+            "service.restart",
+            1,
+            hash,
+            1,
+        )
+        .expect("request")
+    }
+
+    fn restart_grant(request: &AuthorizationRequest, now: u64) -> (ExecutionGrant, TrustedKey) {
+        let issuer = GrantIssuer::from_seed("key-1", [3u8; 32]).expect("issuer");
+        let trusted = TrustedKey::new(issuer.key_id(), issuer.public_key_hex()).expect("trusted");
+        let policy = PolicySet::new(
+            1,
+            vec![
+                PolicyRule::new(
+                    "tenant-a",
+                    "prod",
+                    "service.restart",
+                    1,
+                    PolicyEffect::Allow,
+                )
+                .expect("rule"),
+            ],
+        )
+        .expect("policy");
+        let authorizer = Authorizer::new(policy, issuer);
+        let grant = authorizer
+            .authorize(request, None, now, 60_000)
+            .expect("grant");
+        (grant, trusted)
+    }
+
+    fn restart_assignment(
+        request: &AuthorizationRequest,
+        envelope: &GrantEnvelope,
+        now: u64,
+    ) -> JobAssignment {
+        JobAssignment {
+            job_id: request.job_id.clone(),
+            operation_id: request.operation_id.clone(),
+            operation_version: request.operation_version,
+            parameter_hash: request.parameter_hash.clone(),
+            arguments_json: serde_json::to_vec(&json!({"unit": "worker.service"}))
+                .expect("arguments"),
+            issued_at_unix_ms: now,
+            expires_at_unix_ms: now + 60_000,
+            nonce: "assignment-nonce-restart".to_owned(),
+            playbook_version: request.playbook_version,
+            authorization_json: envelope.to_json().expect("envelope json"),
+        }
+    }
+
+    struct RecordingForwarder {
+        seen: Arc<std::sync::Mutex<Vec<String>>>,
+        result: Result<agent_protocol::OperationResult, String>,
+    }
+
+    impl PrivilegedForwarder for RecordingForwarder {
+        fn forward(
+            &mut self,
+            _request_id: &str,
+            _authorization: &AuthorizationRequest,
+            _grant: &ExecutionGrant,
+            _approval: Option<&Approval>,
+            arguments: &Value,
+            _now_ms: u64,
+        ) -> Result<agent_protocol::OperationResult, String> {
+            self.seen
+                .lock()
+                .expect("lock")
+                .push(arguments["unit"].as_str().unwrap_or("").to_owned());
+            self.result.clone()
+        }
+    }
+
+    fn helper_ok(now: u64) -> agent_protocol::OperationResult {
+        agent_protocol::OperationResult {
+            request_id: "job-restart".to_owned(),
+            operation_id: "service.restart".to_owned(),
+            operation_version: 1,
+            status: OperationStatus::Ok,
+            policy: agent_protocol::PolicyDecision::allow(
+                "helper-service-control-v1",
+                agent_protocol::RiskClass::R3,
+                "helper_allowlisted_service_restart",
+            ),
+            observed_at_unix_ms: now,
+            duration_ms: 1,
+            data: Some(json!({"unit": "worker.service", "restarted": true})),
+            truncated: false,
+            error: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn service_restart_is_forwarded_to_the_helper_not_the_local_runtime() {
+        let request = restart_request();
+        let (grant, trusted) = restart_grant(&request, NOW);
+        let envelope = GrantEnvelope::new(grant, None).expect("envelope");
+        let assignment = restart_assignment(&request, &envelope, NOW);
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut executor = AuthorizedExecutor::new(GrantVerifier::new(trusted), runtime())
+            .with_forwarder(Box::new(RecordingForwarder {
+                seen: seen.clone(),
+                result: Ok(helper_ok(NOW + 1)),
+            }));
+
+        let outcome = executor
+            .execute_assignment(&binding(), &assignment, NOW + 1)
+            .await
+            .expect("outcome");
+        assert_eq!(outcome.status, OperationStatus::Ok);
+        assert_eq!(outcome.data.expect("data")["unit"], "worker.service");
+        assert_eq!(
+            seen.lock().expect("lock").as_slice(),
+            ["worker.service".to_owned()]
+        );
+    }
+
+    #[tokio::test]
+    async fn service_restart_without_a_helper_is_denied_locally() {
+        let request = restart_request();
+        let (grant, trusted) = restart_grant(&request, NOW);
+        let envelope = GrantEnvelope::new(grant, None).expect("envelope");
+        let assignment = restart_assignment(&request, &envelope, NOW);
+        let mut executor = AuthorizedExecutor::new(GrantVerifier::new(trusted), runtime());
+
+        let outcome = executor
+            .execute_assignment(&binding(), &assignment, NOW + 1)
+            .await
+            .expect("outcome");
+        assert_eq!(outcome.status, OperationStatus::Denied);
+        assert_eq!(outcome.error_code.as_deref(), Some("helper_unavailable"));
+        assert!(outcome.data.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_helper_failure_is_an_error_not_a_success() {
+        let request = restart_request();
+        let (grant, trusted) = restart_grant(&request, NOW);
+        let envelope = GrantEnvelope::new(grant, None).expect("envelope");
+        let assignment = restart_assignment(&request, &envelope, NOW);
+        let mut executor = AuthorizedExecutor::new(GrantVerifier::new(trusted), runtime())
+            .with_forwarder(Box::new(RecordingForwarder {
+                seen: Arc::new(std::sync::Mutex::new(Vec::new())),
+                result: Err("helper_unit_not_allowed".to_owned()),
+            }));
+
+        let outcome = executor
+            .execute_assignment(&binding(), &assignment, NOW + 1)
+            .await
+            .expect("outcome");
+        assert_eq!(outcome.status, OperationStatus::Error);
+        assert_eq!(
+            outcome.error_code.as_deref(),
+            Some("helper_unit_not_allowed")
+        );
+        assert!(outcome.data.is_none());
     }
 
     fn binding<'a>() -> SessionBinding<'a> {

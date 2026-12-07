@@ -29,7 +29,9 @@ use std::process::ExitCode;
 
 use agent_authorization::{GrantVerifier, TrustedKey};
 use agent_helper::{
-    FileAuditSink, HelperServer, host_backend::HostDiagnosticsBackend, sandbox,
+    FileAuditSink, HelperServer,
+    host_backend::HostDiagnosticsBackend,
+    sandbox,
     service_control::{SERVICE_CONTROL_READ_PATHS, ServiceControlBackend},
 };
 use agent_protocol::OperationId;
@@ -183,9 +185,7 @@ fn serve(args: &[String]) -> Result<(), String> {
                 .collect::<Vec<_>>();
             sandbox::SandboxConfig::service_control(sandbox_systemctl.clone(), reads)?
         } else {
-            sandbox::SandboxConfig::new(
-                host_backend_read_paths().into_iter().map(PathBuf::from),
-            )?
+            sandbox::SandboxConfig::new(host_backend_read_paths().into_iter().map(PathBuf::from))?
         };
         Ok(sandbox::apply(&config)?)
     }));
@@ -247,6 +247,11 @@ fn host_backend_read_paths() -> Vec<&'static str> {
 fn sandbox_check(args: &[String]) -> Result<(), String> {
     let map = options(args)?;
     let directory = PathBuf::from(required(&map, "dir")?);
+    let profile = map
+        .get("profile")
+        .map(String::as_str)
+        .unwrap_or("read-only");
+    let binary = PathBuf::from(map.get("binary").map(String::as_str).unwrap_or("/bin/true"));
     std::fs::create_dir_all(&directory).map_err(|_| "dir".to_owned())?;
     let allowed = directory.join("allowed.txt");
     std::fs::write(&allowed, b"readable\n").map_err(|_| "fixture".to_owned())?;
@@ -256,10 +261,33 @@ fn sandbox_check(args: &[String]) -> Result<(), String> {
         .ok_or("fixture_parent")?;
     std::fs::write(&forbidden, b"secret\n").map_err(|_| "fixture".to_owned())?;
 
+    // A listener that exists before the sandbox proves the TCP check below
+    // fails because of Landlock, not because nothing was listening.
+    let tcp_listener = if profile == "service-control" {
+        Some(std::net::TcpListener::bind("127.0.0.1:0").map_err(|_| "tcp_fixture".to_owned())?)
+    } else {
+        None
+    };
+
     let mut read_paths = vec![directory.clone()];
     read_paths.extend(host_backend_read_paths().into_iter().map(PathBuf::from));
-    let config =
-        sandbox::SandboxConfig::new(read_paths).map_err(|error| error.code().to_owned())?;
+    let config = match profile {
+        "read-only" => {
+            sandbox::SandboxConfig::new(read_paths).map_err(|error| error.code().to_owned())?
+        }
+        "service-control" => {
+            // The configured binary must be under a readable directory for
+            // the dynamic loader, so add the usual library roots.
+            read_paths.extend(
+                ["/usr", "/lib", "/lib64", "/etc", "/run", "/proc", "/dev"]
+                    .into_iter()
+                    .map(PathBuf::from),
+            );
+            sandbox::SandboxConfig::service_control(binary.clone(), read_paths)
+                .map_err(|error| error.code().to_owned())?
+        }
+        _ => return Err("profile".to_owned()),
+    };
     let report = sandbox::apply(&config).map_err(|error| error.code().to_owned())?;
 
     let mut results = BTreeMap::new();
@@ -273,20 +301,47 @@ fn sandbox_check(args: &[String]) -> Result<(), String> {
         std::fs::write(directory.join("written.txt"), b"x").is_err(),
     );
     results.insert("proc_read", std::fs::read_to_string("/proc/uptime").is_ok());
-    // SAFETY: these raw calls either fail (expected) or, for execve, never
-    // return. No Rust destructor runs after a successful exec.
-    let exec_denied = unsafe {
-        libc::execve(c"/bin/true".as_ptr(), std::ptr::null(), std::ptr::null()) == -1
-            && std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
-    };
-    results.insert("exec_denied", exec_denied);
-    // SAFETY: creating a socket has no memory-safety preconditions.
-    let socket_denied = unsafe { libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0) == -1 };
-    results.insert("socket_denied", socket_denied);
-    // SAFETY: fork is attempted only to prove it is denied; no child exists
-    // when the sandbox is working.
-    let fork_denied = unsafe { libc::fork() == -1 };
-    results.insert("fork_denied", fork_denied);
+    if profile == "service-control" {
+        // The configured fixed binary may run; any other binary may not.
+        // Inherited descriptors avoid opening /dev/null, which a write-free
+        // Landlock sandbox denies.
+        results.insert(
+            "allowed_spawn_succeeds",
+            std::process::Command::new(&binary)
+                .stdout(std::process::Stdio::inherit())
+                .stderr(std::process::Stdio::inherit())
+                .status()
+                .is_ok_and(|status| status.success()),
+        );
+        results.insert(
+            "other_spawn_denied",
+            std::process::Command::new("/bin/false").status().is_err(),
+        );
+        // TCP is denied by Landlock while AF_UNIX stays usable for systemd.
+        let address = tcp_listener
+            .as_ref()
+            .and_then(|listener| listener.local_addr().ok())
+            .ok_or("tcp_fixture")?;
+        let tcp_denied =
+            std::net::TcpStream::connect_timeout(&address, std::time::Duration::from_millis(500))
+                .is_err();
+        results.insert("tcp_connect_denied", tcp_denied);
+    } else {
+        // SAFETY: these raw calls either fail (expected) or, for execve, never
+        // return. No Rust destructor runs after a successful exec.
+        let exec_denied = unsafe {
+            libc::execve(c"/bin/true".as_ptr(), std::ptr::null(), std::ptr::null()) == -1
+                && std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+        };
+        results.insert("exec_denied", exec_denied);
+        // SAFETY: creating a socket has no memory-safety preconditions.
+        let socket_denied = unsafe { libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0) == -1 };
+        results.insert("socket_denied", socket_denied);
+        // SAFETY: fork is attempted only to prove it is denied; no child exists
+        // when the sandbox is working.
+        let fork_denied = unsafe { libc::fork() == -1 };
+        results.insert("fork_denied", fork_denied);
+    }
 
     let _ = std::fs::remove_file(&forbidden);
     println!(
@@ -295,6 +350,7 @@ fn sandbox_check(args: &[String]) -> Result<(), String> {
             "landlock_abi": report.landlock_abi,
             "seccomp_installed": report.seccomp_installed,
             "capabilities_dropped": report.capabilities_dropped,
+            "profile": profile,
             "checks": results,
         })
     );

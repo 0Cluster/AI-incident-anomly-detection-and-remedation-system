@@ -499,6 +499,11 @@ async fn run_serve(
         if config.service_reporting {
             runner = runner.with_service_reporting(agent_services::DiscoveryConfig::default());
         }
+        if let Some(socket) = &config.helper_socket {
+            // Mutating operations are forwarded to the privileged helper; the
+            // unprivileged agent never executes them itself.
+            runner = runner.with_helper_socket(socket);
+        }
         logger.info(
             "session_connecting",
             Map::from_iter([

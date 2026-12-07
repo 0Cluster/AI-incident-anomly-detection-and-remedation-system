@@ -177,6 +177,11 @@ pub struct AgentConfig {
     /// Report a bounded service inventory when a session is established.
     #[serde(default = "default_true")]
     pub service_reporting: bool,
+    /// Optional Unix socket of the privileged helper. When absent, mutating
+    /// operations such as `service.restart` are denied locally instead of
+    /// being executed by the unprivileged agent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub helper_socket: Option<String>,
 }
 
 fn default_true() -> bool {
@@ -201,6 +206,7 @@ const OVERRIDES: &[&str] = &[
     "RECONNECT_INITIAL_MS",
     "RECONNECT_MAX_MS",
     "LOG_LEVEL",
+    "HELPER_SOCKET",
 ];
 
 impl AgentConfig {
@@ -318,6 +324,14 @@ impl AgentConfig {
                 return Err(ConfigError::InvalidField("diagnostics"));
             }
         }
+        if let Some(socket) = &self.helper_socket
+            && (socket.trim().is_empty()
+                || socket.len() > 4_096
+                || !socket.starts_with('/')
+                || socket.chars().any(char::is_control))
+        {
+            return Err(ConfigError::InvalidField("helper_socket"));
+        }
         Ok(())
     }
 
@@ -339,6 +353,7 @@ impl AgentConfig {
             "log_level": self.log_level.as_str(),
             "diagnostics": self.diagnostics,
             "service_reporting": self.service_reporting,
+            "helper_socket": self.helper_socket,
             "enrollment_token": "<file>",
         })
     }
@@ -437,9 +452,29 @@ mod tests {
         assert_eq!(config.agent_id, "agent-1");
         assert_eq!(config.max_concurrent_jobs, 4);
         assert!(config.service_reporting);
+        assert!(config.helper_socket.is_none());
         let summary = config.summary().to_string();
         assert!(summary.contains("host.memory.inspect"));
         assert!(!summary.contains("enr_"));
+    }
+
+    #[test]
+    fn the_helper_socket_is_optional_absolute_and_overridable() {
+        let dir = TempDir::new();
+        let mut value = document();
+        value["helper_socket"] = json!("/run/ops-helper/helper.sock");
+        let config = AgentConfig::load(write(&dir, &value), &env(&[])).expect("load");
+        assert_eq!(
+            config.helper_socket.as_deref(),
+            Some("/run/ops-helper/helper.sock")
+        );
+
+        let overridden = env(&[("OPS_AGENT_HELPER_SOCKET", "/run/other/helper.sock")]);
+        let config = AgentConfig::load(write(&dir, &value), &overridden).expect("load");
+        assert_eq!(
+            config.helper_socket.as_deref(),
+            Some("/run/other/helper.sock")
+        );
     }
 
     #[test]
@@ -494,6 +529,8 @@ mod tests {
             (json!(["service.restart"]), "diagnostics"),
             (json!([]), "diagnostics"),
             (json!(["host.unknown.inspect"]), "diagnostics"),
+            (json!("relative/helper.sock"), "helper_socket"),
+            (json!(""), "helper_socket"),
         ];
         for (replacement, field) in cases {
             let mut value = document();

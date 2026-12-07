@@ -130,7 +130,7 @@ pub struct HelperAudit {
 }
 
 /// Durable audit boundary. A helper must not silently drop an audit record.
-pub trait HelperAuditSink {
+pub trait HelperAuditSink: Send {
     fn record(&mut self, audit: &HelperAudit, now_ms: u64) -> Result<(), HelperError>;
 }
 

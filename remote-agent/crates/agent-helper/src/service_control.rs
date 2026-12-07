@@ -32,7 +32,7 @@ pub const MAX_COMMAND_OUTPUT_BYTES: usize = 4 * 1024;
 
 /// Read-only paths the service-control profile needs. These are read-only;
 /// writes are never allowed by Landlock.
-pub const SERVICE_CONTROL_READ_PATHS: [&str; 8] = [
+pub const SERVICE_CONTROL_READ_PATHS: [&str; 9] = [
     "/proc",
     "/etc",
     "/run",
@@ -41,6 +41,7 @@ pub const SERVICE_CONTROL_READ_PATHS: [&str; 8] = [
     "/usr/lib64",
     "/lib",
     "/lib64",
+    "/dev",
 ];
 
 #[derive(Debug, thiserror::Error)]
@@ -111,9 +112,11 @@ impl CommandRunner for SystemCommandRunner {
         arguments: &[&str],
         timeout: Duration,
     ) -> Result<CommandOutcome, ServiceControlError> {
+        // Inherit stdin instead of opening /dev/null: the sandbox denies all
+        // writes, and the fixed binary never reads interactive input.
         let mut child = Command::new(program)
             .args(arguments)
-            .stdin(Stdio::null())
+            .stdin(Stdio::inherit())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
@@ -258,14 +261,14 @@ impl<R: CommandRunner> ServiceControlBackend<R> {
         if !self.allowed_units.contains(unit) {
             return Err(ServiceControlError::UnitNotAllowed.into());
         }
-        let outcome = self.runner.run(&self.systemctl, &["restart", unit], self.timeout)?;
+        let outcome = self
+            .runner
+            .run(&self.systemctl, &["restart", unit], self.timeout)?;
         if outcome.timed_out {
             return Err(ServiceControlError::UnknownOutcome.into());
         }
         if !outcome.success() {
-            return Err(
-                ServiceControlError::RestartFailed(outcome.status.unwrap_or(-1)).into(),
-            );
+            return Err(ServiceControlError::RestartFailed(outcome.status.unwrap_or(-1)).into());
         }
         Ok(OperationResult {
             request_id: request_id.to_owned(),
@@ -328,11 +331,7 @@ impl<R: CommandRunner> HelperBackend for ServiceControlBackend<R> {
         }
     }
 
-    fn verify(
-        &mut self,
-        request: &HelperRequest,
-        result: &OperationResult,
-    ) -> VerificationOutcome {
+    fn verify(&mut self, request: &HelperRequest, result: &OperationResult) -> VerificationOutcome {
         if result.operation_id == OperationId::ServiceRestart.as_str() {
             self.verify_restart(request)
         } else {
@@ -585,12 +584,7 @@ mod tests {
     fn read_operations_still_delegate_to_the_read_backend() {
         let mut backend = make_backend(ScriptedRunner::ok());
         let result = backend
-            .execute(
-                "req-1",
-                OperationId::HostUptimeInspect,
-                &json!({}),
-                1_000,
-            )
+            .execute("req-1", OperationId::HostUptimeInspect, &json!({}), 1_000)
             .expect("read");
         assert_eq!(result.operation_id, "host.uptime.inspect");
         assert!(backend.runner.calls.is_empty());
@@ -644,8 +638,7 @@ mod tests {
             ),
         )
         .expect("script");
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
-            .expect("chmod");
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).expect("chmod");
 
         let mut backend = ServiceControlBackend::with_systemctl(
             HostDiagnosticsBackend::default(),
@@ -675,40 +668,48 @@ mod tests {
 
     #[test]
     fn configuration_is_bounded() {
-        assert!(ServiceControlBackend::new(
-            HostDiagnosticsBackend::default(),
-            ["worker.service".to_owned()],
-            "/usr/bin/systemctl",
-            MIN_RESTART_TIMEOUT_MS - 1,
-            ScriptedRunner::ok(),
-        )
-        .is_err());
-        assert!(ServiceControlBackend::new(
-            HostDiagnosticsBackend::default(),
-            ["worker.service".to_owned()],
-            "systemctl",
-            5_000,
-            ScriptedRunner::ok(),
-        )
-        .is_err());
-        assert!(ServiceControlBackend::new(
-            HostDiagnosticsBackend::default(),
-            ["bad unit".to_owned()],
-            "/usr/bin/systemctl",
-            5_000,
-            ScriptedRunner::ok(),
-        )
-        .is_err());
+        assert!(
+            ServiceControlBackend::new(
+                HostDiagnosticsBackend::default(),
+                ["worker.service".to_owned()],
+                "/usr/bin/systemctl",
+                MIN_RESTART_TIMEOUT_MS - 1,
+                ScriptedRunner::ok(),
+            )
+            .is_err()
+        );
+        assert!(
+            ServiceControlBackend::new(
+                HostDiagnosticsBackend::default(),
+                ["worker.service".to_owned()],
+                "systemctl",
+                5_000,
+                ScriptedRunner::ok(),
+            )
+            .is_err()
+        );
+        assert!(
+            ServiceControlBackend::new(
+                HostDiagnosticsBackend::default(),
+                ["bad unit".to_owned()],
+                "/usr/bin/systemctl",
+                5_000,
+                ScriptedRunner::ok(),
+            )
+            .is_err()
+        );
         let too_many: Vec<String> = (0..MAX_ALLOWED_UNITS + 1)
             .map(|index| format!("unit-{index}.service"))
             .collect();
-        assert!(ServiceControlBackend::new(
-            HostDiagnosticsBackend::default(),
-            too_many,
-            "/usr/bin/systemctl",
-            5_000,
-            ScriptedRunner::ok(),
-        )
-        .is_err());
+        assert!(
+            ServiceControlBackend::new(
+                HostDiagnosticsBackend::default(),
+                too_many,
+                "/usr/bin/systemctl",
+                5_000,
+                ScriptedRunner::ok(),
+            )
+            .is_err()
+        );
     }
 }
