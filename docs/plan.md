@@ -587,7 +587,9 @@ foundation.
 **State:** [~] implemented.
 
 - Implemented: `docs/ACCEPTANCE.md` records executed suites, live dependency
-  runs, and the single-VPS split; service acceptance fixture; staged validation.
+  runs, and the single-VPS split; service acceptance fixture; staged validation;
+  `docs/COMPLETION.md` reports this build's increments, tests, resource
+  measurement, and remaining gaps.
 - Remaining: the full closed-loop integrated acceptance scenario, combined
   memory/CPU measurement of the minimal stack, and external validation listed
   in Part 3.

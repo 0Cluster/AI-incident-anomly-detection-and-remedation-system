@@ -1,0 +1,128 @@
+# Completion report
+
+Scope: the final increments of this build on top of the reconciled baseline.
+This is a local engineering record, not a deployment claim. Reproducible
+commands and the full acceptance table are in [ACCEPTANCE.md](ACCEPTANCE.md);
+per-item state is tracked in [plan.md](plan.md).
+
+## Validated results
+
+| Suite | Result |
+|-------|--------|
+| Rust workspace (`cargo test --workspace`) | 380 passed, 0 failed |
+| Rust `cargo fmt --check` / `clippy -D warnings` | clean |
+| Java (`mvn test`) | 295 tests, 0 failures, 0 errors, 26 opt-in skipped |
+| Python (`pytest -q`, default env) | 188 passed, 5 skipped (Qdrant/Redis/live provider absent) |
+| `ops-helper sandbox-check` (read-only) | allowed reads succeed; write, outside read, exec, socket, fork denied (Landlock ABI 10) |
+| `ops-helper sandbox-check --profile service-control` | fixed binary runs; another binary, writes, and TCP connect denied; seccomp + capability drop + Landlock active |
+
+## Increments in this build
+
+### Narrow `service.restart` helper operation
+
+Before: `service.restart` was registered in the Java operations facade as an
+R3 job but the Rust protocol rejected it, and the helper was read-only.
+
+Implemented: `OperationId::ServiceRestart` with an R3 spec, bounded unit-name
+validation, and a dedicated helper backend (`agent-helper::service_control`).
+The helper accepts exactly one `unit` argument, enforces an exact allowlist
+fixed at start (absent or empty denies all), executes the configured
+`systemctl` binary directly with a bounded timeout and no shell, reports a
+timeout as an unknown outcome, and verifies `is-active` = `active` afterwards.
+A separate sandbox profile keeps seccomp (spawn/socket syscalls only), drops
+capabilities, sets `no_new_privs`, denies writes and TCP bind/connect with
+Landlock, and grants execute only to the configured binary and its parsed ELF
+interpreter.
+
+Security/failure tests: argument and allowlist rejection, extra keys, path and
+metacharacter units, failure vs. unknown outcome, real fixed-binary execution
+with timeout, verification through a fake `systemctl`, and the subprocess
+sandbox check above.
+
+### Node-agent to helper forwarding
+
+Before: the agent had no path to the privileged helper.
+
+Implemented: `PrivilegedForwarder` in `agent-gate`, a Unix-socket forwarder in
+`agent-runner`, and `helper_socket` configuration (also
+`OPS_AGENT_HELPER_SOCKET`). A verified `service.restart` assignment is forwarded
+with its exact grant, approval, and arguments; the helper re-verifies the grant
+and enforces its own allowlist. Without a forwarder the operation is denied
+locally. Tests cover forwarding, local denial, helper-error mapping, and an
+end-to-end round trip over a real Unix socket.
+
+### Local OIDC issuer fixture and role checks
+
+Before: JWKS verification had only scripted fetchers; a reusable issuer
+fixture was listed as remaining.
+
+Implemented: an in-process loopback JWKS issuer for both the Rust and Java
+verifiers, exercising real HTTP fetch, key rotation, and fail-closed rejection
+of a withheld old key. Principals expose exact `hasRole`/`hasAnyRole`/
+`requireRole` checks that fail closed; authorization remains a separate policy
+decision.
+
+### Property-based state-machine tests
+
+Before: transition tests were example-based; no property-testing dependency
+was present.
+
+Implemented with a deterministic xorshift generator (no new dependency):
+random journal operations (5,000 per run) and control-plane job operations
+(4,000 per run) never escape the transition rules, rejected operations do not
+mutate state, state survives reopen, and random lease sequences (2,000 per run)
+keep a single active owner with a monotonically advancing epoch.
+
+### HTTP 202 durability decision
+
+Before: 202 meant queue admission only, even with persistence enabled.
+
+Implemented: with a durable event store configured, admission offers the event
+to the bounded queue and then persists it (idempotent by event id) before 202.
+A failed durable write returns 503
+`urn:problem:ingestion:durability-unavailable` with `Retry-After: 1`. Without a
+durable store the queue-only contract is unchanged and documented. A queued
+event is offered before the durable write, so a 503 does not prove the event
+was not processed; retries are idempotent. Queue-full and stopping responses
+never claim durability.
+
+## Resource measurement
+
+Debug build, one-shot `node-agent --operation host.uptime.inspect` on the
+local host, measured with `getrusage(RUSAGE_CHILDREN)`: maximum RSS 12.5 MiB,
+3 ms wall time, ~2 ms user + ~1 ms system CPU. The earlier serve measurement
+(idle reconnect backoff: 10.2 MiB RSS, 0.0 % CPU over 8 s) is unchanged in
+`docs/project-status.md`. Per-process network attribution was not measured.
+
+## What works locally
+
+- All suites above, including the helper sandbox subprocess checks.
+- The Rust agent/control-plane loop over loopback mTLS, the Java services with
+  their in-memory and JDBC paths, and the Python AI analyst with its
+  deterministic provider.
+- The single-KVM split topology recorded in ACCEPTANCE.md (job dispatched and
+  recorded `Succeeded`).
+
+## Not verified here (external)
+
+- Host-root helper installation, real privilege separation, and runtime
+  systemd sandbox verification.
+- A real HSM/PKCS#11 token, public CA, or live EST/ACME/OCSP servers.
+- A production identity provider, token rotation/revocation, and tenant
+  delegation for MCP.
+- Hosted LLM/embedding providers, a deployed OTel collector/Langfuse,
+  Prometheus/Grafana images, or a Kafka/MySQL cluster.
+- Multi-VPS behavior, network partitions, and per-process network attribution.
+
+## Remaining local work (tracked in plan.md)
+
+- `jobs.completed.v1` and a separate `events.normalized.v1` contract.
+- Runtime-persisted detection rules, cross-metric correlation, and
+  trend/seasonality in the anomaly detector.
+- Real log/trace stores behind `services.logs`/`services.traces`.
+- Agent metric producer to `services.metrics.v1`, and the Rust control store's
+  MySQL migration.
+- Frame-level fault proxy, control-plane restart, and soak/load tests in the
+  fleet harness.
+- The full discovery → anomaly → incident → AI → diagnostics acceptance
+  fixture.
