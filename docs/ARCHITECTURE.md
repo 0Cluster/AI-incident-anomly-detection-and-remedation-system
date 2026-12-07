@@ -1973,7 +1973,7 @@ On 2026-11-16:
 | SIGTERM -> process exit | 3,953 ms, final state `TERMINATED` |
 | Benchmark (median) | platform 1,070.7 ms / 18,679 tasks/s; virtual 85.8 ms / 233,002 tasks/s |
 
-The benchmark is a sleep-based microbenchmark, not a service load test. Full results and caveats are in [../learning/day-02.md](learning/day-02.md).
+The benchmark is a sleep-based microbenchmark, not a service load test.
 
 #### 14. Evolution boundary
 

@@ -4,11 +4,11 @@
 follow-on "complete all remaining work" mission. Update status marks after each
 increment instead of asking for a status report.
 
-**Repository:** `/home/cluster/Documents/project/capstone`
+**Repository:** `<repo-root>`
 **HEAD at audit:** `6cf2a57 feat(services): bounded service discovery, monitoring, and MCP evidence`
 **HEAD at this update:** `725077e feat(observability): approval latency and grant-verification failure metrics`
 **Last updated:** 2026-12-07
-**Mode note:** this file lives in `/home/cluster/.opencode/plan` because Plan
+**Mode note:** this file lives in `<plan-dir>` because Plan
 mode only permits plan files there. A build agent should mirror it to
 `docs/plan.md` when implementation starts.
 
@@ -422,8 +422,8 @@ tests that exist now, not documentation claims.
 - [x] Split agent/control-plane topology verified on a single KVM/VPS guest
       (agent on the guest, control plane on the host; job dispatched and
       recorded `Succeeded`) and then across two KVM guests: control plane on
-      `archlinux` (`192.168.122.36`), agent on the clone `archlinux2`
-      (`192.168.122.241`); job dispatched and verified `Succeeded`.
+      `<vm-1>` (`<vm-ip4>`), agent on the clone `<vm-2>`
+      (`<vm-ip4>`); job dispatched and verified `Succeeded`.
 - [x] Real network partition across the two KVM guests (`virsh domif-setlink`):
       with a helper-backed restart in flight, the link was cut. In the healed
       case the result was delivered exactly once after TCP recovery and the job

@@ -1070,7 +1070,6 @@ The version increment and the epoch are deliberately separate. A new version doe
 ├── tools/http-ingestion-benchmark/ # Bounded host-only Day 2 HTTP check
 ├── docs/
 │   ├── ARCHITECTURE.md             # All Day/R-phase architecture notes in one file
-│   ├── learning/                   # Walkthroughs and measurements
 │   ├── day-01-readiness.md
 │   └── project-status.md
 └── PROJECT_MODEL.md
@@ -1248,11 +1247,8 @@ duplicate rows from two runs because the sink is append-only.
 - [Architecture: Day 6 bounded Kafka consumer](docs/ARCHITECTURE.md#day-06-kafka-consumer)
 - [Architecture: Day 5 Kafka producer boundary](docs/ARCHITECTURE.md#day-05-kafka-producer)
 - [Architecture: Day 4 epoch fencing and circuit breaker](docs/ARCHITECTURE.md#day-04-resilience-epoch-fencing)
-- [Learning: Day 4](docs/learning/day-04.md)
 - [Architecture: Day 3 persistence and limiting](docs/ARCHITECTURE.md#day-03-persistence-rate-limit)
-- [Learning: Day 3](docs/learning/day-03.md)
 - [Architecture: Day 2 ingestion](docs/ARCHITECTURE.md#day-02-ingestion)
-- [Learning: Day 2](docs/learning/day-02.md)
 - [Project status](docs/project-status.md)
 - [Day 1 readiness audit](docs/day-01-readiness.md)
 - [Project model](PROJECT_MODEL.md)

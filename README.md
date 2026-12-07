@@ -522,8 +522,8 @@ The development host is Arch Linux with ~7.7 GiB RAM; KVM guests provide the
 remote-host side.
 
 - One guest: unprivileged agent + root helper; control plane on the host.
-- Two guests: control plane on `archlinux` (`192.168.122.36`), agent on the
-  clone `archlinux2` (`192.168.122.241`), used for the split and partition tests.
+- Two guests: control plane on `<vm-1>` (`<vm-ip4>`), agent on the clone
+  `<vm-2>` (`<vm-ip4>`), used for the split and partition tests.
 - `compose.yaml` profiles: `ai`, `db`, `kafka`, `flink`, `lake`, `trino`,
   `observability`, `observability-metrics`, each with bounded memory/CPU.
 

@@ -81,11 +81,11 @@ are covered separately by fixture-backed suites.
 
 ## Root helper on a KVM guest
 
-The helper was installed on the KVM guest (`paradox`, Arch Linux, kernel
+The helper was installed on the KVM guest (`<vm-hostname>`, Arch Linux, kernel
 7.3.7) as a socket-activated root service:
 
 - `ops-helper.socket` listening on `/run/ops-helper/helper.sock`,
-  `root:ops-helper 0660`; the agent user `vnm` is in `ops-helper`.
+  `root:ops-helper 0660`; the agent user `<agent-user>` is in `ops-helper`.
 - `ops-helper.service` running as root under the full unit hardening
   (no capabilities, `no_new_privs`, `PrivateNetwork`, `ProtectSystem=strict`,
   systemd `@system-service` filter) plus the helper's own seccomp/Landlock
@@ -128,10 +128,10 @@ production-host deployment.
 
 ## Two-VM split and network partition on KVM
 
-A second KVM guest was cloned from the first (`archlinux2`, `192.168.122.241`)
-while the first (`archlinux`, `192.168.122.36`) was shut down. The control
+A second KVM guest was cloned from the first (`<vm-2>`, `<vm-ip4>`)
+while the first (`<vm-1>`, `<vm-ip4>`) was shut down. The control
 plane ran on the first guest and the unprivileged agent on the clone, with UFW
-opened only for `192.168.122.0/24:7443`.
+opened only for `<vm-subnet>:7443`.
 
 - Baseline: a queued `host.uptime.inspect` job was dispatched, reported, and
   explicitly verified to `Succeeded`.
@@ -156,8 +156,8 @@ remain unverified.
 ## Split topology on a single KVM/VPS guest
 
 Verified: the control plane (`ops-control`) ran on this host and the
-unprivileged `node-agent` ran on a KVM guest (`vnm`/`paradox`), connected over
-mTLS to `192.168.122.1:7443`. A queued job was dispatched, executed
+unprivileged `node-agent` ran on a KVM guest (`<agent-user>`/`<vm-hostname>`), connected over
+mTLS to `<host-ip4>:7443`. A queued job was dispatched, executed
 (`host.uptime.inspect`), and recorded `Succeeded`; the agent reported
 `results_accepted: 1` and exited 0.
 
