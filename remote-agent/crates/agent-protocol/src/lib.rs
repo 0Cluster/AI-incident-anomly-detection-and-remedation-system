@@ -375,6 +375,50 @@ pub fn now_unix_ms() -> u64 {
         .unwrap_or(0)
 }
 
+/// SHA-256 over the canonical JSON form of an argument object: object keys are
+/// sorted recursively and the result is serialized without extra whitespace.
+/// This is the single definition the control plane, session, and gate use to
+/// bind a signed grant's `parameter_hash` to exact arguments.
+pub fn canonical_parameter_hash(arguments: &Value) -> Result<String, OperationError> {
+    use sha2::{Digest, Sha256};
+
+    if !arguments.is_object() {
+        return Err(OperationError::new(
+            ErrorCode::InvalidArguments,
+            "arguments must be a JSON object",
+        ));
+    }
+    let bytes = serde_json::to_vec(&canonicalize(arguments)).map_err(|_| {
+        OperationError::new(
+            ErrorCode::InvalidArguments,
+            "arguments could not be serialized",
+        )
+    })?;
+    let digest = Sha256::digest(&bytes);
+    let mut output = String::with_capacity(64);
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut output, "{byte:02x}");
+    }
+    Ok(output)
+}
+
+fn canonicalize(value: &Value) -> Value {
+    match value {
+        Value::Object(map) => {
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort();
+            let mut sorted = serde_json::Map::new();
+            for key in keys {
+                sorted.insert(key.clone(), canonicalize(&map[key]));
+            }
+            Value::Object(sorted)
+        }
+        Value::Array(items) => Value::Array(items.iter().map(canonicalize).collect()),
+        other => other.clone(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

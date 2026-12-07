@@ -558,6 +558,7 @@ pub fn assignment_from_plan(
         authorization_json: plan.authorization_json.clone(),
         expires_at_unix_ms: plan.expires_at_unix_ms,
         nonce: plan.nonce.clone(),
+        arguments_json: plan.arguments_json.clone(),
     };
     Ok(shared.assignment(now_ms)?)
 }
@@ -733,6 +734,7 @@ impl v1::control_api_server::ControlApi for ControlApi {
                 authorization_json: plan.authorization_json,
                 expires_at_unix_ms: plan.expires_at_unix_ms,
                 nonce: plan.nonce,
+                arguments_json: plan.arguments_json,
             })
             .collect();
         Ok(Response::new(v1::PrepareDispatchResponse {

@@ -117,6 +117,8 @@ message DispatchPlan {
   bytes authorization_json = 6;
   uint64 expires_at_unix_ms = 7;
   string nonce = 8;
+  // Bounded JSON arguments the grant was issued for.
+  bytes arguments_json = 9;
 }
 
 message PrepareDispatchResponse {

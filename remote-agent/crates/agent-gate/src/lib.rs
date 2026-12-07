@@ -19,7 +19,6 @@ use agent_contracts::JobAssignment;
 use agent_core::AgentRuntime;
 use agent_protocol::{OperationId, OperationRequest, OperationStatus};
 use serde_json::{Map, Value};
-use sha2::{Digest, Sha256};
 use std::time::Instant;
 
 /// Canonical parameters for v1 R0 operations. Every v1 R0 operation accepts no
@@ -424,35 +423,13 @@ fn denied_result(
 
 /// Hash a JSON value after recursively sorting object keys. This is the
 /// canonical form a control-plane caller must hash into `parameter_hash`.
+/// The definition lives in `agent-protocol` so the session and helper verifiers
+/// cannot drift.
 pub fn canonical_parameter_hash(arguments: &Value) -> Result<String, GateError> {
     if !arguments.is_object() {
         return Err(GateError::ArgumentsNotObject);
     }
-    let canonical = canonicalize(arguments);
-    let bytes = serde_json::to_vec(&canonical)?;
-    let digest = Sha256::digest(&bytes);
-    let mut output = String::with_capacity(64);
-    for byte in digest {
-        use std::fmt::Write as _;
-        let _ = write!(&mut output, "{byte:02x}");
-    }
-    Ok(output)
-}
-
-fn canonicalize(value: &Value) -> Value {
-    match value {
-        Value::Object(map) => {
-            let mut keys: Vec<&String> = map.keys().collect();
-            keys.sort();
-            let mut sorted = Map::new();
-            for key in keys {
-                sorted.insert(key.clone(), canonicalize(&map[key]));
-            }
-            Value::Object(sorted)
-        }
-        Value::Array(items) => Value::Array(items.iter().map(canonicalize).collect()),
-        other => other.clone(),
-    }
+    agent_protocol::canonical_parameter_hash(arguments).map_err(|_| GateError::ArgumentsNotObject)
 }
 
 #[cfg(test)]

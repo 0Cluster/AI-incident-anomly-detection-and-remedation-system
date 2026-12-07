@@ -62,6 +62,9 @@ pub struct DispatchPlan {
     pub authorization_json: Vec<u8>,
     pub expires_at_unix_ms: u64,
     pub nonce: String,
+    /// Bounded JSON arguments persisted with the job. The agent re-hashes them
+    /// and requires a match with the signed grant before executing.
+    pub arguments_json: Vec<u8>,
 }
 
 impl DispatchPlan {
@@ -89,7 +92,7 @@ impl DispatchPlan {
             operation_id: self.operation_id.clone(),
             operation_version: self.operation_version,
             parameter_hash: self.parameter_hash.clone(),
-            arguments_json: b"{}".to_vec(),
+            arguments_json: self.arguments_json.clone(),
             issued_at_unix_ms: now_ms,
             expires_at_unix_ms: self.expires_at_unix_ms,
             nonce: self.nonce.clone(),
@@ -136,6 +139,7 @@ pub fn prepare(store: &ControlStore, tenant_id: &str) -> Result<Vec<DispatchPlan
             authorization_json: json,
             expires_at_unix_ms: binding.expires_at_unix_ms,
             nonce: binding.nonce.clone(),
+            arguments_json: job.arguments_json.into_bytes(),
         });
     }
     Ok(plans)
@@ -320,6 +324,72 @@ mod tests {
         let job = store.job("tenant-a", "job-1").expect("job");
         assert_eq!(job.state, agent_control::ControlJobState::UnknownOutcome);
         assert_eq!(store.reconciliations("tenant-a", "job-1").len(), 1);
+    }
+
+    #[test]
+    fn persisted_arguments_reach_the_assignment() {
+        let dir = TempDir::new();
+        let mut store = ControlStore::open(dir.path()).expect("store");
+        store
+            .register_host("tenant-a", "host-1", "prod", NOW)
+            .expect("host");
+        store
+            .register_agent("tenant-a", "host-1", "agent-1", "ab".repeat(32), NOW)
+            .expect("agent");
+        let arguments = r#"{"unit":"worker.service"}"#;
+        // SHA-256 of the canonical argument object.
+        let hash = "16d85bbcc5e8b35295db893ae76eece1dae6061f1eb31a35078bb7b25933fbea";
+        store
+            .create_job_with_arguments(
+                "tenant-a",
+                "host-1",
+                "agent-1",
+                "job-args",
+                "service.restart",
+                1,
+                hash,
+                arguments,
+                NOW,
+            )
+            .expect("job");
+        let request = AuthorizationRequest::new(
+            "tenant-a",
+            "host-1",
+            "prod",
+            "agent-1",
+            "job-args",
+            "service.restart",
+            1,
+            hash,
+            3,
+        )
+        .expect("request");
+        let policy = PolicySet::new(
+            7,
+            vec![
+                PolicyRule::new(
+                    "tenant-a",
+                    "prod",
+                    "service.restart",
+                    1,
+                    PolicyEffect::Allow,
+                )
+                .expect("rule"),
+            ],
+        )
+        .expect("policy");
+        let issuer = GrantIssuer::from_seed("key-1", [4u8; 32]).expect("issuer");
+        let grant = Authorizer::new(policy, issuer)
+            .authorize(&request, None, NOW, 60_000)
+            .expect("grant");
+        store.authorize_job(grant, None, NOW).expect("authorize");
+
+        let plans = prepare(&store, "tenant-a").expect("plans");
+        assert_eq!(plans.len(), 1);
+        let assignment = plans[0].assignment(NOW + 1).expect("assignment");
+        assert_eq!(assignment.operation_id, "service.restart");
+        assert_eq!(assignment.parameter_hash, hash);
+        assert_eq!(assignment.arguments_json, arguments.as_bytes());
     }
 
     #[test]

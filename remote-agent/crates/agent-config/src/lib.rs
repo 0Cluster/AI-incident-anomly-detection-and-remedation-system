@@ -182,6 +182,11 @@ pub struct AgentConfig {
     /// being executed by the unprivileged agent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub helper_socket: Option<String>,
+    /// Mutating operations the agent may *forward* to the helper. They are
+    /// advertised to the control plane as session capabilities but are never
+    /// executed locally. Only valid with `helper_socket`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub helper_operations: Vec<String>,
 }
 
 fn default_true() -> bool {
@@ -332,6 +337,19 @@ impl AgentConfig {
         {
             return Err(ConfigError::InvalidField("helper_socket"));
         }
+        if !self.helper_operations.is_empty() && self.helper_socket.is_none() {
+            return Err(ConfigError::InvalidField("helper_operations"));
+        }
+        let mut helper_operations = BTreeSet::new();
+        for name in &self.helper_operations {
+            let operation =
+                OperationId::parse(name).ok_or(ConfigError::InvalidField("helper_operations"))?;
+            if !OperationId::SERVICE_CONTROL.contains(&operation)
+                || !helper_operations.insert(operation)
+            {
+                return Err(ConfigError::InvalidField("helper_operations"));
+            }
+        }
         Ok(())
     }
 
@@ -354,6 +372,7 @@ impl AgentConfig {
             "diagnostics": self.diagnostics,
             "service_reporting": self.service_reporting,
             "helper_socket": self.helper_socket,
+            "helper_operations": self.helper_operations,
             "enrollment_token": "<file>",
         })
     }
@@ -459,6 +478,37 @@ mod tests {
     }
 
     #[test]
+    fn helper_operations_require_a_socket_and_are_mutating_only() {
+        let dir = TempDir::new();
+        let mut value = document();
+        value["helper_socket"] = json!("/run/ops-helper/helper.sock");
+        value["helper_operations"] = json!(["service.restart"]);
+        let config = AgentConfig::load(write(&dir, &value), &env(&[])).expect("load");
+        assert_eq!(config.helper_operations, ["service.restart"]);
+
+        // A read-only operation is not a helper-backed capability.
+        let mut value = document();
+        value["helper_socket"] = json!("/run/ops-helper/helper.sock");
+        value["helper_operations"] = json!(["host.uptime.inspect"]);
+        assert_eq!(
+            AgentConfig::load(write(&dir, &value), &env(&[]))
+                .unwrap_err()
+                .code(),
+            "config_invalid_field"
+        );
+
+        let mut value = document();
+        value["helper_socket"] = json!("/run/ops-helper/helper.sock");
+        value["helper_operations"] = json!(["service.restart", "service.restart"]);
+        assert_eq!(
+            AgentConfig::load(write(&dir, &value), &env(&[]))
+                .unwrap_err()
+                .code(),
+            "config_invalid_field"
+        );
+    }
+
+    #[test]
     fn the_helper_socket_is_optional_absolute_and_overridable() {
         let dir = TempDir::new();
         let mut value = document();
@@ -531,6 +581,7 @@ mod tests {
             (json!(["host.unknown.inspect"]), "diagnostics"),
             (json!("relative/helper.sock"), "helper_socket"),
             (json!(""), "helper_socket"),
+            (json!(["service.restart"]), "helper_operations"),
         ];
         for (replacement, field) in cases {
             let mut value = document();

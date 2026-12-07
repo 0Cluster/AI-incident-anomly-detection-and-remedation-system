@@ -10,5 +10,6 @@ agent-enrollment.workspace = true
 agent-journal.workspace = true
 agent-protocol.workspace = true
 getrandom.workspace = true
+serde_json.workspace = true
 sha2.workspace = true
 thiserror.workspace = true

@@ -660,15 +660,21 @@ impl AgentSession {
     }
 
     fn validate_parameters(&self, assignment: &JobAssignment) -> Result<String, SessionError> {
-        // v1 has no typed operation arguments. The only canonical parameter
-        // object is `{}`; a future operation must add explicit validation and a
-        // versioned canonicalization before accepting other bytes.
-        if !assignment.arguments_json.is_empty()
-            && assignment.arguments_json != CANONICAL_EMPTY_ARGUMENTS
-        {
-            return Err(SessionError::UnsupportedArguments);
-        }
-        let hash = canonical_empty_parameter_hash();
+        // Arguments are validated by the operation's own typed rules and then
+        // bound to the signed grant through the shared canonical hash.
+        let operation = OperationId::parse(&assignment.operation_id)
+            .ok_or_else(|| SessionError::UnknownOperation(assignment.operation_id.clone()))?;
+        let arguments: serde_json::Value = if assignment.arguments_json.is_empty() {
+            serde_json::Value::Object(serde_json::Map::new())
+        } else {
+            serde_json::from_slice(&assignment.arguments_json)
+                .map_err(|_| SessionError::UnsupportedArguments)?
+        };
+        operation
+            .validate_arguments(&arguments)
+            .map_err(|_| SessionError::UnsupportedArguments)?;
+        let hash = agent_protocol::canonical_parameter_hash(&arguments)
+            .map_err(|_| SessionError::UnsupportedArguments)?;
         if assignment.parameter_hash != hash {
             return Err(SessionError::ParameterHashMismatch);
         }
@@ -1089,6 +1095,64 @@ mod tests {
             Err(SessionError::UnsupportedArguments)
         ));
         assert_eq!(journal.len(), 0);
+    }
+
+    #[test]
+    fn helper_backed_operation_arguments_are_typed_and_hash_bound() {
+        let mut authority = EnrollmentAuthority::new();
+        let issued = authority
+            .issue(
+                "tenant-a",
+                "host-1",
+                "prod",
+                capabilities(&["service.restart"]),
+                MIN_TTL_MS,
+                1_000,
+            )
+            .expect("issue");
+        let token = issued.expose_secret().to_owned();
+        let mut hello = hello(&token);
+        hello.requested_capabilities = vec!["service.restart".to_owned()];
+        let mut session = AgentSession::establish(
+            PROTOCOL_VERSION,
+            &hello,
+            &mut authority,
+            SessionConfig::default(),
+            2_000,
+        )
+        .expect("session");
+        let temp = TempJournal::new("restart-arguments");
+        let mut journal = Journal::open(&temp.path).expect("journal");
+
+        let arguments = serde_json::json!({"unit": "worker.service"});
+        let hash = agent_protocol::canonical_parameter_hash(&arguments).expect("hash");
+        let mut valid = assignment("job-1", "service.restart");
+        valid.parameter_hash = hash.clone();
+        valid.arguments_json = serde_json::to_vec(&arguments).expect("json");
+        session
+            .accept_assignment(&valid, &mut journal, 2_000)
+            .expect("accepted");
+
+        // Different arguments never match the same grant hash.
+        let mut mismatched = assignment("job-2", "service.restart");
+        mismatched.nonce = "assign-n2".to_owned();
+        mismatched.arguments_json = br#"{"unit":"other.service"}"#.to_vec();
+        mismatched.parameter_hash = hash;
+        assert!(matches!(
+            session.accept_assignment(&mismatched, &mut journal, 2_000),
+            Err(SessionError::ParameterHashMismatch)
+        ));
+
+        // Typed validation rejects a shell fragment even with a matching hash.
+        let injected = serde_json::json!({"unit": "worker.service; id"});
+        let mut invalid = assignment("job-3", "service.restart");
+        invalid.nonce = "assign-n3".to_owned();
+        invalid.arguments_json = serde_json::to_vec(&injected).expect("json");
+        invalid.parameter_hash = agent_protocol::canonical_parameter_hash(&injected).expect("hash");
+        assert!(matches!(
+            session.accept_assignment(&invalid, &mut journal, 2_000),
+            Err(SessionError::UnsupportedArguments)
+        ));
     }
 
     #[test]

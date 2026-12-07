@@ -335,6 +335,7 @@ version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",
+ "sha2",
  "thiserror",
 ]
 
@@ -396,6 +397,7 @@ dependencies = [
  "agent-journal",
  "agent-protocol",
  "getrandom 0.4.3",
+ "serde_json",
  "sha2",
  "thiserror",
 ]
@@ -1278,6 +1280,7 @@ dependencies = [
  "agent-control",
  "agent-control-api",
  "agent-dispatch",
+ "agent-gate",
  "agent-journal",
  "agent-mcp",
  "agent-metrics",

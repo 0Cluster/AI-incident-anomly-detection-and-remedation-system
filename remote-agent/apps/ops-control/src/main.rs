@@ -8,6 +8,8 @@
 //!                   --environment prod --agent-id agent-1 --server-name 192.0.2.10 \
 //!                   --operation host.uptime.inspect
 //! ops-control queue --dir /var/lib/ops-control --operation host.uptime.inspect
+//! ops-control queue --dir /var/lib/ops-control --operation service.restart \
+//!                   --arguments '{"unit":"worker.service"}'
 //! ops-control serve --dir /var/lib/ops-control
 //! ops-control show  --dir /var/lib/ops-control
 //! ```
@@ -57,6 +59,10 @@ const GRANT_KEY_ID: &str = "grant-key-1";
 const DISPATCH_INTERVAL_MS: u64 = 500;
 const MAX_WAIT_SECONDS: u64 = 300;
 
+fn default_api_bind() -> String {
+    "127.0.0.1:7444".to_owned()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct Config {
     schema_version: u32,
@@ -69,6 +75,8 @@ struct Config {
     server_name: String,
     agent_endpoint: String,
     agent_bind: String,
+    /// Added after the first deployments; old configs default to loopback.
+    #[serde(default = "default_api_bind")]
     api_bind: String,
     operations: Vec<String>,
     policy_version: u32,
@@ -649,6 +657,18 @@ fn queue(args: &[String]) -> Result<(), String> {
         .map(|value| value.parse().map_err(|_| "playbook_version".to_owned()))
         .transpose()?
         .unwrap_or(1);
+    let arguments = match map.get("arguments") {
+        Some(raw) => {
+            serde_json::from_str::<serde_json::Value>(raw).map_err(|_| "arguments".to_owned())?
+        }
+        None => serde_json::json!({}),
+    };
+    if !arguments.is_object() {
+        return Err("arguments must be a JSON object".to_owned());
+    }
+    let arguments_json = serde_json::to_string(&arguments).map_err(|_| "arguments".to_owned())?;
+    let parameter_hash = agent_gate::canonical_parameter_hash(&arguments)
+        .map_err(|error| error.code().to_owned())?;
     let issuer = issuer(&dir)?;
     let authorizer = Authorizer::new(policy(&config, &issuer)?, issuer);
     let now = now_unix_ms();
@@ -661,7 +681,7 @@ fn queue(args: &[String]) -> Result<(), String> {
         &job_id,
         &operation,
         1,
-        agent_session::canonical_empty_parameter_hash(),
+        parameter_hash,
         playbook_version,
     )
     .map_err(|e| e.to_string())?;
@@ -670,7 +690,7 @@ fn queue(args: &[String]) -> Result<(), String> {
         .map_err(|e| e.to_string())?;
     let mut store = ControlStore::open(dir.join("control.jsonl")).map_err(|e| e.to_string())?;
     store
-        .create_job(
+        .create_job_with_arguments(
             &config.tenant_id,
             &config.host_id,
             &config.agent_id,
@@ -678,6 +698,7 @@ fn queue(args: &[String]) -> Result<(), String> {
             &operation,
             1,
             &request.parameter_hash,
+            &arguments_json,
             now,
         )
         .map_err(|e| e.to_string())?;

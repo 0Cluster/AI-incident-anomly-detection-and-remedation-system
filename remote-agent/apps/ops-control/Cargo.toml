@@ -12,6 +12,7 @@ agent-control.workspace = true
 agent-control-api.workspace = true
 agent-contracts.workspace = true
 agent-dispatch.workspace = true
+agent-gate.workspace = true
 agent-journal.workspace = true
 agent-metrics.workspace = true
 agent-pki.workspace = true

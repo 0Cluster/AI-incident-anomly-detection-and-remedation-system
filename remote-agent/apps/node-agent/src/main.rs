@@ -489,7 +489,12 @@ async fn run_serve(
                 config.host_id.clone(),
                 config.environment.clone(),
                 config.agent_id.clone(),
-                config.diagnostics.iter().cloned().collect(),
+                config
+                    .diagnostics
+                    .iter()
+                    .chain(config.helper_operations.iter())
+                    .cloned()
+                    .collect(),
                 token.expose_secret(),
                 format!("serve-{}", now_unix_ms()),
             ),

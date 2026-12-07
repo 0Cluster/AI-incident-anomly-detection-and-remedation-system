@@ -171,6 +171,13 @@ impl fmt::Display for ControlJobState {
     }
 }
 
+/// Bound on the JSON arguments stored with a job.
+pub const MAX_ARGUMENTS_BYTES: usize = 64 * 1024;
+
+fn empty_arguments_json() -> String {
+    "{}".to_owned()
+}
+
 /// Durable job intent and state at the control-plane boundary.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ControlJob {
@@ -181,6 +188,11 @@ pub struct ControlJob {
     pub operation_id: String,
     pub operation_version: u32,
     pub parameter_hash: String,
+    /// Exact JSON object the signed grant was issued for. `{}` for operations
+    /// without arguments. The agent-side gate re-hashes it and compares it with
+    /// the grant; this store only carries and bounds it.
+    #[serde(default = "empty_arguments_json")]
+    pub arguments_json: String,
     pub state: ControlJobState,
     pub created_at_unix_ms: u64,
     pub dispatched_at_unix_ms: Option<u64>,
@@ -1010,6 +1022,35 @@ impl ControlStore {
         parameter_hash: &str,
         now_ms: u64,
     ) -> Result<ControlJob, ControlError> {
+        self.create_job_with_arguments(
+            tenant_id,
+            host_id,
+            agent_id,
+            job_id,
+            operation_id,
+            operation_version,
+            parameter_hash,
+            "{}",
+            now_ms,
+        )
+    }
+
+    /// Create a job that carries bounded JSON arguments. `parameter_hash` must
+    /// be the canonical hash the grant binds; the agent verifies that binding
+    /// against `arguments_json` before executing.
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_job_with_arguments(
+        &mut self,
+        tenant_id: &str,
+        host_id: &str,
+        agent_id: &str,
+        job_id: &str,
+        operation_id: &str,
+        operation_version: u32,
+        parameter_hash: &str,
+        arguments_json: &str,
+        now_ms: u64,
+    ) -> Result<ControlJob, ControlError> {
         let host = self
             .host(tenant_id, host_id)
             .ok_or_else(|| ControlError::NotFound {
@@ -1042,6 +1083,7 @@ impl ControlStore {
         if !is_lower_hex_64(parameter_hash) {
             return Err(ControlError::InvalidParameterHash);
         }
+        validate_arguments_json(arguments_json)?;
         validate_id(job_id, "job_id").map_err(|_| ControlError::InvalidField("job_id"))?;
         validate_timestamp(now_ms)?;
 
@@ -1051,6 +1093,7 @@ impl ControlStore {
                 && existing.operation_id == operation_id
                 && existing.operation_version == operation_version
                 && existing.parameter_hash == parameter_hash
+                && existing.arguments_json == arguments_json
             {
                 return Ok(existing.clone());
             }
@@ -1065,6 +1108,7 @@ impl ControlStore {
             operation_id: operation_id.to_owned(),
             operation_version,
             parameter_hash: parameter_hash.to_owned(),
+            arguments_json: arguments_json.to_owned(),
             state: ControlJobState::Created,
             created_at_unix_ms: now_ms,
             dispatched_at_unix_ms: None,
@@ -3033,6 +3077,18 @@ fn validate_enrollment_record(record: &EnrollmentGrant) -> Result<(), ControlErr
     Ok(())
 }
 
+/// Arguments must be one bounded JSON object. They are data, never a command:
+/// the operation's own typed validation runs on the agent.
+fn validate_arguments_json(arguments: &str) -> Result<(), ControlError> {
+    if arguments.len() > MAX_ARGUMENTS_BYTES {
+        return Err(ControlError::InvalidField("arguments_json"));
+    }
+    match serde_json::from_str::<serde_json::Value>(arguments) {
+        Ok(serde_json::Value::Object(_)) => Ok(()),
+        _ => Err(ControlError::InvalidField("arguments_json")),
+    }
+}
+
 fn validate_job_record(job: &ControlJob) -> Result<(), ControlError> {
     validate_id(&job.tenant_id, "tenant_id")
         .map_err(|_| ControlError::InvalidField("tenant_id"))?;
@@ -3050,6 +3106,7 @@ fn validate_job_record(job: &ControlJob) -> Result<(), ControlError> {
     if !is_lower_hex_64(&job.parameter_hash) {
         return Err(ControlError::InvalidParameterHash);
     }
+    validate_arguments_json(&job.arguments_json)?;
     validate_timestamp(job.created_at_unix_ms)?;
     if let Some(dispatched_at) = job.dispatched_at_unix_ms {
         validate_timestamp(dispatched_at)?;
@@ -5359,6 +5416,110 @@ mod tests {
             .acquire_lease("tenant-a", "job-1", "controller-4", NOW + 20_000, 10_000)
             .expect("after expiry");
         assert_eq!(next.holder_id, "controller-4");
+    }
+
+    #[test]
+    fn job_arguments_are_bounded_persisted_and_part_of_idempotency() {
+        let dir = TempDir::new();
+        let path = dir.store_path();
+        let arguments = r#"{"unit":"worker.service"}"#;
+        {
+            let mut store = ControlStore::open(&path).expect("open");
+            seed(&mut store);
+            let job = store
+                .create_job_with_arguments(
+                    "tenant-a",
+                    "host-1",
+                    "agent-1",
+                    "job-args",
+                    "service.restart",
+                    1,
+                    PARAM_HASH,
+                    arguments,
+                    NOW + 2,
+                )
+                .expect("create");
+            assert_eq!(job.arguments_json, arguments);
+
+            // Same intent is idempotent; different arguments conflict.
+            let again = store
+                .create_job_with_arguments(
+                    "tenant-a",
+                    "host-1",
+                    "agent-1",
+                    "job-args",
+                    "service.restart",
+                    1,
+                    PARAM_HASH,
+                    arguments,
+                    NOW + 3,
+                )
+                .expect("idempotent");
+            assert_eq!(again, job);
+            let error = store
+                .create_job_with_arguments(
+                    "tenant-a",
+                    "host-1",
+                    "agent-1",
+                    "job-args",
+                    "service.restart",
+                    1,
+                    PARAM_HASH,
+                    r#"{"unit":"other.service"}"#,
+                    NOW + 4,
+                )
+                .expect_err("conflict");
+            assert!(matches!(error, ControlError::JobConflict(_)));
+
+            let oversized = format!("{{\"unit\":\"{}\"}}", "a".repeat(MAX_ARGUMENTS_BYTES));
+            for (index, bad) in ["[]", "not json", "{}x", oversized.as_str()]
+                .into_iter()
+                .enumerate()
+            {
+                let job_id = format!("job-bad-{index}");
+                let error = store
+                    .create_job_with_arguments(
+                        "tenant-a",
+                        "host-1",
+                        "agent-1",
+                        &job_id,
+                        "service.restart",
+                        1,
+                        PARAM_HASH,
+                        bad,
+                        NOW + 2,
+                    )
+                    .expect_err("invalid arguments");
+                assert!(
+                    matches!(error, ControlError::InvalidField("arguments_json")),
+                    "{bad}: {error:?}"
+                );
+            }
+        }
+
+        let store = ControlStore::open(&path).expect("reopen");
+        assert_eq!(
+            store
+                .job("tenant-a", "job-args")
+                .expect("job")
+                .arguments_json,
+            arguments
+        );
+    }
+
+    #[test]
+    fn a_record_without_arguments_replays_as_an_empty_object() {
+        let dir = TempDir::new();
+        let mut store = ControlStore::open(dir.store_path()).expect("open");
+        seed(&mut store);
+        let job = create_job(&mut store, "tenant-a", "job-1");
+        let mut value = serde_json::to_value(&job).expect("value");
+        value
+            .as_object_mut()
+            .expect("object")
+            .remove("arguments_json");
+        let decoded: ControlJob = serde_json::from_value(value).expect("decode");
+        assert_eq!(decoded.arguments_json, "{}");
     }
 
     /// Deterministic xorshift generator: property tests need many cases but no
