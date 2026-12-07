@@ -71,6 +71,8 @@ pub enum AuthError {
     JwksUnavailable,
     #[error("JWKS document is invalid")]
     JwksInvalid,
+    #[error("principal does not carry the required role")]
+    InsufficientRole,
 }
 
 impl AuthError {
@@ -90,6 +92,7 @@ impl AuthError {
             Self::InvalidClaim => "token_claim_invalid",
             Self::JwksUnavailable => "jwks_unavailable",
             Self::JwksInvalid => "jwks_invalid",
+            Self::InsufficientRole => "role_required",
         }
     }
 }
@@ -292,6 +295,27 @@ pub struct Principal {
     pub roles: Vec<String>,
     pub issuer: String,
     pub expires_at_unix_seconds: u64,
+}
+
+impl Principal {
+    /// Exact role match. Roles are advisory here; a caller that authorizes an
+    /// operation must still apply its own policy.
+    pub fn has_role(&self, role: &str) -> bool {
+        self.roles.iter().any(|candidate| candidate == role)
+    }
+
+    pub fn has_any_role(&self, roles: &[&str]) -> bool {
+        roles.iter().any(|role| self.has_role(role))
+    }
+
+    /// Fail closed when the caller lacks an exact role.
+    pub fn require_role(&self, role: &str) -> Result<(), AuthError> {
+        if self.has_role(role) {
+            Ok(())
+        } else {
+            Err(AuthError::InsufficientRole)
+        }
+    }
 }
 
 #[derive(Debug, Clone)]

@@ -51,6 +51,27 @@ public final class OidcAuthenticator {
         public Principal {
             roles = List.copyOf(roles);
         }
+
+        /** Exact role match. Authorization remains a separate policy decision. */
+        public boolean hasRole(String role) {
+            return roles.contains(role);
+        }
+
+        public boolean hasAnyRole(String... candidates) {
+            for (String candidate : candidates) {
+                if (hasRole(candidate)) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        /** Fail closed when the caller lacks an exact role. */
+        public void requireRole(String role) throws OidcException {
+            if (!hasRole(role)) {
+                throw new OidcException("role_required");
+            }
+        }
     }
 
     public record Config(

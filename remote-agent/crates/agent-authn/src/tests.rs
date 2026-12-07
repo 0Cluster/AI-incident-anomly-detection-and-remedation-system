@@ -1,4 +1,8 @@
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::io::Write as _;
+use std::net::TcpListener;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::thread::JoinHandle;
+use std::time::Duration;
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
 use ring::rand::SystemRandom;
@@ -78,6 +82,74 @@ impl JwksFetcher for Fetcher {
                 .first()
                 .cloned()
                 .unwrap_or(Err(AuthError::JwksUnavailable))
+        }
+    }
+}
+
+/// A reusable local JWKS issuer fixture. It serves the current document over
+/// loopback HTTP, supports rotation, and stops on drop. It is deliberately a
+/// fixture, not a production identity provider.
+struct LocalJwksIssuer {
+    address: std::net::SocketAddr,
+    document: Arc<Mutex<String>>,
+    stop: Arc<AtomicBool>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl LocalJwksIssuer {
+    fn start(document: String) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let address = listener.local_addr().expect("address");
+        listener.set_nonblocking(true).expect("nonblocking");
+        let document = Arc::new(Mutex::new(document));
+        let stop = Arc::new(AtomicBool::new(false));
+        let thread_document = document.clone();
+        let thread_stop = stop.clone();
+        let handle = std::thread::spawn(move || {
+            while !thread_stop.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
+                        let mut request = [0u8; 1024];
+                        let _ = stream.read(&mut request);
+                        let body = thread_document.lock().unwrap().clone();
+                        let response = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
+                             Content-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = stream.write_all(response.as_bytes());
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        Self {
+            address,
+            document,
+            stop,
+            handle: Some(handle),
+        }
+    }
+
+    fn uri(&self) -> String {
+        format!("http://{}/.well-known/jwks.json", self.address)
+    }
+
+    fn rotate(&self, document: String) {
+        *self.document.lock().unwrap() = document;
+    }
+}
+
+impl Drop for LocalJwksIssuer {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
         }
     }
 }
@@ -505,5 +577,52 @@ fn configuration_is_validated_and_algorithms_can_be_restricted() {
             .authenticate(bearer(&token).as_deref())
             .unwrap_err(),
         AuthError::UnsupportedAlgorithm
+    );
+}
+
+#[test]
+fn local_jwks_issuer_serves_rotation_and_roles_are_enforced() {
+    let clock = TestClock::new(1_700_000_000);
+    let first = es256();
+    let second = es256();
+    let issuer = LocalJwksIssuer::start(es256_jwks(&[("first", &first.public)]));
+    let verifier = OidcVerifier::new(
+        OidcConfig::new(ISSUER, AUDIENCE, issuer.uri()).unwrap(),
+        Arc::new(UreqJwksFetcher),
+    )
+    .with_clock(clock.clone());
+
+    let token = es256_token(&first.pair, "first", claims(1_700_000_000));
+    let principal = verifier
+        .authenticate(bearer(&token).as_deref())
+        .expect("first key");
+    assert_eq!(principal.tenant_id, "tenant-a");
+    assert!(principal.has_role("operator"));
+    assert!(principal.has_any_role(&["viewer", "admin"]));
+    assert!(principal.require_role("operator").is_ok());
+    assert_eq!(
+        principal.require_role("admin").unwrap_err(),
+        AuthError::InsufficientRole
+    );
+    assert_eq!(principal.require_role("admin").unwrap_err().code(), "role_required");
+
+    // Rotate the issuer document and force a refresh with an unknown kid.
+    issuer.rotate(es256_jwks(&[("second", &second.public)]));
+    clock.set(1_700_000_010);
+    let rotated = es256_token(&second.pair, "second", claims(1_700_000_010));
+    let principal = verifier
+        .authenticate(bearer(&rotated).as_deref())
+        .expect("rotated key");
+    assert!(principal.has_role("operator"));
+
+    // The old key is no longer served; an old token fails closed after the
+    // refresh interval.
+    clock.set(1_700_000_020);
+    let old = es256_token(&first.pair, "first", claims(1_700_000_020));
+    assert_eq!(
+        verifier
+            .authenticate(bearer(&old).as_deref())
+            .unwrap_err(),
+        AuthError::UnknownKey
     );
 }

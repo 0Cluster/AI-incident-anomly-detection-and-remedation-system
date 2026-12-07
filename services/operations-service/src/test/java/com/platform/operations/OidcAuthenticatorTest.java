@@ -284,6 +284,64 @@ class OidcAuthenticatorTest {
     }
 
     @Test
+    void localJwksIssuerServesRotationAndRolesAreEnforced() throws Exception {
+        KeyPairGenerator generator = KeyPairGenerator.getInstance("EC");
+        generator.initialize(new ECGenParameterSpec("secp256r1"));
+        KeyPair first = generator.generateKeyPair();
+        KeyPair second = generator.generateKeyPair();
+        java.util.concurrent.atomic.AtomicReference<byte[]> document =
+                new java.util.concurrent.atomic.AtomicReference<>(
+                        jwks(first, "first").getBytes(StandardCharsets.UTF_8));
+        com.sun.net.httpserver.HttpServer server =
+                com.sun.net.httpserver.HttpServer.create(
+                        new java.net.InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/.well-known/jwks.json", exchange -> {
+            byte[] body = document.get();
+            exchange.getResponseHeaders().add("Content-Type", "application/json");
+            exchange.sendResponseHeaders(200, body.length);
+            try (java.io.OutputStream output = exchange.getResponseBody()) {
+                output.write(body);
+            }
+        });
+        server.start();
+        try {
+            MutableClock clock = new MutableClock();
+            OidcAuthenticator.Config config = new OidcAuthenticator.Config(
+                    ISSUER, AUDIENCE,
+                    "http://127.0.0.1:" + server.getAddress().getPort()
+                            + "/.well-known/jwks.json",
+                    "tenant_id", 30, 60, false);
+            OidcAuthenticator authenticator = new OidcAuthenticator(
+                    config, mapper, new OidcAuthenticator.HttpJwksTransport(), clock);
+
+            String firstToken = token(first, "first", claims());
+            OidcAuthenticator.Principal principal =
+                    authenticator.authenticate("Bearer " + firstToken);
+            assertThat(principal.hasRole("operator")).isTrue();
+            assertThat(principal.hasAnyRole("viewer", "admin")).isTrue();
+            principal.requireRole("operator");
+            assertThatThrownBy(() -> principal.requireRole("admin"))
+                    .isInstanceOf(OidcAuthenticator.OidcException.class)
+                    .hasMessage("role_required");
+
+            // Rotate the served document and force a refresh with a new kid.
+            document.set(jwks(second, "second").getBytes(StandardCharsets.UTF_8));
+            clock.advance(10);
+            String secondToken = token(second, "second", claims());
+            OidcAuthenticator.Principal rotated =
+                    authenticator.authenticate("Bearer " + secondToken);
+            assertThat(rotated.hasRole("operator")).isTrue();
+
+            // The old key is no longer served, so an old token fails closed.
+            clock.advance(10);
+            assertThatThrownBy(() -> authenticator.authenticate("Bearer " + firstToken))
+                    .hasMessage("token_key_unknown");
+        } finally {
+            server.stop(0);
+        }
+    }
+
+    @Test
     void httpApiTakesTenantAndOperatorFromTheToken() throws Exception {
         KeyPairGenerator generator = KeyPairGenerator.getInstance("EC");
         generator.initialize(new ECGenParameterSpec("secp256r1"));
