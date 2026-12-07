@@ -819,6 +819,33 @@ mod tests {
     }
 
     #[test]
+    fn a_peer_with_a_different_uid_is_rejected_before_any_request_is_read() {
+        let dir = TempDir::new();
+        let (request, trusted) = material();
+        // The helper runs as root in production and accepts only the agent UID.
+        // Here the client is this test process, so requiring a different UID
+        // proves the SO_PEERCRED check rejects it.
+        let other_uid = current_uid().wrapping_add(1);
+        let mut server =
+            HelperServer::bind(dir.socket(), other_uid, GrantVerifier::new(trusted))
+                .expect("bind");
+        let mut backend = FakeBackend::new(VerificationOutcome::Verified);
+
+        let socket = server.socket_path().expect("bound socket").to_path_buf();
+        let client =
+            std::thread::spawn(move || call_helper(&socket, &request, Duration::from_secs(2)));
+        let error = server
+            .accept_and_serve(&mut backend, NOW + 1)
+            .expect_err("peer rejected");
+        assert!(matches!(error, HelperError::PeerRejected));
+        assert_eq!(error.code(), "helper_peer_rejected");
+        // The server closes the connection without reading a request, so the
+        // client sees an I/O failure and the backend never runs.
+        assert!(client.join().expect("join").is_err());
+        assert_eq!(backend.calls, 0);
+    }
+
+    #[test]
     fn a_parameter_mismatch_is_denied_before_the_backend_runs() {
         let dir = TempDir::new();
         let (mut request, trusted) = material();

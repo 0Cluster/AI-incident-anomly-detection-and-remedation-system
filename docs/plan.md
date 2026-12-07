@@ -591,9 +591,13 @@ duplicate binary.
   `completed`/`verified`. This required bounded argument persistence in the
   control store and dispatch, and canonical parameter hashing shared by the
   control plane, session, and gate.
-- Remaining: cross-UID rejection of a peer outside the allowed UID;
-  install/upgrade/rollback/uninstall scripts; a tmpfiles snippet is now
-  provided for the socket directory group.
+- Implemented since: cross-UID rejection (a peer whose UID differs from
+  `allowed-uid` is refused before any request is read) and
+  `deploy/install-helper.sh` with install/upgrade/uninstall actions, a staging
+  `--root` mode used in tests, and upgrade that never overwrites `helper.env`.
+  A tmpfiles snippet gives the socket directory group traversal.
+- Remaining: nothing locally implementable for this batch beyond a real
+  rollback of a broken binary (uninstall then install covers it).
 
 ## Batch 8 — Fleet and fault-injection harness (§7)
 
