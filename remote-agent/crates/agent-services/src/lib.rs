@@ -820,6 +820,10 @@ pub enum HealthCheckKind {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         expected_ip: Option<String>,
     },
+    /// MySQL/MariaDB liveness: read the initial server greeting.
+    Mysql,
+    /// Redis liveness: send PING and require +PONG.
+    Redis,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1016,6 +1020,51 @@ pub fn probe_with_roots(config: &HealthCheckConfig, roots: Option<RootCertStore>
             status_code: None,
             error_code: None,
         },
+        HealthCheckKind::Mysql => {
+            // Greeting: 3-byte payload length, sequence id 0, then protocol
+            // version 10 and a NUL-terminated server version.
+            let mut greeting = [0u8; 64];
+            match stream.read(&mut greeting) {
+                Ok(read) if read >= 5 && greeting[3] == 0 && greeting[4] == 10 => ProbeOutcome {
+                    success: true,
+                    latency_ms: elapsed_ms(started),
+                    status_code: None,
+                    error_code: None,
+                },
+                Ok(_) => failure(started, "mysql_greeting_invalid".to_owned(), None),
+                Err(_) => failure(started, "mysql_greeting_timeout".to_owned(), None),
+            }
+        }
+        HealthCheckKind::Redis => {
+            use std::io::Write as _;
+            if stream.write_all(b"*1\r\n$4\r\nPING\r\n").is_err() {
+                return failure(started, "request_write_failed".to_owned(), None);
+            }
+            let mut line = Vec::new();
+            let mut byte = [0u8; 1];
+            while line.len() < 64 {
+                match stream.read(&mut byte) {
+                    Ok(0) => break,
+                    Ok(_) => {
+                        line.push(byte[0]);
+                        if byte[0] == b'\n' {
+                            break;
+                        }
+                    }
+                    Err(_) => return failure(started, "response_read_failed".to_owned(), None),
+                }
+            }
+            if line.starts_with(b"+PONG") {
+                ProbeOutcome {
+                    success: true,
+                    latency_ms: elapsed_ms(started),
+                    status_code: None,
+                    error_code: None,
+                }
+            } else {
+                failure(started, "redis_unexpected_response".to_owned(), None)
+            }
+        }
         HealthCheckKind::Http {
             path,
             expected_status,
@@ -2556,5 +2605,83 @@ mod tests {
         // Without the pinned root, verification fails closed.
         let outcome = probe_with_roots(&config, Some(RootCertStore::empty()));
         assert!(!outcome.success);
+    }
+
+    fn probe_config(kind: HealthCheckKind, port: u16) -> HealthCheckConfig {
+        HealthCheckConfig {
+            check_id: "db".to_owned(),
+            service_id: "unit:worker".to_owned(),
+            host: "127.0.0.1".to_owned(),
+            port,
+            kind,
+            interval_ms: 3_000,
+            timeout_ms: 2_000,
+            failure_threshold: 1,
+            recovery_threshold: 1,
+        }
+    }
+
+    #[test]
+    fn mysql_and_redis_probes_check_the_protocol_greeting() {
+        use std::io::{Read as _, Write as _};
+        use std::net::TcpListener;
+
+        // MySQL sends a handshake v10 greeting first.
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let mysql = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let _ = stream.write_all(&[
+                0x4a, 0x00, 0x00, 0x00, 0x0a, b'8', b'.', b'0', b'.', b'0', 0x00,
+            ]);
+        });
+        let outcome = probe(&probe_config(HealthCheckKind::Mysql, port));
+        assert!(outcome.success, "{outcome:?}");
+        mysql.join().expect("mysql");
+
+        // Redis answers PING with +PONG.
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let redis = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let mut request = [0u8; 32];
+            let read = stream.read(&mut request).expect("read");
+            assert_eq!(&request[..read], b"*1\r\n$4\r\nPING\r\n");
+            stream.write_all(b"+PONG\r\n").expect("write");
+        });
+        let outcome = probe(&probe_config(HealthCheckKind::Redis, port));
+        assert!(outcome.success, "{outcome:?}");
+        redis.join().expect("redis");
+
+        // Wrong protocol answers are failures, not successes.
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let wrong = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let _ = stream.write_all(b"HTTP/1.1 400 Bad Request\r\n\r\n");
+        });
+        let outcome = probe(&probe_config(HealthCheckKind::Mysql, port));
+        assert!(!outcome.success);
+        assert_eq!(
+            outcome.error_code.as_deref(),
+            Some("mysql_greeting_invalid")
+        );
+        wrong.join().expect("wrong");
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let rejected = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let mut request = [0u8; 32];
+            let _ = stream.read(&mut request);
+            let _ = stream.write_all(b"-NOAUTH Authentication required.\r\n");
+        });
+        let outcome = probe(&probe_config(HealthCheckKind::Redis, port));
+        assert!(!outcome.success);
+        assert_eq!(
+            outcome.error_code.as_deref(),
+            Some("redis_unexpected_response")
+        );
+        rejected.join().expect("rejected");
     }
 }

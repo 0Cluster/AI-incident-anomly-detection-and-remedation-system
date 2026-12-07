@@ -205,8 +205,9 @@ tests that exist now, not documentation claims.
 - [ ] Logs, configuration, database, Kafka operations
 - [~] OTel-shaped telemetry: OTLP exporters in Rust, Java, and Python exist,
       but no OpenTelemetry SDK/instrumentation is integrated
-- [x] Health checks: TCP, plain HTTP, verified HTTPS, DNS with thresholds and
-      periodic reporting into the control plane. Database/app probes remain
+- [x] Health checks: TCP, plain HTTP, verified HTTPS, DNS, MySQL handshake, and
+      Redis PING with thresholds and periodic reporting into the control plane.
+      Application-specific probes remain the generic HTTP/HTTPS check
 - [x] Privileged helper binary (`ops-helper`) with peer-UID check, grant
       verification, bounded read-only `/proc` backend, hash-chained audit, and
       Landlock/seccomp/capability-drop sandbox (verified unprivileged), plus one
@@ -423,8 +424,8 @@ tests that exist now, not documentation claims.
       cgroup v2 limits/throttling, PSI, continuous bounded loop, configurable
       intervals; network byte counters remain
 - [ ] **C. App observability:** OTel metrics/traces/logs and resource attributes
-- [x] **D. Health:** TCP, HTTP, HTTPS, DNS, timeout/interval, failure/recovery
-      thresholds, and periodic reporting; DB/app probes remain
+- [x] **D. Health:** TCP, HTTP, HTTPS, DNS, MySQL greeting, Redis PING,
+      timeout/interval, failure/recovery thresholds, and periodic reporting
 - [~] **E. Flink engine:** EWMA + median/MAD detector plus a keyed Flink job
       and Kafka anomaly sink; baseline/trend/seasonality/correlation, durable
       incident wiring, and runtime rules remain

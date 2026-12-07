@@ -260,6 +260,8 @@ fn parse_health_spec(spec: &str) -> Result<HealthCheckConfig, &'static str> {
     let path = parts.next();
     let (kind, path) = match (kind, path) {
         ("tcp", None) => (HealthCheckKind::Tcp, None),
+        ("mysql", None) => (HealthCheckKind::Mysql, None),
+        ("redis", None) => (HealthCheckKind::Redis, None),
         ("http", path) => (
             HealthCheckKind::Http {
                 path: path.unwrap_or("/").to_owned(),

@@ -827,8 +827,7 @@ mod tests {
         // proves the SO_PEERCRED check rejects it.
         let other_uid = current_uid().wrapping_add(1);
         let mut server =
-            HelperServer::bind(dir.socket(), other_uid, GrantVerifier::new(trusted))
-                .expect("bind");
+            HelperServer::bind(dir.socket(), other_uid, GrantVerifier::new(trusted)).expect("bind");
         let mut backend = FakeBackend::new(VerificationOutcome::Verified);
 
         let socket = server.socket_path().expect("bound socket").to_path_buf();
