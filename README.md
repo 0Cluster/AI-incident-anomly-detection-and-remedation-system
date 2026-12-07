@@ -5,11 +5,38 @@ problems, investigates them with evidence-backed AI, and can carry out
 approved, narrowly scoped remediation through secure remote agents.
 
 > **Status baseline:** 7 December 2026, verified against this repository.
-> Test counts come from the latest full local runs: Rust 388 passed, Java 295
+> Test counts come from the latest full local runs: Rust 402 passed, Java 301
 > tests with 0 failures (26 opt-in skipped), Python 188 passed with 5 skipped.
 > The previous long-form README is preserved as
 > [docs/legacy-readme.md](docs/legacy-readme.md); the current plan and status are
 > [docs/plan.md](docs/plan.md) and [docs/project-status.md](docs/project-status.md).
+
+## Key technical highlights
+
+- **Four-plane trust model**: a bounded Rust data/execution plane, a
+  deterministic Flink detection plane, a Java/Rust control plane that owns
+  policy and grants, and a Python intelligence plane that can reason but
+  cannot authorize or execute.
+- **AI proposes, authority disposes**: the AI analyst sees only attributed,
+  read-only MCP evidence and typed proposals; policy, a distinct human
+  approver, and an Ed25519-signed short-lived grant are required before any
+  mutating operation.
+- **Defense in depth on the host**: an unprivileged agent forwards the exact
+  verified grant over a Unix socket to a separate root helper, which
+  independently re-verifies it and enforces an exact unit allowlist under
+  seccomp, Landlock, dropped capabilities and `no_new_privs`.
+- **Explicit uncertainty**: post-execution verification is a first-class
+  `verifying` state, and an agent disconnect after a possible execution yields
+  `UNKNOWN_OUTCOME` with no blind retry - proven under a real KVM network
+  partition and control-plane restart.
+- **Durable, idempotent data paths**: MySQL transactional outbox to Kafka,
+  idempotent anomaly-to-incident creation, bounded 202 durability semantics,
+  hash-chained audit stores, and per-job attempt history with exact result
+  hashes and acknowledgements.
+- **Deterministic, bounded everything**: versioned contracts, allowlisted
+  operations, explicit resource limits, and property-based state-machine tests
+  with a recorded-metrics detector replay - no unbounded queues, prompts,
+  payloads or retries.
 
 ---
 
@@ -259,14 +286,15 @@ blindly retried.
 sequenceDiagram
   participant S as Service
   participant A as Rust agent
+  participant C as Rust control plane
   participant K as Kafka
   participant F as Flink
   participant J as Java ingestion
   participant DB as MySQL
 
   S->>A: process / cgroup / health signals
-  A->>K: bounded telemetry (agent-to-Kafka producer remains)
-  K->>F: services.metrics.v1
+  A->>C: bounded telemetry over mTLS
+  C->>K: services.metrics.v1 (bounded projection)
   F->>F: keyed state + deterministic detection
   F->>K: services.anomalies.v1
   K->>J: anomaly consumer (implemented)
@@ -274,9 +302,11 @@ sequenceDiagram
   J->>K: incidents.updated.v1
 ```
 
-The agent currently reports service metrics over gRPC to the control store;
-the direct Rust producer to `services.metrics.v1` is the main missing link in
-this chain.
+The agent reports service metrics over mTLS gRPC; the Rust control plane keeps
+them authoritative and projects bounded flat samples to `services.metrics.v1`
+when a broker is configured. Flink loads detector rules from the durable MySQL
+rule table at job start. Remaining in this chain: cross-metric correlation,
+trend/seasonality, and a durable time-series query backend.
 
 ### 5.2 AI investigation
 
@@ -448,17 +478,29 @@ must not become Prometheus labels.
   (deterministic generator, no new dependency).
 - Helper install/upgrade/uninstall script with a staged root; cross-UID peer
   rejection test.
+- Bounded job arguments end to end (control store → dispatch → session → gate),
+  a shared canonical parameter hash, and a metric producer that projects
+  received service metrics to `services.metrics.v1`.
+- Kafka contracts: `events.normalized.v1`, `incidents.updated.v1` and
+  `jobs.completed.v1`, each bounded and versioned.
+- Runtime detector rules loaded from the durable MySQL rule table at job start.
+- Per-job attempt history with exact result hashes and idempotent
+  acknowledgements.
+- MCP resources and prompts (static, bounded), and a Prometheus label allowlist
+  that rejects high-cardinality identifiers.
+- Deterministic frame-level fault proxy in the fleet harness (dropped,
+  duplicated, reordered and delayed frames).
 
 ### 9.2 Partial - not complete
 
 | Area | Remaining |
 |---|---|
-| Flink anomaly path | Agent metric producer to Kafka; runtime rule table; correlation/trend/seasonality |
+| Flink anomaly path | Cross-metric correlation, trend/seasonality, durable time-series query backend |
 | OTel/Langfuse | SDK instrumentation, collector deployment, end-to-end trace correlation |
-| Fleet testing | Frame-level fault proxy, lost acknowledgements, revocation during execution, soak/load |
+| Fleet testing | Lost acknowledgements, revocation during execution, soak/load |
 | AI investigation | Live Java incident integration; live MCP/control evidence; real model/embedding validation |
 | RAG | Real semantic embeddings, corpus lifecycle, measured retrieval quality |
-| Remote agent | Network byte counters, systemd D-Bus properties, enforced concurrency, fuller attempt/ack lifecycle |
+| Remote agent | Network byte counters, systemd D-Bus properties, enforced concurrency |
 | Identity | Production IdP, refresh/revocation, MCP calling-service identity + tenant delegation |
 | Persistence | Rust control-store MySQL migration, entity coverage, object storage for large outputs, recovery tests |
 | Logs/traces/metrics | Durable time-series backend, log/trace stores, tenant-aware query APIs |
@@ -580,6 +622,61 @@ idempotent consumers, checkpoints and explicit unknown-outcome reconciliation.
 **What if the agent disconnects during a restart?** The outcome is recorded as
 unknown, reconciled against the journal and real service state, and never
 automatically retried for non-idempotent work.
+
+---
+
+## 15. Roadmap and future implementation
+
+Ordered by the project's own priority: close the horizontal workflow before
+adding more isolated features. Items are marked local (can be built and tested
+in this repository) or external (needs infrastructure or credentials).
+
+### Next - close the operational loop
+
+1. **Full acceptance fixture (local):** two discovered services → anomaly →
+   idempotent incident → AI investigation → read-only diagnostics → evidence →
+   typed proposal → approval → authorized `service.restart` → verification →
+   incident resolution, as one reproducible scenario.
+2. **Live Java incident → AI integration (local):** authenticated context,
+   delegated tenant, trace propagation, and persisted findings (the boundary
+   and store exist; the live path is the gap).
+3. **Live AI → MCP/control evidence (local):** replace fixture evidence with
+   authenticated read-only tools for services, hosts, metrics and health.
+
+### Then - evidence and storage
+
+4. **Durable time-series backend (local):** replace the in-memory Prometheus
+   view with a queryable store behind a replaceable interface.
+5. **Real log and trace stores (local):** collect, retain, query and tenant-scope
+   them before `services.logs`/`services.traces` can return evidence.
+6. **OTel SDK instrumentation and cross-plane correlation (local):** incident →
+   investigation → MCP call → job → agent → grant in one trace; a deployed
+   collector remains external.
+7. **RAG evaluation (local + external):** a real embedding provider and an
+   evaluation set with measured retrieval quality; the deterministic hash
+   adapter stays a test fixture.
+
+### Then - control-plane and identity hardening
+
+8. **MCP calling-service identity and signed tenant delegation (local):**
+   replace the fixed tenant bearer with authenticated service identity.
+9. **Rust control-store MySQL migration and full entity coverage (local):**
+   one authoritative relational design with recovery tests.
+10. **Full job state machine and attempt lifecycle (local):** the remaining
+    states beyond the verified subset.
+11. **gRPC ingestion (local):** the HTTP boundary is implemented; gRPC is not.
+12. **Backup/restore and a tenant-isolation acceptance suite (local):** MySQL,
+    Qdrant, object storage, agent journals, certificates and signing keys.
+
+### External - needs infrastructure or credentials
+
+- Production host deployment of the helper and agent (a KVM guest is not a
+  production host), with install/rollback runbooks.
+- Real HSM/PKCS#11 key custody, a public CA with ACME/EST/OCSP, and a
+  production identity provider with refresh/revocation.
+- Hosted LLM and embedding providers for quality evaluation.
+- A deployed OTel/Langfuse/Prometheus/Grafana stack and multi-zone HA with
+  sustained load testing.
 
 ---
 
