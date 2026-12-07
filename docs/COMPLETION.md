@@ -9,7 +9,7 @@ per-item state is tracked in [plan.md](plan.md).
 
 | Suite | Result |
 |-------|--------|
-| Rust workspace (`cargo test --workspace`) | 386 passed, 0 failed |
+| Rust workspace (`cargo test --workspace`) | 388 passed, 0 failed |
 | Rust `cargo fmt --check` / `clippy -D warnings` | clean |
 | Java (`mvn test`) | 295 tests, 0 failures, 0 errors, 26 opt-in skipped |
 | Python (`pytest -q`, default env) | 188 passed, 5 skipped (Qdrant/Redis/live provider absent) |
