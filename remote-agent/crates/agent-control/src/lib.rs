@@ -1804,9 +1804,10 @@ impl ControlStore {
                 continue;
             };
             let mut labels = std::collections::BTreeMap::new();
-            labels.insert("service".to_owned(), service.clone());
-            labels.insert("instance".to_owned(), instance.clone());
-            labels.insert("pid".to_owned(), sample.pid.to_string());
+            // Bounded label names only; the pid is a high-cardinality
+            // identifier and is deliberately not a Prometheus label.
+            labels.insert("service_id".to_owned(), service.clone());
+            labels.insert("instance_id".to_owned(), instance.clone());
             let gauges: [(&str, Option<f64>); 10] = [
                 ("service_cpu_percent", sample.cpu_percent),
                 ("service_rss_kib", sample.rss_kib.map(|value| value as f64)),
@@ -5398,10 +5399,12 @@ mod tests {
         let text = store.render_prometheus("tenant-a");
         assert!(text.contains("# TYPE service_cpu_percent gauge"));
         assert!(text.contains(
-            "service_cpu_percent{instance=\"inst-1\",pid=\"10\",service=\"unit:worker\"} 1.25"
+            "service_cpu_percent{instance_id=\"inst-1\",service_id=\"unit:worker\"} 1.25"
         ));
+        // The pid is a high-cardinality identifier, never a label.
+        assert!(!text.contains("pid="));
         assert!(text.contains("service_pressure_cpu_some_avg10"));
-        assert!(text.contains("instance=\"inst-2\""));
+        assert!(text.contains("instance_id=\"inst-2\""));
         assert!(text.contains("} 9.5"));
         assert!(!text.contains("tenant-b"));
         assert!(store.render_prometheus("tenant-b").is_empty());

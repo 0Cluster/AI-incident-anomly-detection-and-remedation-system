@@ -29,6 +29,26 @@ pub const MAX_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
 /// Maximum accepted HTTP request bytes.
 pub const MAX_REQUEST_BYTES: usize = 8 * 1024;
 
+/// Label names a bounded Prometheus series may use. High-cardinality
+/// identifiers (job, grant, incident, trace, request, session) are deliberately
+/// absent: they belong in access-controlled logs, traces and audit records.
+pub const ALLOWED_LABEL_NAMES: &[&str] = &[
+    "tenant_id",
+    "host_id",
+    "agent_id",
+    "service_id",
+    "instance_id",
+    "metric_name",
+    "operation_id",
+    "risk_class",
+    "state",
+    "outcome",
+    "status",
+    "reason_code",
+    "verification",
+    "tool",
+];
+
 #[derive(Debug, thiserror::Error)]
 pub enum MetricsError {
     #[error("metric name is invalid")]
@@ -87,6 +107,7 @@ impl MetricPoint {
                 || !name
                     .chars()
                     .all(|character| character.is_ascii_alphanumeric() || character == '_')
+                || !ALLOWED_LABEL_NAMES.contains(&name.as_str())
             {
                 return Err(MetricsError::InvalidLabel);
             }
