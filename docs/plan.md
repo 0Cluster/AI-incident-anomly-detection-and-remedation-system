@@ -92,7 +92,9 @@ tests that exist now, not documentation claims.
       stable job-id key, evidence reference and no grant/raw-output fields,
       published at the explicit verification boundary when configured.
       `incidents.updated.v1` is published by the anomaly consumer.
-- [ ] `events.normalized.v1`
+- [x] `events.normalized.v1`: bounded versioned contract published by the
+      Flink detection job from each validated event, with a stable event-id key
+      and no copied business payload
 - [x] HTTP 202 durability decision: 202 means queue admission only unless a
       durable event store is configured. With persistence enabled the event is
       written to MySQL (idempotent by event id) before 202; a failed durable
@@ -396,7 +398,7 @@ tests that exist now, not documentation claims.
 
 ## N. Testing and performance
 
-- [x] Unit/integration tests (Rust 398, Java 299 with 26 opt-in skipped, Python
+- [x] Unit/integration tests (Rust 398, Java 301 with 26 opt-in skipped, Python
       188 passed with 5 opt-in skipped)
 - [x] Loopback mTLS, Unix socket, MySQL, Kafka integration tests
 - [x] Replay/tamper/tenant/revocation/approval/prompt-injection cases

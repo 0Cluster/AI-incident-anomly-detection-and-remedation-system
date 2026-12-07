@@ -138,6 +138,12 @@ public final class DetectionJob {
                 .name("invalid events -> events.dlq.v1")
                 .uid("invalid-events-to-dlq");
 
+        // Normalized events are a separate contract from the alert stream:
+        // every validated event is projected once with a stable event-id key.
+        parsed.sinkTo(createNormalizedSink(config))
+                .name("validated events -> events.normalized.v1")
+                .uid("validated-events-to-normalized");
+
         SingleOutputStreamOperator<IncidentAlert> alerts = aggregateAlerts(parsed, config);
 
         alerts.getSideOutput(LATE_EVENTS_TAG)
@@ -192,6 +198,17 @@ public final class DetectionJob {
                                 config.errorsPerMinuteThreshold()))
                 .name("five-minute event-time anomaly windows")
                 .uid("five-minute-anomaly-windows");
+    }
+
+    /** Bounded at-least-once sink for the normalized event contract. */
+    public static KafkaSink<Event> createNormalizedSink(DetectionConfig config) {
+        return KafkaSink.<Event>builder()
+                .setBootstrapServers(config.kafkaBootstrapServers())
+                .setRecordSerializer(
+                        new com.platform.detection.serialization.NormalizedEventSerializationSchema(
+                                config.normalizedTopic()))
+                .setDeliveryGuarantee(org.apache.flink.connector.base.DeliveryGuarantee.AT_LEAST_ONCE)
+                .build();
     }
 
     public static KafkaSink<IncidentAlert> createIncidentSink(DetectionConfig config) {

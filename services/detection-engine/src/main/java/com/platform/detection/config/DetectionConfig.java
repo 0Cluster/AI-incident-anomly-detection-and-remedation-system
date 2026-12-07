@@ -35,7 +35,8 @@ public record DetectionConfig(
         String lateOutputPath,
         int maxEventBytes,
         int maxPayloadBytes,
-        int maxPayloadDepth) implements Serializable {
+        int maxPayloadDepth,
+        String normalizedTopic) implements Serializable {
 
     public static final String DEFAULT_KAFKA_BOOTSTRAP_SERVERS = "127.0.0.1:9092";
     public static final String DEFAULT_SOURCE_TOPIC = "events.raw.v1";
@@ -61,6 +62,7 @@ public record DetectionConfig(
     public static final int DEFAULT_MAX_EVENT_BYTES = 65_536;
     public static final int DEFAULT_MAX_PAYLOAD_BYTES = 32_768;
     public static final int DEFAULT_MAX_PAYLOAD_DEPTH = 32;
+    public static final String DEFAULT_NORMALIZED_TOPIC = "events.normalized.v1";
 
     private static final Pattern TOPIC_PATTERN = Pattern.compile("[a-zA-Z0-9._-]+");
     private static final Pattern TRANSACTIONAL_PREFIX_PATTERN =
@@ -135,6 +137,10 @@ public record DetectionConfig(
             }
         }
         requireText(lateOutputPath, "lateOutputPath", errors);
+        requireTopic(normalizedTopic, "normalizedTopic", errors);
+        if (sourceTopic != null && sourceTopic.equals(normalizedTopic)) {
+            errors.append("normalizedTopic must differ from sourceTopic; ");
+        }
         if (maxEventBytes < 1_024 || maxEventBytes > 1_048_576) {
             errors.append("maxEventBytes must be between 1024 and 1048576; ");
         }
@@ -197,7 +203,8 @@ public record DetectionConfig(
                         DEFAULT_LATE_OUTPUT_PATH),
                 intValue(environment, "DETECTION_MAX_EVENT_BYTES", DEFAULT_MAX_EVENT_BYTES),
                 intValue(environment, "DETECTION_MAX_PAYLOAD_BYTES", DEFAULT_MAX_PAYLOAD_BYTES),
-                intValue(environment, "DETECTION_MAX_PAYLOAD_DEPTH", DEFAULT_MAX_PAYLOAD_DEPTH));
+                intValue(environment, "DETECTION_MAX_PAYLOAD_DEPTH", DEFAULT_MAX_PAYLOAD_DEPTH),
+                stringValue(environment, "DETECTION_NORMALIZED_TOPIC", DEFAULT_NORMALIZED_TOPIC));
     }
 
     public boolean exactlyOnceSink() {

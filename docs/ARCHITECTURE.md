@@ -3771,7 +3771,7 @@ Neither payload contains an enrollment token, private key, execution grant, appr
 
 | Topic | State |
 |---|---|
-| `events.normalized.v1` | Not implemented as a separate topic; normalization happens in the Flink job. |
+| `events.normalized.v1` | Bounded versioned contract published by the Flink detection job from validated events, keyed by event id. |
 | `incidents.updated.v1` | Published by the ingestion anomaly-to-incident consumer after idempotent incident creation (at-least-once, broker-acknowledged). |
 | `jobs.completed.v1` | Bounded versioned contract published at the explicit verification boundary when configured; the control store remains authoritative. |
 
