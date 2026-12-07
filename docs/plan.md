@@ -25,7 +25,7 @@ mode only permits plan files there. A build agent should mirror it to
 ## Verified baseline (2026-12-07, this build)
 
 ```text
-Rust    cargo fmt --check + clippy -D warnings PASS   396 tests, 0 failed
+Rust    cargo fmt --check + clippy -D warnings PASS   398 tests, 0 failed
 Java    mvn test                                      295 tests, 0 failures, 0 errors (26 opt-in skipped)
 Python  ruff check + mypy PASS                        188 passed, 5 skipped (no Qdrant/Redis/live provider)
 MySQL   V4 JDBC integration (real 8.0.40 container)   2 tests passed
@@ -88,7 +88,11 @@ tests that exist now, not documentation claims.
 - [x] Health endpoint with queue/metric/consumer snapshots
 - [~] Source identity: tenant bearer only; no OIDC/provider identity
 - [ ] gRPC ingestion
-- [ ] `events.normalized.v1`, `incidents.updated.v1`, `jobs.completed.v1`
+- [x] `jobs.completed.v1`: bounded versioned terminal-job contract with a
+      stable job-id key, evidence reference and no grant/raw-output fields,
+      published at the explicit verification boundary when configured.
+      `incidents.updated.v1` is published by the anomaly consumer.
+- [ ] `events.normalized.v1`
 - [x] HTTP 202 durability decision: 202 means queue admission only unless a
       durable event store is configured. With persistence enabled the event is
       written to MySQL (idempotent by event id) before 202; a failed durable
@@ -392,7 +396,7 @@ tests that exist now, not documentation claims.
 
 ## N. Testing and performance
 
-- [x] Unit/integration tests (Rust 396, Java 299 with 26 opt-in skipped, Python
+- [x] Unit/integration tests (Rust 398, Java 299 with 26 opt-in skipped, Python
       188 passed with 5 opt-in skipped)
 - [x] Loopback mTLS, Unix socket, MySQL, Kafka integration tests
 - [x] Replay/tamper/tenant/revocation/approval/prompt-injection cases

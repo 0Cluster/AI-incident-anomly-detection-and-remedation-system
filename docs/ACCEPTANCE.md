@@ -48,7 +48,7 @@ Live dependency runs (rootless Podman, containers removed afterwards):
 
 | Check | Result |
 |-------|--------|
-| Rust workspace tests | 396 passed, 0 failed |
+| Rust workspace tests | 398 passed, 0 failed |
 | Rust clippy (`-D warnings`) | clean |
 | Java suite (`mvn test`) | 299 tests, 0 failures, 0 errors, 26 opt-in skipped |
 | Python suite | 188 passed, 5 skipped (Qdrant/Redis absent in the default run) |

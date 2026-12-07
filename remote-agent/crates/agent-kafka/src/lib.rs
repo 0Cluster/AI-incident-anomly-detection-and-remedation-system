@@ -238,3 +238,162 @@ mod tests {
         );
     }
 }
+
+/// Versioned `jobs.completed.v1` contract. It carries the terminal decision
+/// and an evidence reference, never raw command output, grants, or secrets.
+pub const JOBS_COMPLETED_TOPIC: &str = "jobs.completed.v1";
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct JobCompletionEvent {
+    pub schema_version: u32,
+    pub tenant_id: String,
+    pub job_id: String,
+    pub operation_id: String,
+    pub state: String,
+    pub evidence_ref: String,
+    pub error_code: Option<String>,
+    pub finished_at_unix_ms: u64,
+}
+
+impl JobCompletionEvent {
+    pub fn new(
+        tenant_id: impl Into<String>,
+        job_id: impl Into<String>,
+        operation_id: impl Into<String>,
+        state: impl Into<String>,
+        evidence_ref: impl Into<String>,
+        error_code: Option<String>,
+        finished_at_unix_ms: u64,
+    ) -> Result<Self, PublishError> {
+        let event = Self {
+            schema_version: 1,
+            tenant_id: tenant_id.into(),
+            job_id: job_id.into(),
+            operation_id: operation_id.into(),
+            state: state.into(),
+            evidence_ref: evidence_ref.into(),
+            error_code,
+            finished_at_unix_ms,
+        };
+        event.validate()?;
+        Ok(event)
+    }
+
+    fn validate(&self) -> Result<(), PublishError> {
+        let bounded = |value: &str, field: &'static str| {
+            if value.is_empty()
+                || value.len() > 256
+                || value.chars().any(char::is_control)
+            {
+                Err(PublishError::InvalidPayload(field))
+            } else {
+                Ok(())
+            }
+        };
+        bounded(&self.tenant_id, "tenant_id")?;
+        bounded(&self.job_id, "job_id")?;
+        bounded(&self.operation_id, "operation_id")?;
+        bounded(&self.evidence_ref, "evidence_ref")?;
+        if !matches!(
+            self.state.as_str(),
+            "succeeded" | "failed" | "cancelled" | "unknown_outcome"
+        ) {
+            return Err(PublishError::InvalidPayload("state"));
+        }
+        if self.finished_at_unix_ms == 0 {
+            return Err(PublishError::InvalidPayload("finished_at_unix_ms"));
+        }
+        if let Some(code) = &self.error_code {
+            bounded(code, "error_code")?;
+        }
+        Ok(())
+    }
+
+    pub fn to_json(&self) -> Result<Vec<u8>, PublishError> {
+        self.validate()?;
+        serde_json::to_vec(self).map_err(|_| PublishError::InvalidPayload("json"))
+    }
+}
+
+/// Publish one terminal job event. The stable key is the job id so a replay
+/// cannot create a second logical completion.
+pub async fn publish_job_completion(
+    publisher: &dyn MetricPublisher,
+    event: &JobCompletionEvent,
+) -> Result<(), PublishError> {
+    let payload = event.to_json()?;
+    publisher
+        .publish(JOBS_COMPLETED_TOPIC, &event.job_id, &payload)
+        .await
+}
+
+#[cfg(test)]
+mod job_completion_tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    #[derive(Default)]
+    struct Recording {
+        records: Mutex<Vec<(String, String, Vec<u8>)>>,
+    }
+
+    #[async_trait]
+    impl MetricPublisher for Recording {
+        async fn publish(
+            &self,
+            topic: &str,
+            key: &str,
+            payload: &[u8],
+        ) -> Result<(), PublishError> {
+            self.records
+                .lock()
+                .expect("lock")
+                .push((topic.to_owned(), key.to_owned(), payload.to_vec()));
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn publishes_a_bounded_terminal_contract() {
+        let event = JobCompletionEvent::new(
+            "tenant-a", "job-1", "service.restart", "succeeded",
+            "kvm:helper:verified", None, 1_700_000_000_000,
+        )
+        .expect("event");
+        let publisher = Recording::default();
+        publish_job_completion(&publisher, &event)
+            .await
+            .expect("publish");
+        let records = publisher.records.lock().expect("lock");
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].0, JOBS_COMPLETED_TOPIC);
+        assert_eq!(records[0].1, "job-1");
+        let value: serde_json::Value = serde_json::from_slice(&records[0].2).expect("json");
+        assert_eq!(value["schema_version"], 1);
+        assert_eq!(value["state"], "succeeded");
+        assert_eq!(value["evidence_ref"], "kvm:helper:verified");
+        assert!(value.get("grant").is_none());
+        assert!(value.get("payload").is_none());
+    }
+
+    #[test]
+    fn invalid_contracts_are_rejected() {
+        assert!(JobCompletionEvent::new(
+            "tenant-a", "job-1", "service.restart", "running", "e", None, 1,
+        )
+        .is_err());
+        assert!(JobCompletionEvent::new(
+            "tenant-a", "job-1", "service.restart", "succeeded", "", None, 1,
+        )
+        .is_err());
+        assert!(JobCompletionEvent::new(
+            "tenant-a", "job-1", "service.restart", "succeeded", "e", None, 0,
+        )
+        .is_err());
+        assert!(JobCompletionEvent::new(
+            "tenant-a", "job-1", "service.restart", "succeeded", "e",
+            Some("a".repeat(257)), 1,
+        )
+        .is_err());
+    }
+}

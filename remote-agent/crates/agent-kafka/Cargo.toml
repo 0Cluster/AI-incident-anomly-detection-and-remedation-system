@@ -10,6 +10,7 @@ description = "Bounded service-metric publication to Kafka for the Rust control 
 agent-control.workspace = true
 async-trait.workspace = true
 rdkafka.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 

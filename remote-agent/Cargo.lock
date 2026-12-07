@@ -237,6 +237,7 @@ dependencies = [
  "agent-control",
  "async-trait",
  "rdkafka",
+ "serde",
  "serde_json",
  "thiserror",
  "tokio",

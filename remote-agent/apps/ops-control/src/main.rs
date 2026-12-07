@@ -608,6 +608,40 @@ fn verify(args: &[String]) -> Result<(), String> {
         "{}",
         serde_json::json!({ "job_id": job.job_id, "state": job.state.as_str() })
     );
+
+    // Optional downstream jobs.completed.v1 projection. The control store is
+    // authoritative; a publish failure never changes the terminal decision.
+    if let (Ok(bootstrap), Ok(enabled)) = (
+        std::env::var("KAFKA_BOOTSTRAP_SERVERS"),
+        std::env::var("JOBS_COMPLETED_ENABLED"),
+    ) && enabled == "1" && !bootstrap.is_empty()
+    {
+        match agent_kafka::KafkaMetricProducer::new(&bootstrap, "ops-control-jobs") {
+            Ok(producer) => {
+                if let Ok(event) = agent_kafka::JobCompletionEvent::new(
+                    &config.tenant_id,
+                    job.job_id.clone(),
+                    job.operation_id.clone(),
+                    job.state.as_str(),
+                    evidence,
+                    job.error_code.clone(),
+                    job.finished_at_unix_ms.unwrap_or_else(now_unix_ms),
+                ) {
+                    let runtime = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build();
+                    if let Ok(runtime) = runtime
+                        && let Err(error) = runtime.block_on(
+                            agent_kafka::publish_job_completion(&producer, &event),
+                        )
+                    {
+                        eprintln!("jobs.completed.v1 publication failed: {error}");
+                    }
+                }
+            }
+            Err(error) => eprintln!("jobs.completed.v1 publisher unavailable: {error}"),
+        }
+    }
     Ok(())
 }
 

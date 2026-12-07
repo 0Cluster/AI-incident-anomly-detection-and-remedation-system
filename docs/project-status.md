@@ -37,7 +37,7 @@ Observed:
 ```text
 cargo fmt --check: PASS
 cargo clippy -D warnings: PASS
-cargo test --workspace: 396 passed, 0 failed
+cargo test --workspace: 398 passed, 0 failed
 ```
 
 Test groups (unit tests unless noted):
