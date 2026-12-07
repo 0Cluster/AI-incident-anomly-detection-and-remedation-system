@@ -5360,4 +5360,266 @@ mod tests {
             .expect("after expiry");
         assert_eq!(next.holder_id, "controller-4");
     }
+
+    /// Deterministic xorshift generator: property tests need many cases but no
+    /// external dependency and no wall-clock nondeterminism.
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            let mut value = self.0;
+            value ^= value << 13;
+            value ^= value >> 7;
+            value ^= value << 17;
+            self.0 = value;
+            value
+        }
+
+        fn below(&mut self, bound: u64) -> u64 {
+            self.next() % bound
+        }
+    }
+
+    fn legal_job_transition(from: ControlJobState, to: ControlJobState) -> bool {
+        match from {
+            ControlJobState::Created => {
+                matches!(to, ControlJobState::Dispatched | ControlJobState::Cancelled)
+            }
+            ControlJobState::Dispatched => matches!(
+                to,
+                ControlJobState::Verifying
+                    | ControlJobState::Succeeded
+                    | ControlJobState::Failed
+                    | ControlJobState::Cancelled
+                    | ControlJobState::UnknownOutcome
+            ),
+            ControlJobState::Verifying => matches!(
+                to,
+                ControlJobState::Succeeded
+                    | ControlJobState::Failed
+                    | ControlJobState::Cancelled
+                    | ControlJobState::UnknownOutcome
+            ),
+            ControlJobState::Succeeded
+            | ControlJobState::Failed
+            | ControlJobState::Cancelled
+            | ControlJobState::UnknownOutcome => to == from,
+        }
+    }
+
+    #[test]
+    fn random_job_operations_never_escape_the_transition_rules_and_survive_reopen() {
+        let dir = TempDir::new();
+        let path = dir.store_path();
+        let final_state;
+        {
+            let mut store = ControlStore::open(&path).expect("open");
+            seed(&mut store);
+            create_job(&mut store, "tenant-a", "job-1");
+            authorize(&mut store, "tenant-a", "job-1", NOW + 20);
+            let mut rng = Rng(0xdead_beef_cafe_f00d);
+            let mut now = NOW + 21;
+            let mut state = ControlJobState::Created;
+            let mut accepted = 0usize;
+            let mut rejected = 0usize;
+            for _ in 0..4_000 {
+                now += 1 + rng.below(5);
+                let previous = state;
+                let outcome = match rng.below(7) {
+                    0 => store
+                        .mark_dispatched("tenant-a", "job-1", "ses_1", now)
+                        .map(|job| job.state),
+                    1 => store
+                        .record_result("tenant-a", "job-1", ResultStatus::Ok, None, now)
+                        .map(|job| job.state),
+                    2 => store
+                        .record_result(
+                            "tenant-a",
+                            "job-1",
+                            ResultStatus::Failed,
+                            Some("agent_error"),
+                            now,
+                        )
+                        .map(|job| job.state),
+                    3 => store
+                        .record_result("tenant-a", "job-1", ResultStatus::Timeout, None, now)
+                        .map(|job| job.state),
+                    4 => store
+                        .cancel_job("tenant-a", "job-1", Some("operator_cancelled"), now)
+                        .map(|job| job.state),
+                    5 => store
+                        .record_verification(
+                            "tenant-a",
+                            "job-1",
+                            ControlJobState::Succeeded,
+                            "evidence-1",
+                            None,
+                            now,
+                        )
+                        .map(|job| job.state),
+                    _ => store
+                        .record_verification(
+                            "tenant-a",
+                            "job-1",
+                            ControlJobState::Failed,
+                            "evidence-2",
+                            Some("verification_failed"),
+                            now,
+                        )
+                        .map(|job| job.state),
+                };
+                match outcome {
+                    Ok(next) => {
+                        assert!(
+                            legal_job_transition(previous, next),
+                            "illegal transition {previous} -> {next}"
+                        );
+                        state = next;
+                        accepted += 1;
+                    }
+                    Err(_) => {
+                        assert_eq!(
+                            store.job("tenant-a", "job-1").expect("job").state,
+                            previous,
+                            "a rejected operation changed the state"
+                        );
+                        rejected += 1;
+                    }
+                }
+                assert_eq!(store.job("tenant-a", "job-1").expect("job").state, state);
+            }
+            assert!(accepted > 0 && rejected > 0, "{accepted}/{rejected}");
+            final_state = state;
+        }
+        let store = ControlStore::open(&path).expect("reopen");
+        assert_eq!(
+            store.job("tenant-a", "job-1").expect("job").state,
+            final_state
+        );
+    }
+
+    #[test]
+    fn random_lease_operations_keep_one_fenced_owner() {
+        let dir = TempDir::new();
+        let path = dir.store_path();
+        {
+            let mut store = ControlStore::open(&path).expect("open");
+            seed(&mut store);
+            create_job(&mut store, "tenant-a", "job-1");
+            let mut rng = Rng(0x0123_4567_89ab_cdef);
+            let mut now = NOW + 21;
+            let mut last_epoch = 0u64;
+            let mut entry_exists = false;
+            let mut active: Option<JobLease> = None;
+            let mut acquired = 0usize;
+            let mut released = 0usize;
+            for _ in 0..2_000 {
+                now += 1 + rng.below(200);
+                if active
+                    .as_ref()
+                    .is_some_and(|lease| now >= lease.expires_at_unix_ms)
+                {
+                    active = None;
+                }
+                let holder = format!("controller-{}", rng.below(3));
+                if rng.below(3) == 0 {
+                    match store.release_lease("tenant-a", "job-1", &holder, now) {
+                        Ok(()) => {
+                            assert!(
+                                active
+                                    .as_ref()
+                                    .is_some_and(|lease| lease.holder_id == holder),
+                                "only the active owner may release"
+                            );
+                            active = None;
+                            entry_exists = false;
+                            released += 1;
+                        }
+                        Err(_) => {
+                            assert!(
+                                active
+                                    .as_ref()
+                                    .map(|lease| lease.holder_id != holder)
+                                    .unwrap_or(true),
+                                "a non-owner released an active lease"
+                            );
+                        }
+                    }
+                } else {
+                    let ttl = JobLease::MIN_TTL_MS
+                        + rng.below(JobLease::MAX_TTL_MS - JobLease::MIN_TTL_MS);
+                    match store.acquire_lease("tenant-a", "job-1", &holder, now, ttl) {
+                        Ok(lease) => {
+                            if let Some(current) = &active {
+                                assert!(
+                                    current.holder_id == holder,
+                                    "two holders were active at once"
+                                );
+                            }
+                            if entry_exists {
+                                assert_eq!(
+                                    lease.epoch,
+                                    last_epoch + 1,
+                                    "epoch must advance on every acquisition"
+                                );
+                            } else {
+                                assert_eq!(lease.epoch, 1);
+                            }
+                            assert_eq!(lease.holder_id, holder);
+                            last_epoch = lease.epoch;
+                            entry_exists = true;
+                            active = Some(lease);
+                            acquired += 1;
+                        }
+                        Err(ControlError::LeaseConflict(_)) => {
+                            assert!(
+                                active.as_ref().is_some_and(|current| {
+                                    current.holder_id != holder
+                                        && now < current.expires_at_unix_ms
+                                }),
+                                "a conflict was reported without an active other owner"
+                            );
+                        }
+                        Err(error) => panic!("unexpected lease error: {error}"),
+                    }
+                }
+                assert_eq!(
+                    store
+                        .lease("tenant-a", "job-1", now)
+                        .map(|lease| (lease.holder_id.clone(), lease.epoch)),
+                    active
+                        .as_ref()
+                        .map(|lease| (lease.holder_id.clone(), lease.epoch))
+                );
+            }
+            assert!(acquired > 0 && released > 0, "{acquired}/{released}");
+        }
+        let store = ControlStore::open(&path).expect("reopen");
+        assert!(store.job("tenant-a", "job-1").is_some());
+    }
+
+    #[test]
+    fn result_status_mapping_never_reports_clean_success_for_timeout() {
+        for (status, code, expected) in [
+            (ResultStatus::Ok, None, ControlJobState::Verifying),
+            (
+                ResultStatus::Failed,
+                Some("agent_error"),
+                ControlJobState::Failed,
+            ),
+            (ResultStatus::Denied, None, ControlJobState::Failed),
+            (ResultStatus::Timeout, None, ControlJobState::UnknownOutcome),
+            (
+                ResultStatus::UnknownOutcome,
+                None,
+                ControlJobState::UnknownOutcome,
+            ),
+        ] {
+            let (state, _) = result_transition(status, code).expect("mapping");
+            assert_eq!(state, expected);
+        }
+        assert!(result_transition(ResultStatus::Unspecified, None).is_err());
+        assert!(result_transition(ResultStatus::Ok, Some("agent_error")).is_err());
+        assert!(result_transition(ResultStatus::Failed, None).is_err());
+    }
 }

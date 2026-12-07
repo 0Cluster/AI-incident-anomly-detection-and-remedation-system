@@ -1194,4 +1194,154 @@ mod tests {
             .collect();
         assert_eq!(ids, vec!["job-a", "job-b"]);
     }
+
+    /// Deterministic xorshift generator: property tests need many cases but no
+    /// external dependency and no wall-clock nondeterminism.
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            let mut value = self.0;
+            value ^= value << 13;
+            value ^= value >> 7;
+            value ^= value << 17;
+            self.0 = value;
+            value
+        }
+
+        fn below(&mut self, bound: u64) -> u64 {
+            self.next() % bound
+        }
+    }
+
+    fn allowed_transition(from: JobState, to: JobState) -> bool {
+        match from {
+            JobState::Assigned => matches!(to, JobState::Running | JobState::Cancelled),
+            JobState::Running => matches!(
+                to,
+                JobState::Succeeded | JobState::Failed | JobState::UnknownOutcome
+            ),
+            JobState::UnknownOutcome => matches!(
+                to,
+                JobState::Running | JobState::Succeeded | JobState::Failed | JobState::Cancelled
+            ),
+            JobState::Succeeded | JobState::Failed | JobState::Cancelled => false,
+        }
+    }
+
+    #[test]
+    fn random_transition_sequences_never_escape_the_state_machine() {
+        let dir = TempDir::new();
+        let path = dir.journal_path();
+        let mut journal = Journal::open(&path).expect("open");
+        journal.assign(intent("job-1"), 1_000).expect("assign");
+        let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
+        let mut state = JobState::Assigned;
+        let mut now = 1_000u64;
+        let mut accepted = 0usize;
+        let mut rejected = 0usize;
+
+        for _ in 0..5_000 {
+            now += 1 + rng.below(10);
+            let outcome = match rng.below(8) {
+                0 => journal.mark_running("job-1", now).map(|_| JobState::Running),
+                1 => journal
+                    .mark_succeeded("job-1", now)
+                    .map(|_| JobState::Succeeded),
+                2 => journal
+                    .mark_failed("job-1", "synthetic", now)
+                    .map(|_| JobState::Failed),
+                3 => journal
+                    .mark_unknown_outcome("job-1", "transport", now)
+                    .map(|_| JobState::UnknownOutcome),
+                4 => journal.cancel("job-1", now).map(|_| JobState::Cancelled),
+                5 => journal.begin_retry("job-1", now).map(|_| JobState::Running),
+                6 => journal
+                    .resolve_unknown("job-1", JobState::Succeeded, None, now)
+                    .map(|_| JobState::Succeeded),
+                _ => journal
+                    .resolve_unknown(
+                        "job-1",
+                        JobState::Failed,
+                        Some("manual".to_owned()),
+                        now,
+                    )
+                    .map(|_| JobState::Failed),
+            };
+            match outcome {
+                Ok(next) => {
+                    assert!(
+                        allowed_transition(state, next),
+                        "illegal transition {state} -> {next}"
+                    );
+                    state = next;
+                    accepted += 1;
+                }
+                Err(_) => rejected += 1,
+            }
+            let record = journal.get("job-1").expect("record");
+            assert_eq!(record.state, state);
+            assert!(record.attempts <= MAX_ATTEMPTS);
+        }
+        assert!(accepted > 0 && rejected > 0, "{accepted}/{rejected}");
+        assert!(matches!(
+            state,
+            JobState::Assigned
+                | JobState::Running
+                | JobState::Succeeded
+                | JobState::Failed
+                | JobState::Cancelled
+                | JobState::UnknownOutcome
+        ));
+        drop(journal);
+
+        let reopened = Journal::open(&path).expect("reopen");
+        assert_eq!(reopened.get("job-1").expect("record").state, state);
+        let content = std::fs::read_to_string(&path).expect("read");
+        assert!(content.lines().count() <= MAX_ENTRIES);
+        assert!(
+            content
+                .lines()
+                .all(|line| line.len() <= MAX_LINE_BYTES),
+            "a journal entry exceeded the line bound"
+        );
+    }
+
+    #[test]
+    fn random_recovery_moves_every_running_job_to_unknown_outcome() {
+        let dir = TempDir::new();
+        let path = dir.journal_path();
+        let mut journal = Journal::open(&path).expect("open");
+        let mut rng = Rng(0x1234_5678_9abc_def0);
+        for index in 0..32 {
+            let id = format!("job-{index}");
+            journal.assign(intent(&id), 1_000 + index).expect("assign");
+            if rng.below(2) == 0 {
+                journal
+                    .mark_running(&id, 2_000 + index)
+                    .expect("running");
+            }
+        }
+        let running_before = journal
+            .list()
+            .iter()
+            .filter(|record| record.state == JobState::Running)
+            .count();
+        let recovered = journal.recover_running(3_000).expect("recover");
+        assert_eq!(recovered.len(), running_before);
+        assert!(running_before > 0);
+        assert!(
+            recovered
+                .iter()
+                .all(|record| record.state == JobState::UnknownOutcome)
+        );
+        assert!(
+            journal
+                .list()
+                .iter()
+                .filter(|record| record.state == JobState::Running)
+                .count()
+                == 0
+        );
+    }
 }
