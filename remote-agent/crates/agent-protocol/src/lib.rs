@@ -71,9 +71,16 @@ pub enum OperationId {
     HostNetworkInspect,
     #[serde(rename = "host.uptime.inspect")]
     HostUptimeInspect,
+    /// The only mutating operation. It is executed by the privileged helper,
+    /// never by the unprivileged agent runtime, and only for an exact unit
+    /// allowlist configured at helper start.
+    #[serde(rename = "service.restart")]
+    ServiceRestart,
 }
 
 impl OperationId {
+    /// Read-only R0 diagnostics. The unprivileged agent runtime can execute
+    /// exactly these operations.
     pub const ALL: [Self; 6] = [
         Self::HostCpuInspect,
         Self::HostMemoryInspect,
@@ -83,6 +90,9 @@ impl OperationId {
         Self::HostUptimeInspect,
     ];
 
+    /// Mutating operations that only the privileged helper may execute.
+    pub const SERVICE_CONTROL: [Self; 1] = [Self::ServiceRestart];
+
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::HostCpuInspect => "host.cpu.inspect",
@@ -91,6 +101,7 @@ impl OperationId {
             Self::HostFilesystemInspect => "host.filesystem.inspect",
             Self::HostNetworkInspect => "host.network.inspect",
             Self::HostUptimeInspect => "host.uptime.inspect",
+            Self::ServiceRestart => "service.restart",
         }
     }
 
@@ -102,11 +113,25 @@ impl OperationId {
             "host.filesystem.inspect" => Some(Self::HostFilesystemInspect),
             "host.network.inspect" => Some(Self::HostNetworkInspect),
             "host.uptime.inspect" => Some(Self::HostUptimeInspect),
+            "service.restart" => Some(Self::ServiceRestart),
             _ => None,
         }
     }
 
     pub const fn spec(self) -> OperationSpec {
+        if matches!(self, Self::ServiceRestart) {
+            return OperationSpec {
+                id: self.as_str(),
+                version: 1,
+                risk_class: RiskClass::R3,
+                description: "Restart one exact allowlisted systemd unit through the privileged helper.",
+                timeout_ms: 30_000,
+                max_output_bytes: 4_096,
+                idempotent: false,
+                approval_required: true,
+                verification: "Re-read the unit's active state with systemctl is-active and require active.",
+            };
+        }
         let (description, verification) = match self {
             Self::HostCpuInspect => (
                 "Read the host load averages and logical CPU count.",
@@ -132,6 +157,7 @@ impl OperationId {
                 "Read host uptime and idle time from /proc/uptime.",
                 "Re-read /proc/uptime and compare the observation timestamp.",
             ),
+            Self::ServiceRestart => unreachable!(),
         };
 
         OperationSpec {
@@ -147,9 +173,13 @@ impl OperationId {
         }
     }
 
-    /// R0 host diagnostics intentionally accept no arguments. Future operations
-    /// must add explicit, typed validation instead of widening this function.
+    /// R0 host diagnostics intentionally accept no arguments. `service.restart`
+    /// accepts exactly one bounded `unit` string; the helper additionally
+    /// enforces its configured exact allowlist.
     pub fn validate_arguments(self, arguments: &Value) -> Result<(), OperationError> {
+        if matches!(self, Self::ServiceRestart) {
+            return validate_restart_arguments(arguments);
+        }
         match arguments {
             Value::Object(map) if map.is_empty() => Ok(()),
             Value::Object(_) => Err(OperationError::new(
@@ -162,6 +192,52 @@ impl OperationId {
             )),
         }
     }
+}
+
+/// Maximum length of a systemd unit name accepted by `service.restart`.
+pub const MAX_UNIT_CHARS: usize = 128;
+
+/// Validate a systemd unit name without consulting the host. The helper must
+/// still enforce its exact allowlist; this only rejects names that cannot be
+/// passed safely as a single argument.
+pub fn validate_unit_name(unit: &str) -> Result<(), OperationError> {
+    if unit.is_empty()
+        || unit.chars().count() > MAX_UNIT_CHARS
+        || unit.starts_with('-')
+        || unit.contains("..")
+        || !unit
+            .chars()
+            .all(|character| character.is_ascii_alphanumeric()
+                || matches!(character, '@' | '.' | '_' | '-' | ':'))
+    {
+        return Err(OperationError::new(
+            ErrorCode::InvalidArguments,
+            "unit must be a bounded systemd unit name",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_restart_arguments(arguments: &Value) -> Result<(), OperationError> {
+    let Value::Object(map) = arguments else {
+        return Err(OperationError::new(
+            ErrorCode::InvalidArguments,
+            "arguments must be a JSON object",
+        ));
+    };
+    if map.len() != 1 {
+        return Err(OperationError::new(
+            ErrorCode::InvalidArguments,
+            "service.restart accepts exactly one `unit` argument",
+        ));
+    }
+    let Some(Value::String(unit)) = map.get("unit") else {
+        return Err(OperationError::new(
+            ErrorCode::InvalidArguments,
+            "unit must be a string",
+        ));
+    };
+    validate_unit_name(unit)
 }
 
 impl fmt::Display for OperationId {
@@ -311,6 +387,43 @@ mod tests {
             assert_eq!(operation.spec().risk_class, RiskClass::R0);
             assert!(operation.spec().idempotent);
             assert!(!operation.spec().approval_required);
+        }
+    }
+
+    #[test]
+    fn service_restart_is_a_bounded_mutating_operation() {
+        let operation = OperationId::ServiceRestart;
+        assert_eq!(OperationId::parse("service.restart"), Some(operation));
+        assert_eq!(operation.as_str(), "service.restart");
+        let spec = operation.spec();
+        assert_eq!(spec.risk_class, RiskClass::R3);
+        assert!(!spec.idempotent);
+        assert!(spec.approval_required);
+        assert_eq!(spec.timeout_ms, 30_000);
+        assert!(spec.max_output_bytes <= 4_096);
+        assert!(!OperationId::ALL.contains(&operation));
+        assert_eq!(OperationId::SERVICE_CONTROL, [operation]);
+
+        assert!(
+            operation
+                .validate_arguments(&serde_json::json!({"unit": "worker.service"}))
+                .is_ok()
+        );
+        for invalid in [
+            serde_json::json!({}),
+            serde_json::json!({"unit": "worker.service", "extra": true}),
+            serde_json::json!({"unit": 1}),
+            serde_json::json!({"unit": ""}),
+            serde_json::json!({"unit": "--all"}),
+            serde_json::json!({"unit": "a;id"}),
+            serde_json::json!({"unit": "a/b"}),
+            serde_json::json!({"unit": "a b"}),
+            serde_json::json!({"unit": "a..b"}),
+            serde_json::json!({"unit": "x".repeat(MAX_UNIT_CHARS + 1)}),
+            serde_json::json!(["worker.service"]),
+        ] {
+            let error = operation.validate_arguments(&invalid).unwrap_err();
+            assert_eq!(error.code, ErrorCode::InvalidArguments, "{invalid}");
         }
     }
 

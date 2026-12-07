@@ -75,6 +75,9 @@ impl Diagnostics for SystemDiagnostics {
                     serde_json::to_value(parse_uptime(&read_bounded("/proc/uptime")?)?)
                         .map_err(|_| DiagnosticError::Invalid)?
                 }
+                // Mutating operations belong to the privileged helper. The
+                // unprivileged runtime never executes them.
+                OperationId::ServiceRestart => return Err(DiagnosticError::Unsupported),
             };
         Ok(value)
     }

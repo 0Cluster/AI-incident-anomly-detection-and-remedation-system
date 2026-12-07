@@ -50,6 +50,9 @@ impl HostDiagnosticsBackend {
             OperationId::HostFilesystemInspect => "/proc/mounts",
             OperationId::HostNetworkInspect => "/proc/net/dev",
             OperationId::HostUptimeInspect => "/proc/uptime",
+            // Mutating operations are dispatched by the service-control
+            // backend before this read-only source table is reached.
+            OperationId::ServiceRestart => unreachable!("service restart is not a read"),
         }
     }
 
@@ -113,6 +116,7 @@ impl HostDiagnosticsBackend {
                     .unwrap_or(0.0);
                 json!({ "uptime_seconds": seconds })
             }
+            OperationId::ServiceRestart => unreachable!("service restart is not a read"),
         }
     }
 }

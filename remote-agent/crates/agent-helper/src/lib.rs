@@ -31,6 +31,7 @@ use serde_json::Value;
 
 pub mod host_backend;
 pub mod sandbox;
+pub mod service_control;
 
 pub const HELPER_SCHEMA_VERSION: u32 = 1;
 pub const MAX_HELPER_FRAME_BYTES: usize = 256 * 1024;
@@ -343,6 +344,8 @@ pub enum HelperError {
     Unavailable(String),
     #[error("helper sandbox failed: {0}")]
     Sandbox(#[from] sandbox::SandboxError),
+    #[error(transparent)]
+    ServiceControl(#[from] service_control::ServiceControlError),
 }
 
 impl HelperError {
@@ -360,9 +363,16 @@ impl HelperError {
             Self::ResponseInvalid => "helper_response_invalid",
             Self::Unavailable(_) => "helper_socket_unavailable",
             Self::Sandbox(_) => "helper_sandbox_failed",
+            Self::ServiceControl(error) => error.code(),
         }
     }
 }
+
+/// Per-connection sandbox preparation hook. It receives the requested
+/// operation so the helper can select the read-only or service-control
+/// profile.
+type PrepareHook =
+    Box<dyn FnMut(OperationId) -> Result<sandbox::SandboxReport, HelperError> + Send>;
 
 /// One-shot local helper server. It binds a Unix socket and serves a bounded
 /// number of connections synchronously; it is a testable boundary, not a
@@ -374,7 +384,7 @@ pub struct HelperServer {
     verifier: GrantVerifier,
     timeout: Duration,
     audit_sink: Option<Box<dyn HelperAuditSink>>,
-    prepare: Option<Box<dyn FnMut() -> Result<sandbox::SandboxReport, HelperError> + Send>>,
+    prepare: Option<PrepareHook>,
 }
 
 impl HelperServer {
@@ -430,10 +440,9 @@ impl HelperServer {
     /// Run `prepare` once per connection after the request is validated and
     /// before grant verification or backend execution. The helper binary uses
     /// it to install the process sandbox, so even authorization runs confined.
-    pub fn with_prepare_hook(
-        mut self,
-        prepare: Box<dyn FnMut() -> Result<sandbox::SandboxReport, HelperError> + Send>,
-    ) -> Self {
+    /// The operation is passed so the caller can select the read-only profile
+    /// or the narrow service-control profile.
+    pub fn with_prepare_hook(mut self, prepare: PrepareHook) -> Self {
         self.prepare = Some(prepare);
         self
     }
@@ -462,8 +471,10 @@ impl HelperServer {
         let frame = read_frame(&mut stream)?;
         let request: HelperRequest = serde_json::from_slice(&frame)?;
         request.validate()?;
+        let operation = OperationId::parse(&request.authorization.operation_id)
+            .ok_or(HelperError::InvalidField("operation_id"))?;
         if let Some(prepare) = self.prepare.as_mut() {
-            prepare()?;
+            prepare(operation)?;
         }
 
         let response = match self.authorize_and_execute(&request, backend, now_ms) {

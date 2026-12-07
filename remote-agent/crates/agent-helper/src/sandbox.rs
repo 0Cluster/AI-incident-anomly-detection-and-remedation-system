@@ -11,7 +11,8 @@
 
 use std::path::PathBuf;
 
-pub const MAX_READ_PATHS: usize = 8;
+pub const MAX_READ_PATHS: usize = 16;
+pub const MAX_EXEC_PATHS: usize = 4;
 pub const MAX_PATH_CHARS: usize = 4_096;
 
 #[derive(Debug, thiserror::Error)]
@@ -35,31 +36,71 @@ impl SandboxError {
 }
 
 /// Filesystem paths the sandboxed process may read. Writes are never allowed.
+/// A service-control profile additionally allows execute on fixed paths and
+/// intentionally omits the read-only seccomp filter because it must spawn the
+/// configured `systemctl` binary. It still runs with `no_new_privs`, dropped
+/// capabilities, and Landlock filesystem confinement.
 #[derive(Debug, Clone, Default)]
 pub struct SandboxConfig {
     read_paths: Vec<PathBuf>,
+    exec_paths: Vec<PathBuf>,
+    allow_spawn: bool,
 }
 
 impl SandboxConfig {
     pub fn new(read_paths: impl IntoIterator<Item = PathBuf>) -> Result<Self, SandboxError> {
+        Self::build(read_paths, Vec::new(), false)
+    }
+
+    /// Profile for the narrow `service.restart` helper operation. Reads are
+    /// limited to the fixed service-control paths; execute is limited to the
+    /// configured `systemctl` binary. Process creation is permitted because
+    /// the operation is implemented by executing that fixed binary directly.
+    pub fn service_control(
+        systemctl: impl Into<PathBuf>,
+        read_paths: impl IntoIterator<Item = PathBuf>,
+    ) -> Result<Self, SandboxError> {
+        Self::build(read_paths, vec![systemctl.into()], true)
+    }
+
+    fn build(
+        read_paths: impl IntoIterator<Item = PathBuf>,
+        exec_paths: Vec<PathBuf>,
+        allow_spawn: bool,
+    ) -> Result<Self, SandboxError> {
         let read_paths: Vec<PathBuf> = read_paths.into_iter().collect();
         if read_paths.is_empty() || read_paths.len() > MAX_READ_PATHS {
             return Err(SandboxError::InvalidConfig("read_paths"));
         }
-        for path in &read_paths {
+        if exec_paths.len() > MAX_EXEC_PATHS {
+            return Err(SandboxError::InvalidConfig("exec_paths"));
+        }
+        for path in read_paths.iter().chain(exec_paths.iter()) {
             let text = path.to_string_lossy();
             if !path.is_absolute()
                 || text.chars().count() > MAX_PATH_CHARS
                 || text.chars().any(|character| character == '\0')
             {
-                return Err(SandboxError::InvalidConfig("read_path"));
+                return Err(SandboxError::InvalidConfig("path"));
             }
         }
-        Ok(Self { read_paths })
+        Ok(Self {
+            read_paths,
+            exec_paths,
+            allow_spawn,
+        })
     }
 
     pub fn read_paths(&self) -> &[PathBuf] {
         &self.read_paths
+    }
+
+    pub fn exec_paths(&self) -> &[PathBuf] {
+        &self.exec_paths
+    }
+
+    pub fn allows_spawn(&self) -> bool {
+        self.allow_spawn
     }
 }
 
@@ -82,10 +123,12 @@ pub fn apply(config: &SandboxConfig) -> Result<SandboxReport, SandboxError> {
         return Err(SandboxError::Syscall("prctl_no_new_privs", errno()));
     }
     let landlock_abi = apply_landlock(config)?;
-    install_seccomp()?;
+    if !config.allows_spawn() {
+        install_seccomp()?;
+    }
     Ok(SandboxReport {
         landlock_abi,
-        seccomp_installed: true,
+        seccomp_installed: !config.allows_spawn(),
         capabilities_dropped: true,
     })
 }
@@ -253,6 +296,44 @@ fn apply_landlock(config: &SandboxConfig) -> Result<u32, SandboxError> {
         }
     }
 
+    for path in config.exec_paths() {
+        let Ok(c_path) = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()) else {
+            // SAFETY: closing an owned descriptor.
+            unsafe { libc::close(ruleset_fd) };
+            return Err(SandboxError::InvalidConfig("exec_path"));
+        };
+        // O_PATH opens the object itself without read permission checks.
+        // SAFETY: c_path is NUL-terminated and the flags are valid.
+        let path_fd = unsafe { libc::open(c_path.as_ptr(), libc::O_PATH | libc::O_CLOEXEC) };
+        if path_fd < 0 {
+            // SAFETY: closing an owned descriptor.
+            unsafe { libc::close(ruleset_fd) };
+            return Err(SandboxError::Syscall("open_exec_path", errno()));
+        }
+        let rule = LandlockPathBeneathAttr {
+            allowed_access: ACCESS_FS_EXECUTE | ACCESS_FS_READ_FILE,
+            parent_fd: path_fd,
+        };
+        // SAFETY: the rule refers to `path_fd`, which is open until after the call.
+        let added = unsafe {
+            libc::syscall(
+                libc::SYS_landlock_add_rule,
+                ruleset_fd,
+                LANDLOCK_RULE_PATH_BENEATH,
+                std::ptr::from_ref(&rule),
+                0u32,
+            )
+        };
+        // SAFETY: closing owned descriptors.
+        unsafe {
+            libc::close(path_fd);
+        }
+        if added != 0 {
+            unsafe { libc::close(ruleset_fd) };
+            return Err(SandboxError::Syscall("landlock_add_rule", errno()));
+        }
+    }
+
     // SAFETY: no_new_privs is already set and the ruleset fd is valid.
     let restricted = unsafe { libc::syscall(libc::SYS_landlock_restrict_self, ruleset_fd, 0u32) };
     // SAFETY: closing an owned descriptor.
@@ -377,12 +458,27 @@ mod tests {
         ));
         assert!(matches!(
             SandboxConfig::new(vec![PathBuf::from("relative")]),
-            Err(SandboxError::InvalidConfig("read_path"))
+            Err(SandboxError::InvalidConfig("path"))
         ));
         let too_many: Vec<PathBuf> = (0..MAX_READ_PATHS + 1)
             .map(|index| PathBuf::from(format!("/tmp/{index}")))
             .collect();
         assert!(SandboxConfig::new(too_many).is_err());
         assert!(SandboxConfig::new(vec![PathBuf::from("/proc")]).is_ok());
+
+        let control = SandboxConfig::service_control(
+            PathBuf::from("/usr/bin/systemctl"),
+            vec![PathBuf::from("/proc"), PathBuf::from("/run")],
+        )
+        .expect("service control");
+        assert!(control.allows_spawn());
+        assert_eq!(control.exec_paths(), [PathBuf::from("/usr/bin/systemctl")]);
+        assert!(
+            SandboxConfig::service_control(
+                PathBuf::from("systemctl"),
+                vec![PathBuf::from("/proc")],
+            )
+            .is_err()
+        );
     }
 }

@@ -10,9 +10,12 @@
 //! ```
 //!
 //! The helper verifies the peer UID, verifies the signed grant and parameter
-//! hash, installs its sandbox, executes one allowlisted read-only backend, and
-//! appends a hash-chained audit record. It never accepts a command, path, or
-//! SQL fragment and never spawns a process.
+//! hash, installs its sandbox, executes one allowlisted backend, and appends a
+//! hash-chained audit record. Read operations use the unprivileged read-only
+//! profile. The only mutating operation, `service.restart`, is restricted to an
+//! exact unit allowlist configured at start and executes the configured
+//! `systemctl` binary directly, never through a shell. The helper never accepts
+//! a command, path, or SQL fragment.
 //!
 //! `sandbox-check` exists so the sandbox can be exercised unprivileged. A
 //! user-namespace result is not proof of host-root privilege separation.
@@ -25,7 +28,11 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use agent_authorization::{GrantVerifier, TrustedKey};
-use agent_helper::{FileAuditSink, HelperServer, host_backend::HostDiagnosticsBackend, sandbox};
+use agent_helper::{
+    FileAuditSink, HelperServer, host_backend::HostDiagnosticsBackend, sandbox,
+    service_control::{SERVICE_CONTROL_READ_PATHS, ServiceControlBackend},
+};
+use agent_protocol::OperationId;
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().collect();
@@ -70,6 +77,29 @@ fn required<'a>(map: &'a BTreeMap<String, String>, key: &str) -> Result<&'a str,
         .ok_or_else(|| key.to_owned())
 }
 
+/// Parse the exact restart allowlist. An absent or empty value denies every
+/// restart; it never means "all units".
+fn parse_allowed_units(value: Option<&String>) -> Result<Vec<String>, String> {
+    let Some(value) = value else {
+        return Ok(Vec::new());
+    };
+    let mut units = Vec::new();
+    for unit in value.split(',') {
+        let unit = unit.trim();
+        if unit.is_empty() {
+            continue;
+        }
+        agent_protocol::validate_unit_name(unit).map_err(|_| "allow_restart_units".to_owned())?;
+        if !units.iter().any(|existing: &String| existing == unit) {
+            units.push(unit.to_owned());
+        }
+    }
+    if units.len() > agent_helper::service_control::MAX_ALLOWED_UNITS {
+        return Err("allow_restart_units".to_owned());
+    }
+    Ok(units)
+}
+
 fn serve(args: &[String]) -> Result<(), String> {
     let map = options(args)?;
     let audit = PathBuf::from(required(&map, "audit")?);
@@ -89,8 +119,27 @@ fn serve(args: &[String]) -> Result<(), String> {
         .transpose()?
         .unwrap_or(16 * 1024);
 
-    let mut backend =
+    let read_backend =
         HostDiagnosticsBackend::new(max_source_bytes).map_err(|error| error.code().to_owned())?;
+    let allowed_units = parse_allowed_units(map.get("allow-restart-units"))?;
+    let systemctl = PathBuf::from(
+        map.get("systemctl")
+            .map(String::as_str)
+            .unwrap_or("/usr/bin/systemctl"),
+    );
+    let restart_timeout_ms: u64 = map
+        .get("restart-timeout-ms")
+        .map(|value| value.parse().map_err(|_| "restart_timeout_ms".to_owned()))
+        .transpose()?
+        .unwrap_or(30_000);
+    let sandbox_systemctl = systemctl.clone();
+    let mut backend = ServiceControlBackend::with_systemctl(
+        read_backend,
+        allowed_units,
+        systemctl,
+        restart_timeout_ms,
+    )
+    .map_err(|error| error.code().to_owned())?;
     let sink = FileAuditSink::open(&audit).map_err(|error| error.code().to_owned())?;
     // Explicit bind, or the systemd-activated listener on fd 3.
     let (listener, socket_path) = match map.get("socket") {
@@ -126,9 +175,18 @@ fn serve(args: &[String]) -> Result<(), String> {
         GrantVerifier::new(trusted),
     )
     .with_audit_sink(Box::new(sink))
-    .with_prepare_hook(Box::new(|| {
-        let config =
-            sandbox::SandboxConfig::new(host_backend_read_paths().into_iter().map(PathBuf::from))?;
+    .with_prepare_hook(Box::new(move |operation| {
+        let config = if operation == OperationId::ServiceRestart {
+            let reads = SERVICE_CONTROL_READ_PATHS
+                .iter()
+                .map(PathBuf::from)
+                .collect::<Vec<_>>();
+            sandbox::SandboxConfig::service_control(sandbox_systemctl.clone(), reads)?
+        } else {
+            sandbox::SandboxConfig::new(
+                host_backend_read_paths().into_iter().map(PathBuf::from),
+            )?
+        };
         Ok(sandbox::apply(&config)?)
     }));
 
