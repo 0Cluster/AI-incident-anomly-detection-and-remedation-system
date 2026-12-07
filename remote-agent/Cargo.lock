@@ -1297,6 +1297,7 @@ name = "ops-helper"
 version = "0.1.0"
 dependencies = [
  "agent-authorization",
+ "agent-gate",
  "agent-helper",
  "agent-protocol",
  "libc",

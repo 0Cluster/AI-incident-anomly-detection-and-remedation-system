@@ -3,24 +3,26 @@ Description=Restricted privileged helper for the operations agent
 Requires=ops-helper.socket
 After=ops-helper.socket
 Documentation=https://example.invalid/ops-helper
-# This unit is a deployment template. It runs the real `ops-helper` binary in
-# socket-activated one-connection-per-process mode: the sandbox is installed
-# after the request is read, so each connection gets a fresh process. It has
-# been syntax-checked and its sandbox logic tested unprivileged, not installed.
-# The trusted grant key and UID come from an untracked env file; the key id and
-# public key are not secrets, but file permissions should still be 0640.
+# One process per connection: never let the default start-rate limit turn a
+# burst of agent operations into "start-limit-hit".
+StartLimitIntervalSec=0
 
 [Service]
 Type=exec
+# Defaults; /etc/ops-helper/helper.env overrides them (0640 root:ops-helper).
+Environment=OPS_HELPER_SYSTEMCTL=/usr/bin/systemctl
+Environment=OPS_HELPER_ALLOWED_UNITS=
 EnvironmentFile=/etc/ops-helper/helper.env
-ExecStart=/usr/local/bin/ops-helper serve --audit /var/log/ops-helper/audit.jsonl --allowed-uid ${OPS_HELPER_ALLOWED_UID} --trusted-key-id ${OPS_HELPER_TRUSTED_KEY_ID} --trusted-key-hex ${OPS_HELPER_TRUSTED_KEY_HEX}
+# The restart allowlist is fixed at start. An absent or empty list denies every
+# restart; it never means "all units".
+ExecStart=/usr/local/bin/ops-helper serve --audit /var/log/ops-helper/audit.jsonl --allowed-uid ${OPS_HELPER_ALLOWED_UID} --trusted-key-id ${OPS_HELPER_TRUSTED_KEY_ID} --trusted-key-hex ${OPS_HELPER_TRUSTED_KEY_HEX} --allow-restart-units ${OPS_HELPER_ALLOWED_UNITS} --systemctl ${OPS_HELPER_SYSTEMCTL}
 User=root
 Group=ops-helper
-StandardInput=socket
 Restart=on-failure
 RestartSec=2s
 
-# Minimal privilege and no outbound network.
+# Minimal privilege and no outbound network. Do not set StandardInput=socket:
+# with Accept=no systemd passes the listener as fd 3 and sets LISTEN_FDS.
 NoNewPrivileges=true
 PrivateNetwork=true
 PrivateTmp=true

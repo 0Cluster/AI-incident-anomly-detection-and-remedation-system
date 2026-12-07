@@ -1,5 +1,8 @@
 [Unit]
 Description=Restricted privileged helper socket for the operations agent
+# One helper process serves one connection, so a burst of agent work is a
+# burst of short-lived services. The service unit disables start-rate limits
+# for that reason.
 Before=ops-agent.service
 
 [Socket]
@@ -8,8 +11,8 @@ SocketMode=0660
 SocketUser=root
 SocketGroup=ops-helper
 DirectoryMode=0750
-# The helper binary receives this listener as fd 3 and serves one connection
-# per invocation.
+# The parent directory is created root:root; the tmpfiles snippet in
+# deploy/tmpfiles/ops-helper.conf gives the agent's group access to it.
 RemoveOnStop=true
 
 [Install]

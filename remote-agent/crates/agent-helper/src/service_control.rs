@@ -32,8 +32,9 @@ pub const MAX_COMMAND_OUTPUT_BYTES: usize = 4 * 1024;
 
 /// Read-only paths the service-control profile needs. These are read-only;
 /// writes are never allowed by Landlock.
-pub const SERVICE_CONTROL_READ_PATHS: [&str; 9] = [
+pub const SERVICE_CONTROL_READ_PATHS: [&str; 10] = [
     "/proc",
+    "/sys",
     "/etc",
     "/run",
     "/var/run",

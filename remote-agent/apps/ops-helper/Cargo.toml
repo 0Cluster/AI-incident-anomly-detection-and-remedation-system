@@ -14,3 +14,4 @@ libc.workspace = true
 serde_json.workspace = true
 
 [dev-dependencies]
+agent-gate.workspace = true

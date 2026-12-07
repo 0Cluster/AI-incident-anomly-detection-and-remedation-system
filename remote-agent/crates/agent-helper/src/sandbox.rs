@@ -497,6 +497,11 @@ fn install_seccomp(profile: SeccompProfile) -> Result<(), SandboxError> {
     const ALLOWED: &[libc::c_long] = &[
         libc::SYS_read,
         libc::SYS_write,
+        // Rust's UnixStream uses send/recv with MSG_NOSIGNAL (the sendto and
+        // recvfrom syscalls on Linux), and the helper always writes its
+        // response after the sandbox is installed.
+        libc::SYS_sendto,
+        libc::SYS_recvfrom,
         libc::SYS_close,
         libc::SYS_fstat,
         libc::SYS_newfstatat,
@@ -557,12 +562,14 @@ fn install_seccomp(profile: SeccompProfile) -> Result<(), SandboxError> {
         libc::SYS_getrandom,
         libc::SYS_socket,
         libc::SYS_socketpair,
+        libc::SYS_bind,
         libc::SYS_connect,
         libc::SYS_sendto,
         libc::SYS_sendmsg,
         libc::SYS_recvfrom,
         libc::SYS_recvmsg,
         libc::SYS_getsockopt,
+        libc::SYS_setsockopt,
         libc::SYS_getsockname,
         libc::SYS_getpeername,
         libc::SYS_shutdown,
@@ -588,6 +595,19 @@ fn install_seccomp(profile: SeccompProfile) -> Result<(), SandboxError> {
         libc::SYS_clock_getres,
         libc::SYS_arch_prctl,
         libc::SYS_prlimit64,
+        libc::SYS_madvise,
+        libc::SYS_mremap,
+        libc::SYS_getcwd,
+        libc::SYS_capget,
+        libc::SYS_getppid,
+        libc::SYS_getpgrp,
+        libc::SYS_getsid,
+        libc::SYS_getpgid,
+        libc::SYS_rt_sigpending,
+        libc::SYS_restart_syscall,
+        libc::SYS_eventfd2,
+        libc::SYS_sched_getparam,
+        libc::SYS_sched_getscheduler,
     ];
     let mut allowed: Vec<libc::c_long> = ALLOWED.to_vec();
     if profile == SeccompProfile::ServiceControl {

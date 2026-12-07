@@ -279,9 +279,11 @@ fn sandbox_check(args: &[String]) -> Result<(), String> {
             // The configured binary must be under a readable directory for
             // the dynamic loader, so add the usual library roots.
             read_paths.extend(
-                ["/usr", "/lib", "/lib64", "/etc", "/run", "/proc", "/dev"]
-                    .into_iter()
-                    .map(PathBuf::from),
+                [
+                    "/usr", "/lib", "/lib64", "/etc", "/run", "/proc", "/dev", "/sys",
+                ]
+                .into_iter()
+                .map(PathBuf::from),
             );
             sandbox::SandboxConfig::service_control(binary.clone(), read_paths)
                 .map_err(|error| error.code().to_owned())?
