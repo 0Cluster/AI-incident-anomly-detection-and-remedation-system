@@ -25,6 +25,8 @@ use serde_json::{Map, Value, json};
 use tonic::transport::Channel;
 use tonic::{Request, Status};
 
+pub mod resources;
+
 pub const MCP_PROTOCOL_VERSION: &str = "2025-06-18";
 pub const SERVER_NAME: &str = "agent-control-mcp";
 pub const SERVER_VERSION: &str = "1.0.0";
@@ -423,12 +425,32 @@ impl McpGateway {
         match method {
             "initialize" => Ok(json!({
                 "protocolVersion": MCP_PROTOCOL_VERSION,
-                "capabilities": {"tools": {}},
+                "capabilities": {"tools": {}, "resources": {}, "prompts": {}},
                 "serverInfo": {"name": SERVER_NAME, "version": SERVER_VERSION}
             })),
             "ping" => Ok(json!({})),
             "tools/list" => Ok(json!({"tools": tool_definitions()})),
             "tools/call" => self.call_tool(params).await,
+            "resources/list" => Ok(json!({"resources": resources::resource_definitions()})),
+            "resources/read" => {
+                let uri = params
+                    .get("uri")
+                    .and_then(Value::as_str)
+                    .ok_or(McpError::InvalidRequest("uri"))?;
+                resources::read_resource(uri).map_err(McpError::InvalidArguments)
+            }
+            "prompts/list" => Ok(json!({"prompts": resources::prompt_definitions()})),
+            "prompts/get" => {
+                let name = params
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .ok_or(McpError::InvalidRequest("name"))?;
+                let arguments = params
+                    .get("arguments")
+                    .cloned()
+                    .unwrap_or_else(|| json!({}));
+                resources::get_prompt(name, &arguments).map_err(McpError::InvalidArguments)
+            }
             other => Err(McpError::UnknownMethod(other.to_owned())),
         }
     }
@@ -1859,5 +1881,93 @@ mod tests {
         assert!(sink.record(&oversized).is_err());
         assert_eq!(sink.record_count(), 0);
         let _ = std::fs::remove_file(&path);
+    }
+}
+
+#[cfg(test)]
+mod resource_tests {
+    use super::*;
+
+    fn server() -> McpGateway {
+        // No connection is made: resources and prompts are local static data.
+        let channel = tonic::transport::Channel::from_static("http://127.0.0.1:1").connect_lazy();
+        McpGateway::new(
+            agent_control_api::v1::control_api_client::ControlApiClient::new(channel),
+            "ctl_test",
+            "tenant-a",
+        )
+    }
+
+    #[tokio::test]
+    async fn lists_and_reads_bounded_resources() {
+        let server = server();
+        let listed: Value = serde_json::from_str(
+            &server
+                .handle_line(r#"{"jsonrpc":"2.0","id":1,"method":"resources/list"}"#)
+                .await,
+        )
+        .expect("json");
+        assert_eq!(
+            listed["result"]["resources"]
+                .as_array()
+                .expect("array")
+                .len(),
+            2
+        );
+
+        let read: Value = serde_json::from_str(
+            &server
+                .handle_line(
+                    r#"{"jsonrpc":"2.0","id":2,"method":"resources/read","params":{"uri":"ops://resources/security-boundary"}}"#,
+                )
+                .await,
+        )
+        .expect("json");
+        assert!(
+            read["result"]["text"]
+                .as_str()
+                .expect("text")
+                .contains("never authority")
+        );
+    }
+
+    #[tokio::test]
+    async fn prompts_are_fixed_and_arguments_are_bounded() {
+        let server = server();
+        let listed: Value = serde_json::from_str(
+            &server
+                .handle_line(r#"{"jsonrpc":"2.0","id":1,"method":"prompts/list"}"#)
+                .await,
+        )
+        .expect("json");
+        assert_eq!(
+            listed["result"]["prompts"].as_array().expect("array").len(),
+            2
+        );
+
+        let got: Value = serde_json::from_str(
+            &server
+                .handle_line(
+                    r#"{"jsonrpc":"2.0","id":2,"method":"prompts/get","params":{"name":"explain_anomaly","arguments":{"incident_id":"inc-1"}}}"#,
+                )
+                .await,
+        )
+        .expect("json");
+        assert!(
+            got["result"]["messages"][0]["content"]["text"]
+                .as_str()
+                .expect("text")
+                .contains("inc-1")
+        );
+
+        let rejected: Value = serde_json::from_str(
+            &server
+                .handle_line(
+                    r#"{"jsonrpc":"2.0","id":3,"method":"prompts/get","params":{"name":"explain_anomaly","arguments":{"incident_id":"a\nb"}}}"#,
+                )
+                .await,
+        )
+        .expect("json");
+        assert!(rejected.get("error").is_some());
     }
 }

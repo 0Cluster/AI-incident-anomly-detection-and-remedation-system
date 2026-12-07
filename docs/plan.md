@@ -25,7 +25,7 @@ mode only permits plan files there. A build agent should mirror it to
 ## Verified baseline (2026-12-07, this build)
 
 ```text
-Rust    cargo fmt --check + clippy -D warnings PASS   399 tests, 0 failed
+Rust    cargo fmt --check + clippy -D warnings PASS   401 tests, 0 failed
 Java    mvn test                                      295 tests, 0 failures, 0 errors (26 opt-in skipped)
 Python  ruff check + mypy PASS                        188 passed, 5 skipped (no Qdrant/Redis/live provider)
 MySQL   V4 JDBC integration (real 8.0.40 container)   2 tests passed
@@ -306,7 +306,10 @@ tests that exist now, not documentation claims.
       remain unimplemented because the control plane has no log/trace store
 - [x] Host inspection tools (`hosts.list`, `hosts.get`) backed by
       `control.v1 ListHosts`/`GetHost`; deeper host inspection remains
-- [ ] Full MCP framing/resources/prompts; deployed MCP service
+- [x] MCP resources and prompts: two static bounded resources and two fixed
+      prompt templates with validated arguments; no file, shell, or
+      configuration channel
+- [ ] A deployed MCP service (the gateway runs as a local stdio app)
 - [ ] Calling-service authentication beyond the tenant bearer token
 - [x] Audit sink for tool invocation metadata: hash-chained JSONL with
       bounded records (tool, tenant, duration, outcome, result code only);
@@ -401,7 +404,7 @@ tests that exist now, not documentation claims.
 
 ## N. Testing and performance
 
-- [x] Unit/integration tests (Rust 399, Java 301 with 26 opt-in skipped, Python
+- [x] Unit/integration tests (Rust 401, Java 301 with 26 opt-in skipped, Python
       188 passed with 5 opt-in skipped)
 - [x] Loopback mTLS, Unix socket, MySQL, Kafka integration tests
 - [x] Replay/tamper/tenant/revocation/approval/prompt-injection cases
