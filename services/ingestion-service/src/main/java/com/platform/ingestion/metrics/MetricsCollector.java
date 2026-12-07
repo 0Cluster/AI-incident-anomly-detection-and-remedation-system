@@ -52,6 +52,7 @@ public final class MetricsCollector {
         LIMITER_UNAVAILABLE("limiter_unavailable"),
         QUEUE_FULL("queue_full"),
         STOPPING("stopping"),
+        DURABILITY_UNAVAILABLE("durability_unavailable"),
         IO_ERROR("io_error"),
         INTERNAL_ERROR("internal_error");
 

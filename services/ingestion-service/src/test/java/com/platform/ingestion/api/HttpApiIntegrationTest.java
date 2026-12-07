@@ -349,6 +349,51 @@ class HttpApiIntegrationTest {
     }
 
     @Test
+    void durableAdmissionPersistsBefore202() throws Exception {
+        List<String> persisted = new ArrayList<>();
+        runtime = new IngestionRuntime(
+                defaultConfig(10, 1),
+                new RecordingProcessor(1),
+                NoopRateLimiter.INSTANCE,
+                null,
+                null,
+                null,
+                new com.platform.ingestion.incident.InMemoryIncidentStore(),
+                event -> persisted.add(event.eventId()));
+        runtime.start();
+
+        HttpResponse<String> response = postEvents(TestEvents.validBody(), "application/json");
+
+        assertThat(response.statusCode()).isEqualTo(202);
+        assertThat(persisted).containsExactly("evt-101");
+    }
+
+    @Test
+    void durabilityFailureReturns503WithRetryAfterOneSecond() throws Exception {
+        runtime = new IngestionRuntime(
+                defaultConfig(10, 1),
+                new RecordingProcessor(1),
+                NoopRateLimiter.INSTANCE,
+                null,
+                null,
+                null,
+                new com.platform.ingestion.incident.InMemoryIncidentStore(),
+                event -> {
+                    throw new com.platform.ingestion.service.DurableAdmissionException(
+                            "event_store_unavailable", null);
+                });
+        runtime.start();
+
+        HttpResponse<String> response = postEvents(TestEvents.validBody(), "application/json");
+
+        assertProblem(response, 503, "urn:problem:ingestion:durability-unavailable");
+        assertThat(response.headers().firstValue("Retry-After").orElse("")).isEqualTo("1");
+        JsonNode metrics = requestMetrics(mapper.readTree(get("/healthz").body()));
+        assertThat(metrics.get("rejectionsByReason").get("durability_unavailable").asLong())
+                .isEqualTo(1);
+    }
+
+    @Test
     void queueFullReturns503WithRetryAfterOneSecond() throws Exception {
         BlockingProcessor processor = new BlockingProcessor(2);
         start(new IngestionConfig(0, 16, 1, 1, 64 * 1024, 32 * 1024, 32, 20, 0, 0, 5_000, false),

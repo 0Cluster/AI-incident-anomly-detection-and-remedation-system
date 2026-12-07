@@ -65,6 +65,62 @@ class EventAdmissionServiceTest {
     }
 
     @Test
+    void durableStorePersistsBeforeAcknowledgement() {
+        IngestionLifecycle lifecycle = new IngestionLifecycle();
+        BoundedEventQueue queue = new BoundedEventQueue(2);
+        java.util.List<String> persisted = new java.util.ArrayList<>();
+        EventAdmissionService admission = new EventAdmissionService(
+                lifecycle, queue, event -> persisted.add(event.eventId()));
+
+        assertThat(admission.admit(TestEvents.event("evt-1"))).isEqualTo(AdmissionResult.ACCEPTED);
+        assertThat(persisted).containsExactly("evt-1");
+        assertThat(queue.size()).isEqualTo(1);
+    }
+
+    @Test
+    void aDurabilityFailureIsReportedAndNeverAcknowledgedAsAccepted() {
+        IngestionLifecycle lifecycle = new IngestionLifecycle();
+        BoundedEventQueue queue = new BoundedEventQueue(2);
+        EventAdmissionService admission = new EventAdmissionService(
+                lifecycle, queue, event -> {
+                    throw new DurableAdmissionException("event_store_unavailable", null);
+                });
+
+        assertThat(admission.admit(TestEvents.event("evt-1")))
+                .isEqualTo(AdmissionResult.DURABILITY_UNAVAILABLE);
+        // The event was already offered, so a retry with the same id is
+        // idempotent rather than a second logical event.
+        assertThat(queue.size()).isEqualTo(1);
+    }
+
+    @Test
+    void aFullQueueDoesNotPersist() {
+        IngestionLifecycle lifecycle = new IngestionLifecycle();
+        BoundedEventQueue queue = new BoundedEventQueue(1);
+        java.util.List<String> persisted = new java.util.ArrayList<>();
+        EventAdmissionService admission = new EventAdmissionService(
+                lifecycle, queue, event -> persisted.add(event.eventId()));
+
+        assertThat(admission.admit(TestEvents.event("evt-1"))).isEqualTo(AdmissionResult.ACCEPTED);
+        assertThat(admission.admit(TestEvents.event("evt-2"))).isEqualTo(AdmissionResult.QUEUE_FULL);
+        assertThat(persisted).containsExactly("evt-1");
+    }
+
+    @Test
+    void aStoppingServiceDoesNotPersist() {
+        IngestionLifecycle lifecycle = new IngestionLifecycle();
+        BoundedEventQueue queue = new BoundedEventQueue(2);
+        java.util.List<String> persisted = new java.util.ArrayList<>();
+        EventAdmissionService admission = new EventAdmissionService(
+                lifecycle, queue, event -> persisted.add(event.eventId()));
+
+        assertThat(lifecycle.beginShutdown()).isTrue();
+        assertThat(admission.admit(TestEvents.event("evt-1"))).isEqualTo(AdmissionResult.STOPPING);
+        assertThat(persisted).isEmpty();
+        assertThat(queue.size()).isZero();
+    }
+
+    @Test
     void withAdmissionDoesNotInvokeActionWhenStopped() {
         IngestionLifecycle lifecycle = new IngestionLifecycle();
         AtomicBoolean invoked = new AtomicBoolean(false);

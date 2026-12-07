@@ -15,6 +15,7 @@ import com.platform.ingestion.persistence.IncidentCircuitBreakerSnapshot;
 import com.platform.ingestion.queue.BoundedEventQueue;
 import com.platform.ingestion.ratelimit.NoopRateLimiter;
 import com.platform.ingestion.ratelimit.RateLimiter;
+import com.platform.ingestion.service.DurableEventStore;
 import com.platform.ingestion.service.EventAdmissionService;
 import com.platform.ingestion.service.EventValidator;
 import com.platform.ingestion.worker.EventProcessor;
@@ -132,6 +133,24 @@ public final class IngestionRuntime {
             Supplier<IncidentCircuitBreakerSnapshot> incidentCircuitBreaker,
             Supplier<ConsumerMetricsSnapshot> consumerMetrics,
             IncidentStore incidentStore) {
+        this(config, processor, rateLimiter, ownedResources, incidentCircuitBreaker,
+                consumerMetrics, incidentStore, DurableEventStore.none());
+    }
+
+    /**
+     * Full wiring including durable admission. When {@code durableStore} is not
+     * {@link DurableEventStore#none()}, a 202 response means the event was
+     * persisted before acknowledgement.
+     */
+    public IngestionRuntime(
+            IngestionConfig config,
+            EventProcessor processor,
+            RateLimiter rateLimiter,
+            AutoCloseable ownedResources,
+            Supplier<IncidentCircuitBreakerSnapshot> incidentCircuitBreaker,
+            Supplier<ConsumerMetricsSnapshot> consumerMetrics,
+            IncidentStore incidentStore,
+            DurableEventStore durableStore) {
         this.config = Objects.requireNonNull(config, "config must not be null");
         Objects.requireNonNull(processor, "processor must not be null");
         this.ownedResources = ownedResources;
@@ -144,7 +163,8 @@ public final class IngestionRuntime {
         this.metrics = new MetricsCollector();
         EventValidator validator = new EventValidator(
                 mapper, config.maxPayloadBytes(), config.maxPayloadDepth());
-        EventAdmissionService admission = new EventAdmissionService(lifecycle, queue);
+        EventAdmissionService admission = new EventAdmissionService(
+                lifecycle, queue, Objects.requireNonNull(durableStore, "durableStore must not be null"));
         this.workerPool = new EventWorkerPool(
                 queue, processor, config.workerCount(), config.pollTimeoutMs(), lifecycle);
         this.httpApi = new HttpApi(mapper, lifecycle, queue, validator, admission,

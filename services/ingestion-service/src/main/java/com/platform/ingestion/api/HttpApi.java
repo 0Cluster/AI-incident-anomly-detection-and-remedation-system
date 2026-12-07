@@ -34,8 +34,10 @@ import java.util.function.Supplier;
  *
  * <p>Status contract:</p>
  * <ul>
- *   <li>202: validated event was offered to the bounded queue; it is not
- *       persisted or processed yet.</li>
+ *   <li>202: validated event was offered to the bounded queue. With durable
+ *       admission configured it was also persisted; it is not necessarily
+ *       processed yet. Without durable admission, 202 is not a durability
+ *       guarantee.</li>
  *   <li>400: malformed JSON, invalid Content-Length, or invalid timestamp
  *       syntax.</li>
  *   <li>413: body exceeded the byte ceiling, including chunked bodies.</li>
@@ -44,8 +46,8 @@ import java.util.function.Supplier;
  *   <li>429: the configured per-source Redis sliding-window quota rejected
  *       the validated event before queue admission.</li>
  *   <li>503: queue full (Retry-After: 1), limiter unavailable under the
- *       fail-closed policy (Retry-After: 1), or shutting down
- *       (Retry-After: 5).</li>
+ *       fail-closed policy (Retry-After: 1), durability could not be
+ *       confirmed (Retry-After: 1), or shutting down (Retry-After: 5).</li>
  * </ul>
  */
 public final class HttpApi {
@@ -358,6 +360,15 @@ public final class HttpApi {
                         "urn:problem:ingestion:stopping",
                         "Service Unavailable",
                         "Ingestion service is shutting down and not accepting new events.",
+                        null);
+            }
+            case DURABILITY_UNAVAILABLE -> {
+                recordRejection(requestState, RejectionReason.DURABILITY_UNAVAILABLE);
+                exchange.getResponseHeaders().set("Retry-After", "1");
+                sendProblem(exchange, STATUS_SERVICE_UNAVAILABLE,
+                        "urn:problem:ingestion:durability-unavailable",
+                        "Service Unavailable",
+                        "Event durability could not be confirmed; retry with the same event id.",
                         null);
             }
         }

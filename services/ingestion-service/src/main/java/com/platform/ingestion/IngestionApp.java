@@ -84,7 +84,8 @@ public final class IngestionApp {
                 resources.consumerMetricsSupplier(),
                 resources.database() == null
                         ? new InMemoryIncidentStore()
-                        : new JdbcIncidentStore(resources.database().dataSource()));
+                        : new JdbcIncidentStore(resources.database().dataSource()),
+                resources.durableEventStore());
         try {
             runtime.start();
             runtime.await();

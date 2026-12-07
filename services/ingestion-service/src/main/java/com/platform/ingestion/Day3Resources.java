@@ -18,7 +18,9 @@ import com.platform.ingestion.kafka.KafkaEventProcessor;
 import com.platform.ingestion.kafka.KafkaProducerWrapper;
 import com.platform.ingestion.persistence.Database;
 import com.platform.ingestion.persistence.IncidentCircuitBreakerSnapshot;
+import com.platform.ingestion.persistence.JdbcDurableEventStore;
 import com.platform.ingestion.persistence.JdbcEventProcessor;
+import com.platform.ingestion.service.DurableEventStore;
 import com.platform.ingestion.ratelimit.NoopRateLimiter;
 import com.platform.ingestion.ratelimit.RateLimiter;
 import com.platform.ingestion.ratelimit.RedisSlidingWindowRateLimiter;
@@ -231,6 +233,17 @@ public final class Day3Resources implements AutoCloseable {
 
     public Database database() {
         return database;
+    }
+
+    /**
+     * Durable admission when persistence is configured. A 202 response then
+     * means the event was written to MySQL before acknowledgement; otherwise
+     * 202 is only queue admission.
+     */
+    public DurableEventStore durableEventStore() {
+        return database == null
+                ? DurableEventStore.none()
+                : new JdbcDurableEventStore(database.events());
     }
 
     public RateLimiter rateLimiter() {
