@@ -50,7 +50,7 @@ and Trino were last verified in earlier increments, not in the service increment
 | 1 Key custody | [x] local | `agent-keycustody` (file/memory/mock-PKCS#11), custody-backed `GrantIssuer` |
 | 2 Certificate lifecycle | [~] local | client CRL cache, renewal scheduler, ACME and EST clients, OCSP client with local responder fixture, `GetRevocationList` RPC, HTTPS CRL fetcher, CRL-enforcing rustls verifier, and a bounded CRL distribution endpoint; a live CA/EST server and live certificate installation remain |
 | 3 Service data plane | [~] local | full Rust data plane, bounded Prometheus exposition, MySQL V4 metadata, metadata REST routes and retention, Rust MCP stdio bridge, Python AI bridge, and a live two-service acceptance fixture (container + user unit: discovery, metrics, health transitions, restart detection); incident/AI/diagnostic steps remain fixture-backed |
-| 4 Flink job | [~] local | `ServiceAnomalyJob` + Kafka source/sink schemas + keyed state/cooldown + detector-state refactor + Java anomaly-to-incident consumer with DLQ; the agent metric producer and runtime rule table remain |
+| 4 Flink job | [~] local | `ServiceAnomalyJob` + Kafka source/sink schemas + keyed state/cooldown + detector-state refactor + Java anomaly-to-incident consumer with DLQ + durable detector rule loading; the agent metric producer remains |
 | 5 OTel/Langfuse | [~] local | Python OTLP/HTTP + Langfuse adapters; Java OTLP exporter + traceparent; Rust OTLP exporter + W3C context; bounded Prometheus/OTel/Grafana Compose profiles (YAML-validated, not run here) |
 | 6 OIDC/JWT | [~] local | Rust `agent-authn` + `OidcAuth`; Java `OidcAuthenticator`; browser login with PKCE, bounded sessions, and CSRF; loopback JWKS issuer fixture exercised by both verifiers for real HTTP fetch, rotation, and fail-closed revocation, plus exact role checks; a production IdP and refresh/revocation remain |
 | 7 Real helper | [x] local | `ops-helper` binary with peer UID check, grant verification, bounded `/proc` backend, hash-chained audit, and a real Landlock+seccomp+capability-drop sandbox verified unprivileged (ABI 10); one narrow mutating `service.restart` with an exact unit allowlist, direct `systemctl` execution, bounded timeout, unknown-outcome handling, post-execution active-state verification, and node-agent-to-helper forwarding over the Unix socket; installed as a socket-activated root systemd service on a KVM guest (Landlock ABI 11) and verified there: allowlisted restart changed the unit's `MainPID`, non-allowlisted denial, read-only diagnostics, `verified` result, audit chain; cross-UID rejection and install scripts remain |
@@ -111,9 +111,13 @@ tests that exist now, not documentation claims.
 - [x] Anomaly-to-incident consumer in Java: bounded parsing/identity checks,
       deterministic incident identity, idempotent MySQL creation, lifecycle
       events, bounded retry, DLQ, and explicit commits
-- [ ] Metric producer from the agent to `services.metrics.v1`; correlation,
-      trend/seasonality, and a runtime rule table
-- [ ] Runtime-configurable rules with a durable rule table
+- [ ] Metric producer from the agent to `services.metrics.v1`; correlation and
+      trend/seasonality
+- [x] Runtime-configurable detector rules from a durable rule table: the V4
+      `service_detector_configs` row is resolved to the highest valid version,
+      every numeric field is validated against the detector's own bounds, an
+      invalid newer version never blocks a valid older one, and the snapshot is
+      loaded once at job start with fail-safe fallback to environment defaults
 - [x] Dedup scope documented (`docs/detection-dedup.md`) with a labelled
       evaluation dataset and a regression test reporting precision/recall
 - [ ] High-cardinality label policy and retention (dedup scope is documented;
@@ -385,7 +389,7 @@ tests that exist now, not documentation claims.
 
 ## N. Testing and performance
 
-- [x] Unit/integration tests (Rust 392, Java 295 with 26 opt-in skipped, Python
+- [x] Unit/integration tests (Rust 392, Java 299 with 26 opt-in skipped, Python
       188 passed with 5 opt-in skipped)
 - [x] Loopback mTLS, Unix socket, MySQL, Kafka integration tests
 - [x] Replay/tamper/tenant/revocation/approval/prompt-injection cases
@@ -430,8 +434,8 @@ tests that exist now, not documentation claims.
 - [x] **D. Health:** TCP, HTTP, HTTPS, DNS, MySQL greeting, Redis PING,
       timeout/interval, failure/recovery thresholds, and periodic reporting
 - [~] **E. Flink engine:** EWMA + median/MAD detector plus a keyed Flink job
-      and Kafka anomaly sink; baseline/trend/seasonality/correlation, durable
-      incident wiring, and runtime rules remain
+      and Kafka anomaly sink; durable incident wiring and loaded rules are in
+      place; baseline/trend/seasonality/correlation remain
 - [ ] **F. Time-series storage:** only a bounded in-memory Prometheus exposition view; no replaceable backend or external backend integration
 - [~] **G. AI:** untrusted `ServiceEvidencePort`, a live stdio MCP client
       bridge, a Java-to-AI boundary, and a durable investigation store exist;
@@ -528,8 +532,8 @@ reordered only where the dependency column allows it.
   bounded retry, DLQ handoff, and explicit offset commits.
 - Remaining: Kafka producer from the Rust agent to `services.metrics.v1`
   (the agent currently reports metrics over gRPC to the control store only),
-  runtime-persisted rules, cross-metric correlation, trend/seasonality, and
-  Flink restart-from-checkpoint tests.
+  cross-metric correlation, trend/seasonality, and Flink
+  restart-from-checkpoint tests.
 
 ## Batch 5 — OTel and Langfuse exporters (§6)
 

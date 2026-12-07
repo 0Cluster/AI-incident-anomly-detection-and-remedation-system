@@ -43,12 +43,51 @@ public final class ServiceAnomalyJob {
 
     public static void main(String[] args) throws Exception {
         ServiceAnomalyConfig config = ServiceAnomalyConfig.fromEnvironment();
+        config = loadDurableRules(config);
         StreamExecutionEnvironment env = StreamExecutionEnvironment.getExecutionEnvironment();
         configure(env, config, env.fromSource(
                 kafkaSource(config),
                 WatermarkStrategy.noWatermarks(),
                 "services.metrics.v1 source"));
         env.execute("service-anomaly-detection");
+    }
+
+    /**
+     * Optionally load the detector snapshot from the durable rule table. The
+     * database URL, tenant and detector id are explicit; a missing or invalid
+     * rule keeps the bounded environment defaults. No connection is opened
+     * unless {@code DETECTION_RULE_DB_URL} is configured.
+     */
+    static ServiceAnomalyConfig loadDurableRules(ServiceAnomalyConfig config) {
+        String url = System.getenv("DETECTION_RULE_DB_URL");
+        String tenant = System.getenv("DETECTION_RULE_TENANT_ID");
+        String detector = System.getenv("DETECTION_RULE_DETECTOR_ID");
+        if (url == null || url.isBlank() || tenant == null || tenant.isBlank()
+                || detector == null || detector.isBlank()) {
+            return config;
+        }
+        var properties = new java.util.Properties();
+        properties.setProperty("user", System.getenv().getOrDefault("DETECTION_RULE_DB_USER", ""));
+        properties.setProperty("password",
+                System.getenv().getOrDefault("DETECTION_RULE_DB_PASSWORD", ""));
+        properties.setProperty("connectTimeout", "3000");
+        try (java.sql.Connection connection = java.sql.DriverManager.getConnection(
+                url.trim(), properties)) {
+            var rows = com.platform.detection.rules.DetectionRuleStore.load(
+                    connection, tenant.trim(), detector.trim());
+            var rules = com.platform.detection.rules.DetectionRuleStore.resolve(
+                    tenant.trim(), detector.trim(), rows, config.maxSeries());
+            if (rules != null) {
+                LOG.info("loaded durable detector rules: tenant={} detector={} version={}",
+                        tenant, detector, rules.version());
+                return config.withRules(rules);
+            }
+            LOG.warn("no valid durable detector rules; using environment defaults");
+        } catch (Exception error) {
+            LOG.warn("durable rule load failed; using environment defaults: {}",
+                    error.toString());
+        }
+        return config;
     }
 
     public static KafkaSource<ServiceMetric> kafkaSource(ServiceAnomalyConfig config) {

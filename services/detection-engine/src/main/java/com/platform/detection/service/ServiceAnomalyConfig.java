@@ -46,6 +46,17 @@ public record ServiceAnomalyConfig(
                 windowSize, ewmaAlpha, madThreshold, minSamples, maxSeries);
     }
 
+    /** Apply a durable rule snapshot, keeping the transport and Kafka settings. */
+    public ServiceAnomalyConfig withRules(
+            com.platform.detection.rules.RuntimeRuleSet rules) {
+        java.util.Objects.requireNonNull(rules, "rules");
+        return new ServiceAnomalyConfig(
+                kafkaBootstrapServers, sourceTopic, sinkTopic, consumerGroupId,
+                sourceParallelism, maxEventBytes, checkpointStorage,
+                checkpointIntervalMs, rules.windowSize(), rules.ewmaAlpha(),
+                rules.madThreshold(), rules.minSamples(), maxSeries, rules.cooldownMs());
+    }
+
     public static ServiceAnomalyConfig fromEnvironment() {
         return new ServiceAnomalyConfig(
                 env("KAFKA_BOOTSTRAP_SERVERS", "localhost:9092"),
