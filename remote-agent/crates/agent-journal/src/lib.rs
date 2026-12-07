@@ -1244,7 +1244,9 @@ mod tests {
         for _ in 0..5_000 {
             now += 1 + rng.below(10);
             let outcome = match rng.below(8) {
-                0 => journal.mark_running("job-1", now).map(|_| JobState::Running),
+                0 => journal
+                    .mark_running("job-1", now)
+                    .map(|_| JobState::Running),
                 1 => journal
                     .mark_succeeded("job-1", now)
                     .map(|_| JobState::Succeeded),
@@ -1260,12 +1262,7 @@ mod tests {
                     .resolve_unknown("job-1", JobState::Succeeded, None, now)
                     .map(|_| JobState::Succeeded),
                 _ => journal
-                    .resolve_unknown(
-                        "job-1",
-                        JobState::Failed,
-                        Some("manual".to_owned()),
-                        now,
-                    )
+                    .resolve_unknown("job-1", JobState::Failed, Some("manual".to_owned()), now)
                     .map(|_| JobState::Failed),
             };
             match outcome {
@@ -1300,9 +1297,7 @@ mod tests {
         let content = std::fs::read_to_string(&path).expect("read");
         assert!(content.lines().count() <= MAX_ENTRIES);
         assert!(
-            content
-                .lines()
-                .all(|line| line.len() <= MAX_LINE_BYTES),
+            content.lines().all(|line| line.len() <= MAX_LINE_BYTES),
             "a journal entry exceeded the line bound"
         );
     }
@@ -1317,9 +1312,7 @@ mod tests {
             let id = format!("job-{index}");
             journal.assign(intent(&id), 1_000 + index).expect("assign");
             if rng.below(2) == 0 {
-                journal
-                    .mark_running(&id, 2_000 + index)
-                    .expect("running");
+                journal.mark_running(&id, 2_000 + index).expect("running");
             }
         }
         let running_before = journal

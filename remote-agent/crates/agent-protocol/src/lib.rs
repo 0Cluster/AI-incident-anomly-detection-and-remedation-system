@@ -205,10 +205,9 @@ pub fn validate_unit_name(unit: &str) -> Result<(), OperationError> {
         || unit.chars().count() > MAX_UNIT_CHARS
         || unit.starts_with('-')
         || unit.contains("..")
-        || !unit
-            .chars()
-            .all(|character| character.is_ascii_alphanumeric()
-                || matches!(character, '@' | '.' | '_' | '-' | ':'))
+        || !unit.chars().all(|character| {
+            character.is_ascii_alphanumeric() || matches!(character, '@' | '.' | '_' | '-' | ':')
+        })
     {
         return Err(OperationError::new(
             ErrorCode::InvalidArguments,

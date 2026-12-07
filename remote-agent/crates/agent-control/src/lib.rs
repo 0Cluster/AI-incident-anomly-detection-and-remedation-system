@@ -5574,8 +5574,7 @@ mod tests {
                         Err(ControlError::LeaseConflict(_)) => {
                             assert!(
                                 active.as_ref().is_some_and(|current| {
-                                    current.holder_id != holder
-                                        && now < current.expires_at_unix_ms
+                                    current.holder_id != holder && now < current.expires_at_unix_ms
                                 }),
                                 "a conflict was reported without an active other owner"
                             );

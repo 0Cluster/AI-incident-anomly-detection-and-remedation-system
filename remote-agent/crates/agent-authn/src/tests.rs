@@ -604,7 +604,10 @@ fn local_jwks_issuer_serves_rotation_and_roles_are_enforced() {
         principal.require_role("admin").unwrap_err(),
         AuthError::InsufficientRole
     );
-    assert_eq!(principal.require_role("admin").unwrap_err().code(), "role_required");
+    assert_eq!(
+        principal.require_role("admin").unwrap_err().code(),
+        "role_required"
+    );
 
     // Rotate the issuer document and force a refresh with an unknown kid.
     issuer.rotate(es256_jwks(&[("second", &second.public)]));
@@ -620,9 +623,7 @@ fn local_jwks_issuer_serves_rotation_and_roles_are_enforced() {
     clock.set(1_700_000_020);
     let old = es256_token(&first.pair, "first", claims(1_700_000_020));
     assert_eq!(
-        verifier
-            .authenticate(bearer(&old).as_deref())
-            .unwrap_err(),
+        verifier.authenticate(bearer(&old).as_deref()).unwrap_err(),
         AuthError::UnknownKey
     );
 }
