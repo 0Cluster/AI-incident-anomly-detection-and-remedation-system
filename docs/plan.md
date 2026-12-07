@@ -48,8 +48,8 @@ and Trino were last verified in earlier increments, not in the service increment
 | 3 Service data plane | [~] local | full Rust data plane, bounded Prometheus exposition, MySQL V4 metadata, metadata REST routes and retention, Rust MCP stdio bridge, Python AI bridge, and a live two-service acceptance fixture (container + user unit: discovery, metrics, health transitions, restart detection); incident/AI/diagnostic steps remain fixture-backed |
 | 4 Flink job | [~] local | `ServiceAnomalyJob` + Kafka source/sink schemas + keyed state/cooldown + detector-state refactor + Java anomaly-to-incident consumer with DLQ; the agent metric producer and runtime rule table remain |
 | 5 OTel/Langfuse | [~] local | Python OTLP/HTTP + Langfuse adapters; Java OTLP exporter + traceparent; Rust OTLP exporter + W3C context; bounded Prometheus/OTel/Grafana Compose profiles (YAML-validated, not run here) |
-| 6 OIDC/JWT | [~] local | Rust `agent-authn` + `OidcAuth`; Java `OidcAuthenticator`; browser login with PKCE, bounded sessions, and CSRF; a production IdP and refresh/revocation remain |
-| 7 Real helper | [~] local | `ops-helper` binary with peer UID check, grant verification, bounded `/proc` backend, hash-chained audit, and a real Landlock+seccomp+capability-drop sandbox verified unprivileged (ABI 10); host-root installation and root-level verification remain |
+| 6 OIDC/JWT | [~] local | Rust `agent-authn` + `OidcAuth`; Java `OidcAuthenticator`; browser login with PKCE, bounded sessions, and CSRF; loopback JWKS issuer fixture exercised by both verifiers for real HTTP fetch, rotation, and fail-closed revocation, plus exact role checks; a production IdP and refresh/revocation remain |
+| 7 Real helper | [~] local | `ops-helper` binary with peer UID check, grant verification, bounded `/proc` backend, hash-chained audit, and a real Landlock+seccomp+capability-drop sandbox verified unprivileged (ABI 10); one narrow mutating `service.restart` with an exact unit allowlist, direct `systemctl` execution, bounded timeout, unknown-outcome handling, and post-execution active-state verification; host-root installation and root-level verification remain |
 | 8 Fleet harness | [~] local | `agent-fleet-tests`: 3 in-process agents with separate identities/enrollments/channels, denied-enrollment isolation, aborted-agent unknown-outcome reconciliation, no blind retry; frame-level fault proxy and control-plane restart remain |
 | 9 Frontend | [~] local | allowlisted console with jobs/approvals/audit/operations plus OIDC login, bounded sessions, and CSRF-aware mutations; richer read APIs remain |
 | 10 Acceptance/docs | [~] local | `docs/ACCEPTANCE.md` records executed suites and the external split; multi-VPS, hosted providers, HSM, and host-root helper proof remain external |
@@ -229,11 +229,13 @@ tests that exist now, not documentation claims.
       (`agent-certlifecycle::est`) with a bounded PKCS#7 certificates-only
       parser, tested against local stubs; a live CA/EST server and production
       CA remain
-- [~] OIDC/JWT bearer verification in the Rust control API (`agent-authn`) and
+- [x] OIDC/JWT bearer verification in the Rust control API (`agent-authn`) and
       Java operations facade: RS256/ES256, bounded JWKS cache with
       TTL/rotation/stale-while-error, issuer/audience/exp/nbf validation;
-      browser sessions with PKCE and CSRF are implemented, while a reusable
-      local issuer fixture and a production identity provider remain
+      browser sessions with PKCE and CSRF; a loopback JWKS issuer fixture
+      exercises real HTTP fetch and rotation, and principals expose exact
+      fail-closed role checks. A production identity provider and
+      refresh/revocation remain external
 - [ ] Production identity provider and token rotation/revocation
 
 ## H. Policy, approval, and execution authorization
@@ -329,8 +331,11 @@ tests that exist now, not documentation claims.
 - [x] Redaction in execution core, MCP, workflow traces, telemetry, helper audit
 - [x] Threat model document
 - [x] systemd unit templates for agent/helper/socket (syntax-checked)
-- [~] Real helper implemented and sandbox-tested unprivileged; host-root
-      privilege separation is not verified in this environment
+- [~] Real helper implemented and sandbox-tested unprivileged, including one
+      narrow allowlisted `service.restart` with direct binary execution,
+      bounded timeout, unknown-outcome handling, and post-execution
+      verification; host-root privilege separation is not verified in this
+      environment
 - [!] Runtime verification of every systemd sandbox setting
 - [x] seccomp/Landlock profile for the helper (applied and tested
       unprivileged; host-root verification remains external)
@@ -361,7 +366,8 @@ tests that exist now, not documentation claims.
 
 ## N. Testing and performance
 
-- [x] Unit/integration tests (Rust 359, Java 281, Python 188)
+- [x] Unit/integration tests (Rust 374, Java 287 with 26 opt-in skipped, Python
+      188 passed with 5 opt-in skipped)
 - [x] Loopback mTLS, Unix socket, MySQL, Kafka integration tests
 - [x] Replay/tamper/tenant/revocation/approval/prompt-injection cases
 - [x] Idle and one-shot resource measurements
@@ -372,7 +378,11 @@ tests that exist now, not documentation claims.
       (agent on the guest, control plane on the host; job dispatched and
       recorded `Succeeded`). Multi-VPS/network-partition validation is not
       possible in this environment, and per-process network measurement remains
-- [ ] Property-based tests for protocol/journal state machines
+- [x] Property-based tests for the journal and control-plane state machines and
+      leases using a deterministic xorshift generator (no new dependency):
+      random operation sequences never escape the transition rules, rejected
+      operations do not mutate state, state survives reopen, and leases keep a
+      single active owner with a monotonically advancing epoch
 - [ ] RAG quality beyond the deterministic gate
 
 ## O. Additional requirement: service observability and anomaly detection
@@ -508,9 +518,10 @@ sessions and CSRF.
 
 - Implemented: RS256/ES256 verification with bounded JWKS cache, TTL/rotation,
   stale-while-error and fail-closed policies, issuer/audience/exp/nbf checks,
-  Java browser login with PKCE, bounded sessions, and CSRF.
-- Remaining: reusable local OIDC/JWKS issuer fixture, scope/role enforcement
-  tests, production IdP, token rotation/revocation, and calling-service
+  Java browser login with PKCE, bounded sessions, and CSRF; a loopback JWKS
+  issuer fixture drives real HTTP fetch, key rotation, and fail-closed
+  revocation in both Rust and Java; exact role checks fail closed.
+- Remaining: production IdP, token rotation/revocation, and calling-service
   identity/tenant delegation for MCP.
 
 ## Batch 7 — Real privileged helper and sandbox (§2)
@@ -520,12 +531,16 @@ duplicate binary.
 
 - Implemented: socket-activated/explicit-bind helper with `SO_PEERCRED` peer
   UID check, independent grant verification, hash-chained audit, and an
-  unprivileged-verified Landlock + seccomp + capability-drop sandbox.
-- Remaining: one narrow mutating `service.restart` operation with exact unit
-  allowlist and post-execution verification; root installation in the KVM
-  guest; real socket ownership/permission and cross-UID verification; runtime
-  systemd sandbox-setting verification; install/upgrade/rollback/uninstall
-  scripts.
+  unprivileged-verified Landlock + seccomp + capability-drop sandbox. The
+  narrow mutating `service.restart` accepts exactly one bounded unit argument,
+  enforces an exact allowlist fixed at start (absent/empty denies all), runs
+  the configured `systemctl` binary directly without a shell under a separate
+  sandbox profile, reports a timeout as unknown outcome, and verifies the unit
+  is active afterwards.
+- Remaining: node-agent-to-helper forwarding over the Unix socket; root
+  installation in the KVM guest; real socket ownership/permission and
+  cross-UID verification; runtime systemd sandbox-setting verification;
+  install/upgrade/rollback/uninstall scripts.
 
 ## Batch 8 — Fleet and fault-injection harness (§7)
 
@@ -537,8 +552,8 @@ foundation.
   single-KVM split topology via `ops-control`.
 - Remaining: frame loss/duplication/reordering/delay proxy, agent and control-
   plane restarts, lost acknowledgements, revocation during execution, lost
-  results, network partition, property-based journal tests, and multi-VPS
-  validation (external).
+  results, network partition, and multi-VPS validation (external). Property-
+  based journal/control-plane state-machine tests are implemented.
 
 ## Batch 9 — Operator frontend and Java read APIs (§9)
 

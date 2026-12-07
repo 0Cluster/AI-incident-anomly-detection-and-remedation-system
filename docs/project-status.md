@@ -37,39 +37,44 @@ Observed:
 ```text
 cargo fmt --check: PASS
 cargo clippy -D warnings: PASS
-cargo test --workspace: 256 passed, 0 failed
+cargo test --workspace: 374 passed, 0 failed
 ```
 
-Test groups:
+Test groups (unit tests unless noted):
 
 ```text
-authorization 17
+authn 12
+authorization 20
+certlifecycle 18
 config 7
-contracts 7
-control 29
-control-api 9
+contracts 10
+control 39
+control-api 12
 control-plane 7
 core 10
 diagnostics 8
 dispatch 2
 enrollment 10
+fleet-tests 4 (integration)
 gate 14
-helper 10
-journal 15
-mcp 5
-observability 7
+helper 23 (+1 socket integration)
+journal 17
+keycustody 10
+mcp 9
+metrics 5
+observability 13
 outbox 4
-pki 7
+pki 19
+playbook 5
 policy 6
-protocol 4
+protocol 5
 redaction 10
+runner 1
+services 17
 session 20
 transport 18
-CLI 10
+CLI 12
 ops-console 3
-playbook 5
-runner 1
-services 9
 ```
 
 ### Control Plane
@@ -333,6 +338,20 @@ writes, outside reads, `execve`, socket creation, and `fork` are denied
 (Landlock ABI 10). That is not proof of host-root privilege separation, which
 still requires a real installation.
 
+The helper also implements one narrow mutating operation, `service.restart`.
+The unprivileged agent runtime still rejects it. The helper accepts exactly one
+bounded `unit` argument, requires the unit to be in an exact allowlist fixed at
+start (an absent or empty allowlist denies every restart), and executes the
+configured `systemctl` binary directly with a bounded timeout and no shell. A
+timeout is reported as an unknown outcome, never a clean failure or success.
+After a successful restart the helper re-reads `systemctl is-active` and
+requires `active`. This operation uses a separate sandbox profile that allows
+execute on the configured binary while retaining `no_new_privs`, dropped
+capabilities, and Landlock filesystem confinement. Tests cover argument and
+allowlist rejection, failure versus unknown outcome, a real fixed-binary
+execution with timeout, and verification through a fake `systemctl`. Forwarding
+from the node agent to the helper over the Unix socket is not wired yet.
+
 #### Fleet harness
 
 `agent-fleet-tests` runs several real `AgentRunner` tasks against one
@@ -340,8 +359,12 @@ in-process control plane with separate identities, enrollments, nonces, and
 channels. Covered faults: one agent with a tampered enrollment is denied while
 the others complete; an agent aborted mid-operation leaves its job
 `dispatched`, which is then reconciled as `unknown_outcome` and never blindly
-re-sent. Frame-level fault proxying, network partitions, control-plane
-restarts, and soak/load runs are not implemented.
+re-sent. Property-based tests drive the journal and control-plane state machines
+with a deterministic xorshift generator: random operation sequences never escape
+the transition rules, rejected operations do not mutate state, state survives
+reopen, and leases keep one active owner with a monotonically advancing epoch.
+Frame-level fault proxying, network partitions, control-plane restarts, and
+soak/load runs are not implemented.
 
 #### Java trace export
 
@@ -682,7 +705,11 @@ config secrets are redacted from `Debug`. The hashed static-token `ApiAuth`
 remains available. The Java operations facade has an equivalent `OidcAuthenticator`
 (RS256/ES256, bounded JWKS cache, fail-closed default) and derives tenant and
 operator identity from verified claims when `OPS_OIDC_ISSUER` is configured;
-otherwise its header test seam remains. Browser sessions add an OIDC
+otherwise its header test seam remains. Both verifiers are exercised against an
+in-process loopback JWKS issuer that serves a real HTTP document, rotates keys,
+and then withholds the old key so a stale token fails closed. Principals expose
+exact role checks (`hasRole`, `hasAnyRole`, `requireRole`) that fail closed;
+authorization remains a separate policy decision. Browser sessions add an OIDC
 authorization-code login with PKCE, single-use bounded login states, bounded
 in-memory sessions with absolute and idle expiry, and double-submit CSRF tokens
 required for mutations. A production identity provider, refresh tokens, and

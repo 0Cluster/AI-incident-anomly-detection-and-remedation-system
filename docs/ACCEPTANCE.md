@@ -48,14 +48,17 @@ Live dependency runs (rootless Podman, containers removed afterwards):
 
 | Check | Result |
 |-------|--------|
-| Rust workspace tests | 341 passed, 0 failed |
+| Rust workspace tests | 374 passed, 0 failed |
 | Rust clippy (`-D warnings`) | clean |
-| Java suite (`mvn test`) | 261 tests, 0 failures, 0 errors, 25 opt-in skipped |
-| Python suite | 184 passed, 5 skipped (Qdrant/Redis absent in the default run) |
+| Java suite (`mvn test`) | 287 tests, 0 failures, 0 errors, 26 opt-in skipped |
+| Python suite | 188 passed, 5 skipped (Qdrant/Redis absent in the default run) |
 | Python integration suite with live Qdrant + Redis | 4 passed, 1 skipped (live provider) |
 | Ruff and mypy | clean |
 | MySQL V4 repository integration | 2 passed against MySQL 8.0.40 (rootless Podman) |
 | `ops-helper sandbox-check` | allowed read and `/proc` read succeed; write, outside read, exec, socket, and fork denied (Landlock ABI 10) |
+| `service.restart` helper unit tests | exact allowlist and argument rejection, failure vs unknown outcome, real fixed-binary execution with timeout, and `is-active` verification through a fake `systemctl` |
+| Local OIDC issuer fixture | Rust and Java verifiers fetch a loopback JWKS document, rotate keys, fail closed on an unknown old key, and enforce exact roles |
+| Property-based state machines | 4,000 random job operations and 2,000 random lease operations per run, deterministic seed, state survives reopen |
 
 ## Service-discovery acceptance fixture
 
