@@ -36,7 +36,7 @@ from ai_analyst.service import AnalysisService
 from ai_analyst.service_evidence import build_service_mcp, fetch_service_evidence
 from ai_analyst.sse import SSE_HEADERS
 from ai_analyst.telemetry import Metrics, configure_logging
-from ai_analyst.tracing import LocalExporter, WorkflowTracer
+from ai_analyst.tracing import LocalExporter, TraceContext, WorkflowTracer
 
 logger = logging.getLogger(__name__)
 
@@ -170,10 +170,14 @@ def create_app(
                     extra={"event": "service_evidence_unavailable"},
                 )
                 service_evidence = None
+        # Continue the caller's trace when a valid W3C traceparent is present.
+        # Invalid or absent context starts a new local trace (never fails the
+        # request, because trace propagation is diagnostic, not authorization).
+        root = TraceContext.parse(request.headers.get("traceparent"))
         result = run_investigation(
             auth,
             body,
-            tracer=WorkflowTracer(exporter),
+            tracer=WorkflowTracer(exporter, root),
             service_evidence=service_evidence,
         )
         store.put(auth.tenant_id, body.incident_id, fingerprint, result)

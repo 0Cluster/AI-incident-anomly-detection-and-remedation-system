@@ -11,8 +11,8 @@ per-item state is tracked in [plan.md](plan.md).
 |-------|--------|
 | Rust workspace (`cargo test --workspace`) | 402 passed, 0 failed |
 | Rust `cargo fmt --check` / `clippy -D warnings` | clean |
-| Java (`mvn test`) | 301 tests, 0 failures, 0 errors, 26 opt-in skipped |
-| Python (`pytest -q`, default env) | 188 passed, 5 skipped (Qdrant/Redis/live provider absent) |
+| Java (`mvn test`) | 302 tests, 0 failures, 0 errors, 26 opt-in skipped |
+| Python (`pytest -q`, default env) | 190 passed, 5 skipped (Qdrant/Redis/live provider absent) |
 | `ops-helper sandbox-check` (read-only) | allowed reads succeed; write, outside read, exec, socket, fork denied (Landlock ABI 10) |
 | `ops-helper sandbox-check --profile service-control` | fixed binary runs; another binary, writes, and TCP connect denied; seccomp + capability drop + Landlock active |
 | KVM guest root helper | socket-activated root service; 3 consecutive live runs passed: allowlisted restart (MainPID changed), allowlist denial, read-only diagnostics, `verified`, audit chain (Landlock ABI 11) |

@@ -50,8 +50,8 @@ Live dependency runs (rootless Podman, containers removed afterwards):
 |-------|--------|
 | Rust workspace tests | 402 passed, 0 failed |
 | Rust clippy (`-D warnings`) | clean |
-| Java suite (`mvn test`) | 301 tests, 0 failures, 0 errors, 26 opt-in skipped |
-| Python suite | 188 passed, 5 skipped (Qdrant/Redis absent in the default run) |
+| Java suite (`mvn test`) | 302 tests, 0 failures, 0 errors, 26 opt-in skipped |
+| Python suite | 190 passed, 5 skipped (Qdrant/Redis absent in the default run) |
 | Python integration suite with live Qdrant + Redis | 4 passed, 1 skipped (live provider) |
 | Ruff and mypy | clean |
 | MySQL V4 repository integration | 2 passed against MySQL 8.0.40 (rootless Podman) |

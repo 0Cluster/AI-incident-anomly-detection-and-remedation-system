@@ -141,10 +141,12 @@ public final class OpsHttpApi {
                 exchange.getRequestURI().getPath(), exchange.getRequestMethod());
         long startedNanos = System.nanoTime();
         metrics.begin();
+        TraceContext inbound = TraceContext.parse(
+                exchange.getRequestHeaders().getFirst("traceparent"));
         Tracing.Span span = tracing == null
                 ? null
                 : tracing.start(
-                        TraceContext.parse(exchange.getRequestHeaders().getFirst("traceparent")),
+                        inbound,
                         "HTTP " + exchange.getRequestMethod(),
                         Map.of("http.method", exchange.getRequestMethod()));
         if (span != null) {
@@ -272,7 +274,14 @@ public final class OpsHttpApi {
                     java.time.Instant now = java.time.Instant.now();
                     InvestigationClient.Result result;
                     try {
-                        result = investigations.investigate(tenant, incidentId, summary, evidence);
+                        result = investigations.investigate(
+                                tenant,
+                                incidentId,
+                                summary,
+                                evidence,
+                                span != null
+                                        ? span.context().traceparent()
+                                        : inbound == null ? null : inbound.traceparent());
                     } catch (InvestigationClient.InvestigationException error) {
                         service.recordInvestigation(new Model.InvestigationRecord(
                                 tenant, incidentId, "FAILED", "unavailable",

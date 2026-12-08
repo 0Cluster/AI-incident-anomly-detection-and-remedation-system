@@ -5,8 +5,8 @@ problems, investigates them with evidence-backed AI, and can carry out
 approved, narrowly scoped remediation through secure remote agents.
 
 > **Status baseline:** 7 December 2026, verified against this repository.
-> Test counts come from the latest full local runs: Rust 402 passed, Java 301
-> tests with 0 failures (26 opt-in skipped), Python 188 passed with 5 skipped.
+> Test counts come from the latest full local runs: Rust 402 passed, Java 302
+> tests with 0 failures (26 opt-in skipped), Python 190 passed with 5 skipped.
 > The previous long-form README is preserved as
 > [docs/legacy-readme.md](docs/legacy-readme.md); the current plan and status are
 > [docs/plan.md](docs/plan.md) and [docs/project-status.md](docs/project-status.md).
@@ -486,6 +486,9 @@ must not become Prometheus labels.
 - Runtime detector rules loaded from the durable MySQL rule table at job start.
 - Per-job attempt history with exact result hashes and idempotent
   acknowledgements.
+- End-to-end W3C trace propagation from the Java operations facade into the
+  Python investigation workflow, with the caller's tenant ID checked against
+  the AI service's configured tenant before findings are persisted.
 - MCP resources and prompts (static, bounded), and a Prometheus label allowlist
   that rejects high-cardinality identifiers.
 - Deterministic frame-level fault proxy in the fleet harness (dropped,

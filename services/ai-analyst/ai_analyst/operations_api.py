@@ -272,6 +272,7 @@ def run_investigation(
         tracer=tracer,
     )
     result = engine.run(context, evidence)
+    trace_context = tracer.root if tracer is not None else None
     return {
         "incident_id": result.incident_id,
         "tenant_id": auth.tenant_id,
@@ -281,6 +282,10 @@ def run_investigation(
         "hypotheses": [hypothesis.model_dump(mode="json") for hypothesis in result.hypotheses],
         "verification": [item.model_dump(mode="json") for item in result.verification_evidence],
         "trace": [event.model_dump(mode="json") for event in result.trace],
+        # The caller's W3C context is reused when supplied, so one trace spans
+        # the Java facade, this workflow and (when exported) the MCP calls.
+        "trace_id": trace_context.trace_id if trace_context is not None else None,
+        "traceparent": trace_context.traceparent() if trace_context is not None else None,
         "fixture_ports": True,
         "states": [state.value for state in result.states],
     }

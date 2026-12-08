@@ -185,3 +185,41 @@ def test_investigation_emits_redacted_spans_to_configured_exporters(
         assert span.context.trace_id and span.context.span_id and span.status == "ok"
         assert "api_key" not in span.attributes
         assert "authorization" not in span.attributes
+
+
+def test_inbound_traceparent_is_continued_and_returned(
+    app_bundle: tuple[TestClient, Any, Any, Any], auth_headers: dict[str, str]
+) -> None:
+    client, _, _, _ = app_bundle
+    trace_id = "4bf92f3577b34da6a3ce929d0e0e4736"
+    traceparent = f"00-{trace_id}-00f067aa0ba902b7-01"
+    response = client.post(
+        PATH,
+        headers={**auth_headers, "traceparent": traceparent},
+        json=body(incident_id="inc-trace"),
+    )
+    assert response.status_code == 200, response.text
+    data = response.json()
+    assert data["trace_id"] == trace_id
+    assert data["traceparent"].startswith(f"00-{trace_id}-")
+    stored = client.get(
+        "/v1/operations/investigations/inc-trace", headers=auth_headers
+    )
+    assert stored.status_code == 200, stored.text
+    assert stored.json()["result"]["trace_id"] == trace_id
+
+
+def test_invalid_traceparent_starts_a_fresh_bounded_trace(
+    app_bundle: tuple[TestClient, Any, Any, Any], auth_headers: dict[str, str]
+) -> None:
+    client, _, _, _ = app_bundle
+    response = client.post(
+        PATH,
+        headers={**auth_headers, "traceparent": "00-not-a-traceparent"},
+        json=body(incident_id="inc-bad-trace"),
+    )
+    assert response.status_code == 200, response.text
+    data = response.json()
+    assert data["trace_id"] is not None
+    assert len(data["trace_id"]) == 32
+    assert data["trace_id"] != "0" * 32

@@ -26,8 +26,8 @@ mode only permits plan files there. A build agent should mirror it to
 
 ```text
 Rust    cargo fmt --check + clippy -D warnings PASS   402 tests, 0 failed
-Java    mvn test                                      295 tests, 0 failures, 0 errors (26 opt-in skipped)
-Python  ruff check + mypy PASS                        188 passed, 5 skipped (no Qdrant/Redis/live provider)
+Java    mvn test                                      302 tests, 0 failures, 0 errors (26 opt-in skipped)
+Python  ruff check + mypy PASS                        190 passed, 5 skipped (no Qdrant/Redis/live provider)
 MySQL   V4 JDBC integration (real 8.0.40 container)   2 tests passed
 Sandbox unprivileged ops-helper sandbox-check         Landlock ABI 10, seccomp, caps dropped
 VPS     single KVM guest, split topology              job dispatched and recorded Succeeded
@@ -174,6 +174,10 @@ tests that exist now, not documentation claims.
       service with timeouts, redaction, and normalized errors; results and
       failures are stored per tenant/incident (V6) and exposed through
       POST/GET /api/v1/investigations when OPS_AI_INVESTIGATION_URL is configured
+- [x] Live Java-to-AI trace and tenant binding: the facade forwards a valid W3C
+      `traceparent`, the Python workflow continues that trace and returns its
+      `trace_id`, and the response tenant must equal the caller's tenant or the
+      call fails closed with `ai_tenant_mismatch` before anything is stored
 - [ ] Live hosted LLM/embedding verification (gateway implemented; an opt-in
       live smoke test exists but no credentials are available here, so live
       inference is unverified)
@@ -192,7 +196,8 @@ tests that exist now, not documentation claims.
 - [x] Langfuse batch-ingestion adapter and OTLP/HTTP JSON exporter from Python
       (opt-in, bounded, redacted, retried, failure-isolated)
 - [~] Java OTLP/HTTP JSON export with W3C `traceparent` extraction and
-      propagation in the operations facade; OpenTelemetry SDK
+      propagation in the operations facade, forwarded into the Python
+      investigation workflow so both sides share one trace; OpenTelemetry SDK
       auto-instrumentation (Java/Rust/Python) remains
 - [ ] Cross-service trace correlation (Java, Rust, Python)
 
@@ -407,8 +412,8 @@ tests that exist now, not documentation claims.
 
 ## N. Testing and performance
 
-- [x] Unit/integration tests (Rust 402, Java 301 with 26 opt-in skipped, Python
-      188 passed with 5 opt-in skipped)
+- [x] Unit/integration tests (Rust 402, Java 302 with 26 opt-in skipped, Python
+      190 passed with 5 opt-in skipped)
 - [x] Loopback mTLS, Unix socket, MySQL, Kafka integration tests
 - [x] Replay/tamper/tenant/revocation/approval/prompt-injection cases
 - [x] Idle and one-shot resource measurements

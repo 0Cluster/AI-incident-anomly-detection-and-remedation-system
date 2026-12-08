@@ -307,7 +307,7 @@ creation through post-execution verification. It has typed evidence, bounded
 diagnostic hops, policy/approval/grant/execution ports, separation of duties,
 prompt-injection filtering of untrusted tool output, and redacted trace events.
 A command result alone never resolves an incident. Current offline suite:
-149 passed (including local trace export and the operations investigation
+190 passed (including local trace export and the operations investigation
 endpoint).
 
 Details: [docs/ARCHITECTURE.md#ai-investigation-workflow](ARCHITECTURE.md#ai-investigation-workflow).
@@ -399,7 +399,9 @@ link healed, TCP recovery delivered exactly one result and the job succeeded.
 In a second run the control plane was killed during the partition; the job
 remained `Dispatched`, a reconnected agent got no blind retry, and the operator
 reconciled it to `UnknownOutcome` while the unit had restarted exactly once.
-Frame-level fault injection and per-process network attribution remain open.
+Frame-level fault injection, split topology, network partitions, and
+control-plane restart were exercised; per-process network attribution remains
+open.
 
 #### Fleet harness
 
@@ -412,8 +414,8 @@ re-sent. Property-based tests drive the journal and control-plane state machines
 with a deterministic xorshift generator: random operation sequences never escape
 the transition rules, rejected operations do not mutate state, state survives
 reopen, and leases keep one active owner with a monotonically advancing epoch.
-Frame-level fault proxying, network partitions, control-plane restarts, and
-soak/load runs are not implemented.
+Frame-level fault proxying, network partitions, and control-plane restarts are
+exercised; soak/load runs remain.
 
 #### Java trace export
 
@@ -421,8 +423,10 @@ The operations facade has a W3C trace-context parser and a minimal OTLP/HTTP
 JSON trace exporter: bounded batch size, bounded in-process queue, retries for
 retryable statuses, attribute redaction, and failure isolation. Inbound
 `traceparent` is honored and the server span's context is returned in the
-response header. It is opt-in via `OPS_OTLP_ENDPOINT`; no collector is
-deployed, and there is no OpenTelemetry SDK auto-instrumentation.
+response header. The same context is forwarded to the AI analyst, which
+continues the trace and returns its `trace_id`. Export is opt-in via
+`OPS_OTLP_ENDPOINT`; no collector is deployed, and there is no OpenTelemetry
+SDK auto-instrumentation.
 
 #### Service metadata (MySQL V4)
 
@@ -537,7 +541,10 @@ than silently changing incident evidence. No Kafka or Flink cluster is needed.
 #### Java-to-AI investigation boundary
 
 The operations facade can request an AI investigation through a bounded
-injectable HTTP adapter. Requests carry incident id, summary, and bounded
+injectable HTTP adapter. Trace context crosses the language boundary: the
+facade forwards a valid W3C `traceparent`, and the Python workflow reuses that
+trace and returns its `trace_id`, so one trace can cover the HTTP request, the
+investigation states, and (when configured) the MCP calls. Requests carry incident id, summary, and bounded
 evidence; credentials are read from the environment (`OPS_AI_INVESTIGATION_URL`
 and `OPS_AI_INVESTIGATION_TOKEN`) and never logged. Timeouts and response size
 are bounded; upstream errors and unavailability normalize to safe codes, and
@@ -546,7 +553,9 @@ The route is absent when the AI service is not configured. Results (and safe
 failure records) are stored per tenant/incident in `ai_investigations` (V6) and
 served by `GET /api/v1/investigations` and `/{incident_id}` so the console and
 operators can see status, root-cause label, bounded AI body, trace id, and
-requester.
+requester. A valid inbound W3C `traceparent` reaches the AI workflow as the
+same trace, and a response whose tenant differs from the caller's tenant is
+rejected (`ai_tenant_mismatch`) before it is stored.
 
 #### Durable investigation state
 
