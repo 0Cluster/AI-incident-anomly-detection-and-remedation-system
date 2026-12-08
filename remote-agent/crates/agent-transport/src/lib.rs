@@ -55,7 +55,7 @@ use agent_enrollment::{
 };
 use agent_gate::{SessionBinding, verify_assignment};
 use agent_journal::{JobState, Journal};
-use agent_pki::{CertificateAuthority, CertificateRecord, CertificateUse};
+use agent_pki::{CertificateAuthority, CertificateRecord, CertificateUse, RevocationReasonCode};
 use agent_session::{AgentSession, AssignmentOutcome, SessionConfig, SessionError};
 use tokio::sync::mpsc;
 use tokio_stream::Stream;
@@ -269,6 +269,8 @@ pub enum TransportError {
     Tls(String),
     #[error("certificate authority is unavailable")]
     CertificateAuthorityUnavailable,
+    #[error("certificate authority rejected the request: {0}")]
+    CertificateAuthorityRejected(String),
     #[error("cancellation could not be queued")]
     CancellationQueueFull,
 }
@@ -287,6 +289,7 @@ impl TransportError {
             Self::Poisoned => "state_poisoned",
             Self::Tls(_) => "tls_invalid",
             Self::CertificateAuthorityUnavailable => "certificate_authority_unavailable",
+            Self::CertificateAuthorityRejected(_) => "certificate_authority_rejected",
             Self::CancellationQueueFull => "cancellation_queue_full",
         }
     }
@@ -871,6 +874,32 @@ impl TransportService {
             .revocation_list(now_ms)
             .map(Some)
             .map_err(|_| TransportError::CertificateAuthorityUnavailable)
+    }
+
+    /// Revoke one certificate in the configured authority.
+    ///
+    /// Revocation is enforced when a new gRPC session is opened. It never
+    /// rewrites a result already accepted on an open stream, and it does not
+    /// roll back a completed side effect; the control plane resolves those
+    /// through normal reconciliation.
+    pub fn revoke_certificate(
+        &self,
+        serial_hex: &str,
+        reason: RevocationReasonCode,
+        now_ms: u64,
+    ) -> Result<(), TransportError> {
+        let authority = self
+            .inner
+            .certificate_authority
+            .lock()
+            .map_err(|_| TransportError::Poisoned)?
+            .clone()
+            .ok_or(TransportError::CertificateAuthorityUnavailable)?;
+        let mut authority = authority.lock().map_err(|_| TransportError::Poisoned)?;
+        authority
+            .revoke(serial_hex, reason, now_ms)
+            .map(|_| ())
+            .map_err(|error| TransportError::CertificateAuthorityRejected(error.to_string()))
     }
 
     /// Services currently recorded in the durable control store.
@@ -2581,7 +2610,7 @@ mod tests {
         label: &str,
         revoke_client: bool,
         client_agent: &str,
-    ) -> (TestServer, String, String) {
+    ) -> (TestServer, String, String, String) {
         let directory = std::env::temp_dir().join(format!(
             "agent-transport-ca-{label}-{}-{}",
             std::process::id(),
@@ -2622,6 +2651,7 @@ mod tests {
             .expect("client cert");
         let client_cert_pem = client_cert.certificate_pem().to_owned();
         let client_key_pem = client_cert.expose_private_key_pem().to_owned();
+        let client_serial = client_cert.record.serial_hex.clone();
         if revoke_client {
             ca.revoke(
                 &client_cert.record.serial_hex,
@@ -2661,12 +2691,13 @@ mod tests {
             },
             client_cert_pem,
             client_key_pem,
+            client_serial,
         )
     }
 
     #[tokio::test]
     async fn ca_verifier_accepts_a_known_client_certificate() {
-        let (server, _, _) = start_ca_server("known", false, "agent-1").await;
+        let (server, _, _, _) = start_ca_server("known", false, "agent-1").await;
         let issued = server
             .service
             .issue_enrollment(
@@ -2685,7 +2716,7 @@ mod tests {
 
     #[tokio::test]
     async fn ca_verifier_rejects_a_revoked_client_certificate() {
-        let (server, client_cert_pem, client_key_pem) =
+        let (server, client_cert_pem, client_key_pem, _) =
             start_ca_server("revoked", true, "agent-1").await;
         let tls = client_tls_config(
             &server.pki.ca_pem,
@@ -2717,8 +2748,115 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn revocation_during_an_open_session_rejects_new_connections_not_completed_work() {
+        let (server, client_cert_pem, client_key_pem, serial) =
+            start_ca_server("revoke-during", false, "agent-1").await;
+        let issued = server
+            .service
+            .issue_enrollment(
+                "tenant-a",
+                "host-1",
+                "prod",
+                "agent-1",
+                capabilities(&["host.uptime.inspect"]),
+                MIN_TTL_MS,
+                now_unix_ms(),
+            )
+            .expect("issue");
+        let (_client, sender, mut stream, server_hello) =
+            connect(&server, issued.expose_secret()).await;
+
+        let outcome = server
+            .service
+            .assign(&server_hello.session_id, assignment("job-1"), now_unix_ms())
+            .await
+            .expect("assign");
+        assert!(outcome.should_dispatch());
+        match stream.message().await.expect("assignment") {
+            Some(ServerMessage {
+                body: Some(server_message::Body::Assignment(assignment)),
+                ..
+            }) => assert_eq!(assignment.job_id, "job-1"),
+            other => panic!("expected assignment, got {other:?}"),
+        }
+        server
+            .service
+            .mark_running(&server_hello.session_id, "job-1", now_unix_ms())
+            .expect("running");
+
+        // Revoke the client certificate while the accepted job is in flight.
+        server
+            .service
+            .revoke_certificate(
+                &serial,
+                RevocationReasonCode::KeyCompromise,
+                now_unix_ms() + 1,
+            )
+            .expect("revoke");
+
+        // The already-open stream still delivers and records the result. A
+        // completed side effect is never rewritten by later revocation.
+        sender
+            .send(AgentMessage {
+                protocol_version: PROTOCOL_VERSION,
+                body: Some(agent_message::Body::Result(JobResult {
+                    job_id: "job-1".to_owned(),
+                    status: ResultStatus::Ok as i32,
+                    observed_at_unix_ms: now_unix_ms(),
+                    duration_ms: 3,
+                    payload_json: br#"{"uptime_seconds":1}"#.to_vec(),
+                    truncated: false,
+                    error_code: String::new(),
+                })),
+            })
+            .await
+            .expect("result");
+        match stream.message().await.expect("result ack") {
+            Some(ServerMessage {
+                body: Some(server_message::Body::ResultAck(ack)),
+                ..
+            }) => assert!(ack.accepted),
+            other => panic!("expected result ack, got {other:?}"),
+        }
+        assert_eq!(
+            server.service.job_state("job-1").expect("state"),
+            Some(JobState::Succeeded)
+        );
+
+        // A fresh connection with the revoked certificate is denied before it
+        // can open a session.
+        let tls = client_tls_config(
+            &server.pki.ca_pem,
+            &client_cert_pem,
+            &client_key_pem,
+            "localhost",
+        );
+        let channel = Channel::from_shared(format!("https://localhost:{}", server.address.port()))
+            .expect("endpoint")
+            .tls_config(tls)
+            .expect("client tls")
+            .connect()
+            .await
+            .expect("connect");
+        let mut client = client(channel);
+        let (sender, receiver) = mpsc::channel(4);
+        sender
+            .send(hello(
+                "enr_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            ))
+            .await
+            .expect("hello queued");
+        let error = client
+            .open(ReceiverStream::new(receiver))
+            .await
+            .expect_err("revoked certificate");
+        assert_eq!(error.code(), tonic::Code::Unauthenticated);
+        assert!(error.message().contains("pki_certificate_revoked"));
+    }
+
+    #[tokio::test]
     async fn ca_verifier_rejects_a_certificate_bound_to_another_agent() {
-        let (server, client_cert_pem, client_key_pem) =
+        let (server, client_cert_pem, client_key_pem, _) =
             start_ca_server("wrong-agent", false, "agent-2").await;
         let issued = server
             .service

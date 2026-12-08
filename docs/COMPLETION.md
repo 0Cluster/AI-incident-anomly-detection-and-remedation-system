@@ -9,7 +9,7 @@ per-item state is tracked in [plan.md](plan.md).
 
 | Suite | Result |
 |-------|--------|
-| Rust workspace (`cargo test --workspace`) | 404 passed, 0 failed |
+| Rust workspace (`cargo test --workspace`) | 406 passed, 0 failed |
 | Rust `cargo fmt --check` / `clippy -D warnings` | clean |
 | Java (`mvn test`) | 302 tests, 0 failures, 0 errors, 26 opt-in skipped |
 | Python (`pytest -q`, default env) | 190 passed, 5 skipped (Qdrant/Redis/live provider absent) |
@@ -131,7 +131,8 @@ local host, measured with `getrusage(RUSAGE_CHILDREN)`: maximum RSS 12.5 MiB,
   durable journal query and MCP/control API path are implemented), and real
   log/trace stores behind `services.logs`/`services.traces`.
 - The Rust control store's MySQL migration.
-- Soak/load and lost-acknowledgement/revocation-during-execution cases in the
-  fleet harness (frame-level fault injection and control-plane restart are done).
+- Soak/load and sustained-rate behavior in the fleet harness (frame-level
+  faults, lost acknowledgements, revocation during execution and control-plane
+  restart are done).
 - The full discovery → anomaly → incident → AI → diagnostics acceptance
   fixture.

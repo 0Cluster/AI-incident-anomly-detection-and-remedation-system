@@ -37,7 +37,7 @@ Observed:
 ```text
 cargo fmt --check: PASS
 cargo clippy -D warnings: PASS
-cargo test --workspace: 404 passed, 0 failed
+cargo test --workspace: 406 passed, 0 failed
 ```
 
 Test groups (unit tests unless noted):
@@ -55,7 +55,7 @@ core 10
 diagnostics 8
 dispatch 2
 enrollment 10
-fleet-tests 4 (integration)
+fleet-tests 9 (integration)
 gate 14
 helper 23 (+1 socket integration)
 journal 17
@@ -72,7 +72,7 @@ redaction 10
 runner 1
 services 17
 session 20
-transport 18
+transport 20
 CLI 12
 ops-console 3
 ```
@@ -414,8 +414,13 @@ re-sent. Property-based tests drive the journal and control-plane state machines
 with a deterministic xorshift generator: random operation sequences never escape
 the transition rules, rejected operations do not mutate state, state survives
 reopen, and leases keep one active owner with a monotonically advancing epoch.
-Frame-level fault proxying, network partitions, and control-plane restarts are
-exercised; soak/load runs remain.
+Frame-level fault proxying covers duplicated assignments (executed once),
+dropped assignments (stay `dispatched`, no blind retry), duplicated results
+(no lifecycle corruption), reordered heartbeat/assignment frames, and lost
+result acknowledgements (the accepted result and attempt are not duplicated on
+reconnect). Revoking a client certificate during an open session rejects new
+connections while the already-accepted result is preserved. Network partitions
+and control-plane restarts are also exercised; soak/load runs remain.
 
 #### Java trace export
 

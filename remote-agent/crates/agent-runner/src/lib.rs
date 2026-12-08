@@ -182,6 +182,8 @@ pub struct FrameFaults {
     pub drop_results: usize,
     /// Deliver each outbound result frame twice.
     pub duplicate_results: bool,
+    /// Drop the next N inbound result acknowledgements (server -> agent).
+    pub drop_result_acks: usize,
 }
 
 impl FrameFaults {
@@ -214,6 +216,11 @@ impl FrameFaults {
         self.duplicate_results = true;
         self
     }
+
+    pub fn drop_result_acks(mut self, count: usize) -> Self {
+        self.drop_result_acks = count;
+        self
+    }
 }
 
 #[derive(Debug, Default)]
@@ -221,6 +228,7 @@ struct FrameFaultState {
     faults: FrameFaults,
     dropped_assignments: usize,
     dropped_results: usize,
+    dropped_result_acks: usize,
     pending: VecDeque<ServerMessage>,
     deferred_heartbeat: Option<ServerMessage>,
 }
@@ -263,6 +271,13 @@ impl FrameFaultState {
                     }
                     if self.faults.duplicate_assignments {
                         self.pending.push_back(frame.clone());
+                    }
+                    return Ok(Some(frame));
+                }
+                Some(server_message::Body::ResultAck(_)) => {
+                    if self.dropped_result_acks < self.faults.drop_result_acks {
+                        self.dropped_result_acks += 1;
+                        continue;
                     }
                     return Ok(Some(frame));
                 }

@@ -777,6 +777,97 @@ async fn duplicated_result_does_not_corrupt_the_job_lifecycle() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn lost_result_acknowledgement_does_not_duplicate_execution_or_result() {
+    let fleet = fleet(1).await;
+    let handle = fleet.spawn_agent_with_faults(
+        1,
+        fleet.enrollments[0].clone(),
+        FrameFaults::default().drop_result_acks(1),
+        Arc::new(FakeDiagnostics),
+    );
+    fleet.wait_for_sessions(1).await;
+    fleet.create_job(1);
+    fleet.dispatch_for_agent(1).await;
+
+    // The result reaches the server and is acknowledged durably even though
+    // the acknowledgement frame never reaches the agent.
+    let mut verifying = false;
+    for _ in 0..1_000 {
+        let job = fleet
+            .service
+            .control_job(TENANT, &job_id(1))
+            .expect("control")
+            .expect("job");
+        if job.state == ControlJobState::Verifying {
+            verifying = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(verifying, "result was not accepted");
+    let attempts = fleet
+        .service
+        .with_control_store_mut(|store| store.attempts(TENANT, &job_id(1)).to_vec())
+        .expect("attempts");
+    assert_eq!(attempts.len(), 1);
+    assert!(attempts[0].acknowledged_at_unix_ms.is_some());
+    assert!(attempts[0].ack_id.is_some());
+    assert!(
+        !handle.is_finished(),
+        "the runner should still be waiting for its result acknowledgement"
+    );
+    handle.abort();
+
+    // Reconnect: the already-verified result is not dispatched again and no
+    // second attempt or side effect appears.
+    let token = fleet.reissue_token(1);
+    let reconnected = fleet.spawn_agent(1, token, Arc::new(FakeDiagnostics));
+    fleet.wait_for_sessions(1).await;
+    let pairs = fleet.service.connected_session_agents().expect("sessions");
+    let session = pairs[0].0.clone();
+    let outcomes = fleet
+        .service
+        .dispatch_pending_authorized(TENANT, &session, now_unix_ms())
+        .await
+        .expect("dispatch");
+    assert!(
+        !format!("{outcomes:?}").contains(&job_id(1)),
+        "blind retry after a lost ack: {outcomes:?}"
+    );
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let attempts = fleet
+        .service
+        .with_control_store_mut(|store| store.attempts(TENANT, &job_id(1)).to_vec())
+        .expect("attempts");
+    assert_eq!(attempts.len(), 1, "a duplicate attempt was recorded");
+    reconnected.abort();
+
+    fleet
+        .service
+        .with_control_store_mut(|store| {
+            store.record_verification(
+                TENANT,
+                &job_id(1),
+                ControlJobState::Succeeded,
+                "verification:lost-ack",
+                None,
+                now_unix_ms(),
+            )
+        })
+        .expect("verification")
+        .expect("job");
+    assert_eq!(
+        fleet
+            .service
+            .control_job(TENANT, &job_id(1))
+            .expect("control")
+            .expect("job")
+            .state,
+        ControlJobState::Succeeded
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn reordered_heartbeat_and_assignment_are_both_processed() {
     let fleet = fleet(1).await;
     // A slow operation keeps the runner in its inner select loop long enough
