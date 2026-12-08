@@ -37,7 +37,7 @@ Observed:
 ```text
 cargo fmt --check: PASS
 cargo clippy -D warnings: PASS
-cargo test --workspace: 402 passed, 0 failed
+cargo test --workspace: 404 passed, 0 failed
 ```
 
 Test groups (unit tests unless noted):
@@ -48,8 +48,8 @@ authorization 20
 certlifecycle 18
 config 7
 contracts 10
-control 39
-control-api 12
+control 43
+control-api 13
 control-plane 7
 core 10
 diagnostics 8
@@ -60,7 +60,7 @@ gate 14
 helper 23 (+1 socket integration)
 journal 17
 keycustody 10
-mcp 9
+mcp 11
 metrics 5
 observability 13
 outbox 4
@@ -809,10 +809,11 @@ Implemented and tested:
   permissions, atomic writes, `flock` rotation, versioned metadata, revocation,
   and a mock PKCS#11 token; `GrantIssuer` can sign through a custody provider.
 
-Not implemented: systemd D-Bus property reads, a time-series backend and
-Prometheus exposition, MySQL service/anomaly tables, a running Flink job or
-Kafka anomaly topic, a live AI-to-MCP bridge, `services.logs`/`services.traces`,
-and the two-service acceptance demo. Details:
+Still not implemented in this area: systemd D-Bus property reads, per-process
+network byte counters, downsampling/retention plus a dedicated time-series store
+(bounded durable journal range queries are implemented), real log/trace stores,
+and the full discovery → anomaly → incident → AI → diagnostics → restart
+acceptance fixture. Details:
 [docs/ARCHITECTURE.md#service-observability](ARCHITECTURE.md#service-observability).
 
 ### R3 — MCP remote-operation gateway

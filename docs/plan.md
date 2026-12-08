@@ -25,7 +25,7 @@ mode only permits plan files there. A build agent should mirror it to
 ## Verified baseline (2026-12-07, this build)
 
 ```text
-Rust    cargo fmt --check + clippy -D warnings PASS   402 tests, 0 failed
+Rust    cargo fmt --check + clippy -D warnings PASS   404 tests, 0 failed
 Java    mvn test                                      302 tests, 0 failures, 0 errors (26 opt-in skipped)
 Python  ruff check + mypy PASS                        190 passed, 5 skipped (no Qdrant/Redis/live provider)
 MySQL   V4 JDBC integration (real 8.0.40 container)   2 tests passed
@@ -122,6 +122,12 @@ tests that exist now, not documentation claims.
       flat, bounded samples to `services.metrics.v1` for Flink (`rdkafka` with
       an async publisher seam; broker failures are non-fatal). Correlation and
       trend/seasonality remain
+ - [x] Durable metric-history query: the append-only control journal retains
+       metric batches beyond the 32-sample in-memory projection, and
+       `control.v1 QueryServiceMetrics` plus the `services.metrics` MCP tool
+       return a bounded, tenant-scoped time-range query with an explicit
+       `truncated` flag and scan cap. Downsampling/retention and a dedicated
+       time-series store remain
 - [x] Runtime-configurable detector rules from a durable rule table: the V4
       `service_detector_configs` row is resolved to the highest valid version,
       every numeric field is validated against the detector's own bounds, an
@@ -308,7 +314,10 @@ tests that exist now, not documentation claims.
 - [x] No shell/SQL/path/root/approval tools
 - [x] Redacted results; bounded arguments
 - [x] Service tools: `services.list`, `services.get`, `services.inspect`,
-      `services.metrics`, `services.health`, `services.anomalies`
+      `services.metrics`, `services.health`, `services.anomalies`;
+      `services.metrics` reads the bounded newest samples by default and a
+      tenant-scoped durable time range when `from_unix_ms`/`to_unix_ms`/`limit`
+      are supplied
 - [x] `services.check_health`: bounded freshness-aware read of stored health
       evidence (never a network probe); `services.logs` and `services.traces`
       remain unimplemented because the control plane has no log/trace store
@@ -412,7 +421,7 @@ tests that exist now, not documentation claims.
 
 ## N. Testing and performance
 
-- [x] Unit/integration tests (Rust 402, Java 302 with 26 opt-in skipped, Python
+- [x] Unit/integration tests (Rust 404, Java 302 with 26 opt-in skipped, Python
       190 passed with 5 opt-in skipped)
 - [x] Loopback mTLS, Unix socket, MySQL, Kafka integration tests
 - [x] Replay/tamper/tenant/revocation/approval/prompt-injection cases
@@ -537,8 +546,9 @@ reordered only where the dependency column allows it.
 - Implemented (3d/3e): bounded Prometheus sink and endpoint, Rust MCP stdio
   gateway, Python service-evidence bridge, `services.check_health` freshness
   tool, and a live two-service acceptance fixture.
-- Remaining: network byte counters, DB/app health probes, a real time-series
-  backend, `services.logs`/`services.traces` (no backing store yet), systemd
+- Remaining: network byte counters, DB/app health probes, downsampling/retention
+  and a dedicated time-series store (a bounded durable journal range query is
+  implemented), `services.logs`/`services.traces` (no backing store yet), systemd
   D-Bus properties, and the full anomaly → incident → AI → diagnostics fixture.
 
 ## Batch 4 — Flink anomaly job and incident integration (§1 E, §O E)

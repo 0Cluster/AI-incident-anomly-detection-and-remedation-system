@@ -5,7 +5,7 @@ problems, investigates them with evidence-backed AI, and can carry out
 approved, narrowly scoped remediation through secure remote agents.
 
 > **Status baseline:** 7 December 2026, verified against this repository.
-> Test counts come from the latest full local runs: Rust 402 passed, Java 302
+> Test counts come from the latest full local runs: Rust 404 passed, Java 302
 > tests with 0 failures (26 opt-in skipped), Python 190 passed with 5 skipped.
 > The previous long-form README is preserved as
 > [docs/legacy-readme.md](docs/legacy-readme.md); the current plan and status are
@@ -206,8 +206,11 @@ deterministic incident id, creates incidents idempotently in MySQL, publishes
 **Storage roles:** MySQL for transactional metadata (not raw high-frequency
 metrics); Kafka for asynchronous transport and replay within retention;
 Iceberg/object storage/Trino for analytical history; Redis for transient rate
-limits and quotas. A durable time-series backend and real log/trace stores are
-still missing.
+limits and quotas. The Rust control journal is the durable source for agent
+service metrics and supports bounded tenant-scoped range queries through
+`control.v1 QueryServiceMetrics` and the `services.metrics` MCP tool. A
+dedicated time-series store with downsampling/retention, and real log/trace
+stores, are still missing.
 
 ### 4.2 Intelligence plane
 
@@ -305,8 +308,10 @@ sequenceDiagram
 The agent reports service metrics over mTLS gRPC; the Rust control plane keeps
 them authoritative and projects bounded flat samples to `services.metrics.v1`
 when a broker is configured. Flink loads detector rules from the durable MySQL
-rule table at job start. Remaining in this chain: cross-metric correlation,
-trend/seasonality, and a durable time-series query backend.
+rule table at job start. Metric history is also queryable from the durable agent
+control journal over a bounded time range. Remaining in this chain: cross-metric
+correlation, trend/seasonality, downsampling/retention, and a dedicated
+time-series store.
 
 ### 5.2 AI investigation
 
@@ -408,7 +413,7 @@ and withholds an old one; principals expose exact fail-closed role checks.
 | Agent/job control state | Rust control store | Partly JSONL; full MySQL migration incomplete |
 | Investigation workflow | Python hash-chained JSONL | Backup/recovery ownership needs treatment |
 | Embeddings | Qdrant | Source documents must stay attributable |
-| High-frequency metrics | Prometheus exposition / in-memory | No durable time-series history backend |
+| High-frequency metrics | Agent control journal + Prometheus exposition | Bounded range query exists; no dedicated time-series store, downsampling or retention policy |
 | Logs/traces | - | Real storage and query path incomplete |
 | Audit | Append-only hash-chained files | Not externally anchored |
 
@@ -460,6 +465,9 @@ must not become Prometheus labels.
 - Rust unprivileged agent, mTLS gRPC, enrollment/session, durable journal,
   reconnect/unknown-outcome behavior, bounded diagnostics, service discovery/
   monitoring and MySQL/Redis health probes.
+- Durable service-metric history in the append-only control journal, with a
+  bounded, tenant-scoped time-range query over `control.v1 QueryServiceMetrics`
+  and the `services.metrics` MCP tool, plus an explicit `truncated` flag.
 - Policy matching, approval binding, Ed25519 grants, independent helper grant
   verification; read-only MCP gateway.
 - Key custody providers, OCSP client + local fixture, CRL support, OIDC pieces,
@@ -498,7 +506,7 @@ must not become Prometheus labels.
 
 | Area | Remaining |
 |---|---|
-| Flink anomaly path | Cross-metric correlation, trend/seasonality, durable time-series query backend |
+| Flink anomaly path | Cross-metric correlation, trend/seasonality, dedicated time-series store (bounded journal query exists) |
 | OTel/Langfuse | SDK instrumentation, collector deployment, end-to-end trace correlation |
 | Fleet testing | Lost acknowledgements, revocation during execution, soak/load |
 | AI investigation | Live Java incident integration; live MCP/control evidence; real model/embedding validation |
@@ -506,7 +514,7 @@ must not become Prometheus labels.
 | Remote agent | Network byte counters, systemd D-Bus properties, enforced concurrency |
 | Identity | Production IdP, refresh/revocation, MCP calling-service identity + tenant delegation |
 | Persistence | Rust control-store MySQL migration, entity coverage, object storage for large outputs, recovery tests |
-| Logs/traces/metrics | Durable time-series backend, log/trace stores, tenant-aware query APIs |
+| Logs/traces/metrics | Dedicated time-series store/retention, log/trace stores, tenant-aware query APIs |
 | Frontend | Richer incident/service/investigation views |
 | Acceptance | Full closed loop from live anomaly to verified resolution |
 
@@ -624,8 +632,9 @@ in this repository) or external (needs infrastructure or credentials).
 
 ### Then - evidence and storage
 
-4. **Durable time-series backend (local):** replace the in-memory Prometheus
-   view with a queryable store behind a replaceable interface.
+4. **Time-series hardening (local):** the bounded durable journal query is
+   implemented; add downsampling/retention and a replaceable dedicated store
+   behind the same interface before treating it as a time-series backend.
 5. **Real log and trace stores (local):** collect, retain, query and tenant-scope
    them before `services.logs`/`services.traces` can return evidence.
 6. **OTel SDK instrumentation and cross-plane correlation (local):** incident →

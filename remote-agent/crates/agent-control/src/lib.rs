@@ -371,6 +371,17 @@ pub struct ManagedPressure {
     pub io_some_avg10: Option<f64>,
 }
 
+/// Result of one bounded durable metric-history query.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MetricQueryResult {
+    /// Matching samples, oldest first.
+    pub samples: Vec<ManagedMetricSample>,
+    /// More matching samples or records exist beyond the query bounds.
+    pub truncated: bool,
+    /// Journal records examined before the query stopped.
+    pub scanned_records: u64,
+}
+
 /// One point-in-time metric sample retained in a bounded in-memory history.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ManagedMetricSample {
@@ -442,6 +453,10 @@ pub struct InventoryMetadata {
 }
 
 pub const MAX_METRIC_HISTORY: usize = 32;
+/// Maximum samples returned by one durable metric-history query.
+pub const MAX_METRIC_QUERY_RESULTS: usize = 1_024;
+/// Maximum journal records scanned by one durable metric-history query.
+pub const MAX_METRIC_QUERY_SCAN_RECORDS: u64 = 2_000_000;
 pub const MAX_METRIC_SERIES: usize = 4_096;
 pub const MAX_METRICS_PER_REPORT: usize = 1_024;
 pub const MAX_HEALTH_CHECKS_PER_REPORT: usize = 256;
@@ -1774,6 +1789,92 @@ impl ControlStore {
         samples.sort_by_key(|sample| sample.sampled_at_unix_ms);
         samples.truncate(MAX_METRIC_HISTORY * 64);
         samples
+    }
+
+    /// Query durable metric history for one service over a bounded time range.
+    ///
+    /// The in-memory projection keeps only [`MAX_METRIC_HISTORY`] samples per
+    /// series. This method scans the append-only journal, so older samples
+    /// remain queryable after a restart. The scan and result size are bounded;
+    /// `truncated` reports that more matching samples or records exist.
+    /// A `to_unix_ms` of `None` means "until the newest sample".
+    pub fn query_service_metrics(
+        &self,
+        tenant_id: &str,
+        service_id: &str,
+        from_unix_ms: u64,
+        to_unix_ms: Option<u64>,
+        limit: usize,
+    ) -> Result<MetricQueryResult, ControlError> {
+        validate_id(tenant_id, "tenant_id").map_err(|_| ControlError::InvalidField("tenant_id"))?;
+        validate_id(service_id, "service_id")
+            .map_err(|_| ControlError::InvalidField("service_id"))?;
+        // Zero is the documented "from the beginning" sentinel.
+        if let Some(to) = to_unix_ms {
+            validate_timestamp(to)?;
+            if to < from_unix_ms {
+                return Err(ControlError::InvalidField("metric_time_range"));
+            }
+        }
+        let limit = limit.clamp(1, MAX_METRIC_QUERY_RESULTS);
+        let mut reader = BufReader::new(File::open(&self.path)?);
+        let mut buffer = Vec::new();
+        let mut samples = Vec::new();
+        let mut scanned_records = 0u64;
+        let mut truncated = false;
+        let mut full = false;
+        loop {
+            match read_bounded_line(&mut reader, &mut buffer)? {
+                LineRead::Eof => break,
+                LineRead::Line { complete } => {
+                    if !complete {
+                        // A torn tail is not part of the durable history.
+                        break;
+                    }
+                    let content = &buffer[..buffer.len().saturating_sub(1)];
+                    let entry: LogEntry = serde_json::from_slice(content).map_err(|error| {
+                        ControlError::Corrupt(format!("metric query record: {error}"))
+                    })?;
+                    if entry.schema_version != CONTROL_SCHEMA_VERSION {
+                        return Err(ControlError::SchemaUnsupported(entry.schema_version));
+                    }
+                    scanned_records += 1;
+                    if let Event::ServiceMetricsReported(snapshot) = &entry.event
+                        && snapshot.tenant_id == tenant_id
+                    {
+                        for sample in &snapshot.samples {
+                            if sample.service_id != service_id
+                                || sample.sampled_at_unix_ms < from_unix_ms
+                                || to_unix_ms.is_some_and(|to| sample.sampled_at_unix_ms > to)
+                            {
+                                continue;
+                            }
+                            if full {
+                                truncated = true;
+                                return Ok(MetricQueryResult {
+                                    samples,
+                                    truncated,
+                                    scanned_records,
+                                });
+                            }
+                            samples.push(sample.clone());
+                            if samples.len() == limit {
+                                full = true;
+                            }
+                        }
+                    }
+                    if scanned_records >= MAX_METRIC_QUERY_SCAN_RECORDS {
+                        truncated = true;
+                        break;
+                    }
+                }
+            }
+        }
+        Ok(MetricQueryResult {
+            samples,
+            truncated,
+            scanned_records,
+        })
     }
 
     /// Latest health check state for one service.
@@ -5377,6 +5478,93 @@ mod tests {
             store.service_metrics("tenant-a", "unit:worker").len(),
             MAX_METRIC_HISTORY
         );
+    }
+
+    #[test]
+    fn durable_metric_query_reads_beyond_the_in_memory_history() {
+        let dir = TempDir::new();
+        let path = dir.store_path();
+        let total = MAX_METRIC_HISTORY + 8;
+        {
+            let mut store = ControlStore::open(&path).expect("open");
+            seed(&mut store);
+            for index in 0..total {
+                let at = NOW + 100 + index as u64;
+                store
+                    .record_service_metrics(
+                        "tenant-a",
+                        "host-1",
+                        "agent-1",
+                        at,
+                        vec![metric_sample("unit:worker", "inst-1", at)],
+                    )
+                    .expect("metrics");
+            }
+            // The in-memory projection is bounded; durable history is not.
+            assert_eq!(
+                store.service_metrics("tenant-a", "unit:worker").len(),
+                MAX_METRIC_HISTORY
+            );
+            let all = store
+                .query_service_metrics(
+                    "tenant-a",
+                    "unit:worker",
+                    NOW + 100,
+                    None,
+                    MAX_METRIC_QUERY_RESULTS,
+                )
+                .expect("query");
+            assert_eq!(all.samples.len(), total);
+            assert!(!all.truncated);
+            assert!(
+                all.samples
+                    .windows(2)
+                    .all(|pair| pair[0].sampled_at_unix_ms <= pair[1].sampled_at_unix_ms)
+            );
+
+            let ranged = store
+                .query_service_metrics(
+                    "tenant-a",
+                    "unit:worker",
+                    NOW + 105,
+                    Some(NOW + 110),
+                    MAX_METRIC_QUERY_RESULTS,
+                )
+                .expect("range");
+            assert_eq!(ranged.samples.len(), 6);
+            assert_eq!(ranged.samples[0].sampled_at_unix_ms, NOW + 105);
+            assert_eq!(ranged.samples[5].sampled_at_unix_ms, NOW + 110);
+
+            let limited = store
+                .query_service_metrics("tenant-a", "unit:worker", NOW + 100, None, 3)
+                .expect("limit");
+            assert_eq!(limited.samples.len(), 3);
+            assert!(limited.truncated);
+
+            assert!(
+                store
+                    .query_service_metrics("tenant-b", "unit:worker", NOW + 100, None, 10)
+                    .expect("tenant")
+                    .samples
+                    .is_empty()
+            );
+            assert!(
+                store
+                    .query_service_metrics("tenant-a", "unit:worker", 10, Some(5), 10)
+                    .is_err()
+            );
+        }
+        let store = ControlStore::open(&path).expect("reopen");
+        let reopened = store
+            .query_service_metrics(
+                "tenant-a",
+                "unit:worker",
+                NOW + 100,
+                None,
+                MAX_METRIC_QUERY_RESULTS,
+            )
+            .expect("reopened query");
+        assert_eq!(reopened.samples.len(), total);
     }
 
     #[test]

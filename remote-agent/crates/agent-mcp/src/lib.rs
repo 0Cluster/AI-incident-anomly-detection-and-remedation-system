@@ -544,6 +544,17 @@ impl McpGateway {
             .map(str::to_owned)
     }
 
+    /// Optional non-negative integer argument; absent/null is `None`.
+    fn uint(arguments: &Map<String, Value>, field: &'static str) -> Result<Option<u64>, McpError> {
+        match arguments.get(field) {
+            None | Some(Value::Null) => Ok(None),
+            Some(value) => value
+                .as_u64()
+                .map(Some)
+                .ok_or(McpError::InvalidArguments(field)),
+        }
+    }
+
     async fn invoke(&self, name: &str, arguments: &Value) -> Result<Value, McpError> {
         let args = arguments
             .as_object()
@@ -690,22 +701,51 @@ impl McpGateway {
             "services.metrics" => {
                 let service_id = Self::text(args, "service_id")
                     .ok_or(McpError::InvalidArguments("service_id"))?;
-                let response = client
-                    .get_service(self.authed(v1::GetServiceRequest {
-                        api_version: 1,
-                        tenant_id: self.tenant.clone(),
-                        service_id,
+                // A time range or limit selects the durable journal query;
+                // otherwise return the bounded newest samples from the view.
+                let ranged = args.contains_key("from_unix_ms")
+                    || args.contains_key("to_unix_ms")
+                    || args.contains_key("limit");
+                if ranged {
+                    let from = Self::uint(args, "from_unix_ms")?.unwrap_or(0);
+                    let to = Self::uint(args, "to_unix_ms")?.unwrap_or(0);
+                    let limit = Self::uint(args, "limit")?.unwrap_or(0);
+                    let response = client
+                        .query_service_metrics(self.authed(v1::QueryServiceMetricsRequest {
+                            api_version: 1,
+                            tenant_id: self.tenant.clone(),
+                            service_id: service_id.clone(),
+                            from_unix_ms: from,
+                            to_unix_ms: to,
+                            limit: limit.min(u32::MAX as u64) as u32,
+                        }))
+                        .await
+                        .map_err(status_error)?
+                        .into_inner();
+                    Ok(json!({
+                        "service_id": service_id,
+                        "metrics": response.metrics.iter().map(metric_view_json).collect::<Vec<_>>(),
+                        "truncated": response.truncated,
+                        "scanned_records": response.scanned_records
                     }))
-                    .await
-                    .map_err(status_error)?
-                    .into_inner();
-                let Some(view) = response.service.as_ref() else {
-                    return Err(McpError::InvalidArguments("service_id"));
-                };
-                Ok(json!({
-                    "service_id": view.service_id,
-                    "metrics": view.metrics.iter().map(metric_view_json).collect::<Vec<_>>()
-                }))
+                } else {
+                    let response = client
+                        .get_service(self.authed(v1::GetServiceRequest {
+                            api_version: 1,
+                            tenant_id: self.tenant.clone(),
+                            service_id,
+                        }))
+                        .await
+                        .map_err(status_error)?
+                        .into_inner();
+                    let Some(view) = response.service.as_ref() else {
+                        return Err(McpError::InvalidArguments("service_id"));
+                    };
+                    Ok(json!({
+                        "service_id": view.service_id,
+                        "metrics": view.metrics.iter().map(metric_view_json).collect::<Vec<_>>()
+                    }))
+                }
             }
             "services.health" => {
                 let service_id = Self::text(args, "service_id")
@@ -1168,7 +1208,9 @@ fn tool_definitions() -> Vec<Value> {
                 "services.list" => "List bounded service inventory for the tenant.",
                 "services.get" => "Read one service inventory snapshot.",
                 "services.inspect" => "Read one service with inventory, metrics, and health.",
-                "services.metrics" => "Read the bounded metric history for one service.",
+                "services.metrics" => {
+                    "Read metric history; optional from_unix_ms/to_unix_ms/limit select the durable bounded journal query."
+                }
                 "services.health" => "Read the latest thresholded health checks for one service.",
                 "services.check_health" => {
                     "Read stored health for one service with a freshness bound; never probes."
@@ -1706,6 +1748,32 @@ mod tests {
             .as_str()
             .expect("text");
         assert!(text.contains("\"cpu_percent\""));
+
+        let ranged: Value = serde_json::from_str(
+            &gateway
+                .handle_line(&tool_call(
+                    "services.metrics",
+                    json!({"service_id": "unit:worker", "from_unix_ms": NOW + 5, "limit": 3}),
+                ))
+                .await,
+        )
+        .expect("ranged metrics");
+        let text = ranged["result"]["content"][0]["text"]
+            .as_str()
+            .expect("text");
+        assert!(text.contains("\"truncated\":true"), "{text}");
+        assert_eq!(text.matches("\"sampled_at_unix_ms\"").count(), 3, "{text}");
+
+        let invalid_range: Value = serde_json::from_str(
+            &gateway
+                .handle_line(&tool_call(
+                    "services.metrics",
+                    json!({"service_id": "unit:worker", "from_unix_ms": "bad"}),
+                ))
+                .await,
+        )
+        .expect("invalid range");
+        assert!(invalid_range.get("error").is_some());
 
         let health: Value = serde_json::from_str(
             &gateway

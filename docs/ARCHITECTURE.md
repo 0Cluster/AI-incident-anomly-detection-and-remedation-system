@@ -6409,9 +6409,9 @@ The Java ingestion/AI stack was not changed in this increment.
 
 **Status:** Implemented and tested for the local slices; not a complete
 service-observability platform. systemd D-Bus discovery, container runtime
-APIs, HTTPS health checks, cgroup throttling metrics, a time-series database, a
-running Flink anomaly job, anomaly history in MCP, and the two-service
-acceptance demonstration are not implemented.
+APIs, HTTPS health checks, per-process network counters, a dedicated deployed
+time-series database, real log/trace stores, and long-term anomaly history in
+MCP are not implemented.
 
 #### Discovery and identity
 
@@ -6461,8 +6461,13 @@ bidirectional stream. The durable control store validates the snapshot against
 the registered agent/host, replaces that agent's previous snapshot, and keeps
 tenant-scoped service records. Memory-mode transport refuses the report with
 `service_inventory_requires_durable_store`. The `control.v1` API exposes
-`ListServices` and `GetService`, and the MCP gateway exposes `services.list`,
-`services.get`, and `services.inspect`.
+`ListServices`, `GetService`, and `QueryServiceMetrics`, and the MCP gateway
+exposes `services.list`, `services.get`, and `services.inspect`. `GetService`
+returns only the newest bounded in-memory samples; `QueryServiceMetrics` scans
+the append-only control journal over a tenant-scoped time range with a result
+cap, a record-scan cap, and an explicit `truncated` flag. The `services.metrics`
+MCP tool selects the durable range query when `from_unix_ms`, `to_unix_ms`, or
+`limit` is supplied.
 
 #### AI integration
 
@@ -6478,31 +6483,38 @@ them.
 tenant/host/service/instance/metric with a bounded window and bounded LRU series
 map. It emits a `ServiceAnomaly` carrying the observed value, baseline, score,
 severity, method, window size, detector version, and timestamp. A constant
-series uses a relative scale floor instead of dividing by zero. This is detector
-logic in `detection-engine`; it is not yet wired to a Kafka metrics topic or a
-Flink job.
+series uses a relative scale floor instead of dividing by zero. `ServiceAnomalyJob`
+wires this detector to the bounded Kafka `services.metrics.v1` source with keyed
+state, TTL, and emission cooldown, and writes `services.anomalies.v1`;
+incident creation is a downstream idempotent Java consumer. Cross-metric
+correlation and trend/seasonality remain.
 
 #### Time-series storage decision
 
-High-frequency samples are not written to MySQL. The control store keeps only
-the latest bounded inventory snapshot per agent. A Prometheus-compatible
-backend (Prometheus or VictoriaMetrics) is the intended long-term store, but no
-backend is deployed or verified here; there is no retention policy or query
-interface yet.
+High-frequency samples are not written to MySQL. The control store keeps the
+newest bounded samples per series in memory (32 per series) for the service view
+and names. The append-only control journal retains every accepted metric batch
+and is the durable local query source: `QueryServiceMetrics` scans it with a
+bounded result count and record-scan cap, returning `truncated` when either cap
+is hit. This is a durable query path, not a full time-series database: there is
+no downsampling, configurable retention, or indexed range access. A dedicated
+Prometheus-compatible backend remains the intended long-term store, but none is
+deployed or verified here.
 
 #### Verification
 
 ```text
-Rust   cargo fmt + clippy -D warnings PASS   255 tests, 0 failed
-Java   mvn test                             221 tests, 0 failures, 0 errors
-Python ruff + mypy PASS                     151 passed, 4 deselected
+Rust   cargo fmt + clippy -D warnings PASS   404 tests, 0 failed
+Java   mvn test                             302 tests, 0 failures, 0 errors (26 opt-in skipped)
+Python ruff + mypy PASS                     190 passed, 5 skipped
 ```
 
 New Rust tests cover /proc fixture discovery, identity stability, service
 grouping, truncation, kernel-thread exclusion, restart tracking, bounded
 sampling, CPU deltas, health thresholds and recovery, TCP/HTTP probes, durable
 inventory persistence/replacement, transport recording (durable and memory
-modes), control API list/get, and MCP service tools. New Java tests cover
+modes), control API list/get and durable metric range query, and MCP service
+tools. New Java tests cover
 stable-series suppression, spike detection, constant-series change detection,
 instance isolation, bounded series state, and invalid metrics/configs. New
 Python tests cover untrusted service evidence in the workflow and the FastAPI
@@ -6512,11 +6524,12 @@ endpoint.
 
 - systemd D-Bus and real container runtime discovery, plus manual logical
   service registration overrides.
-- Service-to-process relationship beyond instance grouping; listening ports.
-- PSI, network counters, and configurable collection intervals.
+- Service-to-process relationship beyond instance grouping; per-process network
+  counters.
 - HTTPS health checks with a verified CA.
-- MySQL service inventory/anomaly tables and a metrics backend.
-- A Flink 2.0 job, Kafka anomaly topic, correlation, and incident creation.
-- Anomaly history and service logs/traces in MCP.
+- A dedicated time-series store with downsampling/retention and indexed range
+  queries (the bounded durable journal query is implemented).
+- Cross-metric correlation, trend/seasonality, long-term anomaly history, and
+  service logs/traces in MCP.
 - Live AI-to-MCP service diagnostics.
 - Two-example-service acceptance demonstration.

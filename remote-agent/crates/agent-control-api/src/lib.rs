@@ -48,6 +48,7 @@ pub const API_TOKEN_PREFIX: &str = "ctl_";
 pub const MAX_HOSTS_PER_RESPONSE: usize = 1_000;
 pub const MAX_AGENTS_PER_HOST: usize = 256;
 pub const MAX_API_TOKEN_CHARS: usize = 128;
+pub const DEFAULT_METRIC_QUERY_LIMIT: usize = 256;
 
 /// The tenant a caller authenticated as. Injected into every request by
 /// [`ApiAuth`] and compared with the tenant named in the request body.
@@ -301,6 +302,11 @@ fn pressure_view(pressure: &agent_control::ManagedPressure) -> v1::ServicePressu
         memory_present: pressure.memory_some_avg10.is_some(),
         io_present: pressure.io_some_avg10.is_some(),
     }
+}
+
+/// Public projection used by the read-only control API subset.
+pub fn metric_view_from(sample: &ManagedMetricSample) -> v1::ServiceMetricView {
+    metric_view(sample)
 }
 
 fn metric_view(sample: &ManagedMetricSample) -> v1::ServiceMetricView {
@@ -932,6 +938,36 @@ impl v1::control_api_server::ControlApi for ControlApi {
         Ok(Response::new(v1::ServiceResponse {
             api_version: API_VERSION,
             service: Some(view),
+        }))
+    }
+
+    async fn query_service_metrics(
+        &self,
+        request: Request<v1::QueryServiceMetricsRequest>,
+    ) -> Result<Response<v1::QueryServiceMetricsResponse>, Status> {
+        let message = request.get_ref();
+        require_version(message.api_version)?;
+        require_tenant(&request, &message.tenant_id)?;
+        let limit = if message.limit == 0 {
+            DEFAULT_METRIC_QUERY_LIMIT
+        } else {
+            (message.limit as usize).min(agent_control::MAX_METRIC_QUERY_RESULTS)
+        };
+        let result = lock(&self.control)?
+            .store()
+            .query_service_metrics(
+                &message.tenant_id,
+                &message.service_id,
+                message.from_unix_ms,
+                (message.to_unix_ms != 0).then_some(message.to_unix_ms),
+                limit,
+            )
+            .map_err(|error| ControlApiError::Control(error.into()).status())?;
+        Ok(Response::new(v1::QueryServiceMetricsResponse {
+            api_version: API_VERSION,
+            metrics: result.samples.iter().map(metric_view).collect(),
+            truncated: result.truncated,
+            scanned_records: result.scanned_records,
         }))
     }
 
@@ -2006,6 +2042,123 @@ mod tests {
                 v1::ListServicesRequest {
                     api_version: API_VERSION,
                     tenant_id: "tenant-a".to_owned(),
+                },
+                TOKEN_B,
+            ))
+            .await;
+        assert_eq!(
+            other.expect_err("tenant mismatch").code(),
+            tonic::Code::PermissionDenied
+        );
+    }
+
+    #[tokio::test]
+    async fn durable_metric_query_is_bounded_and_tenant_scoped() {
+        use agent_control::{ManagedMetricSample, ManagedPressure};
+
+        fn sample(at: u64) -> ManagedMetricSample {
+            ManagedMetricSample {
+                service_id: "unit:worker".to_owned(),
+                instance_id: "inst-1".to_owned(),
+                pid: 10,
+                sampled_at_unix_ms: at,
+                cpu_percent: Some(1.25),
+                rss_kib: Some(2_048),
+                threads: Some(4),
+                fd_count: Some(7),
+                uptime_ms: Some(60_000),
+                vsz_kib: Some(4_096),
+                io_read_bytes: Some(100),
+                io_write_bytes: Some(200),
+                pressure: Some(ManagedPressure {
+                    cpu_some_avg10: Some(0.5),
+                    memory_some_avg10: None,
+                    io_some_avg10: Some(1.0),
+                }),
+            }
+        }
+
+        let dir = TempDir::new();
+        let mut store = seeded(&dir.store_path());
+        for index in 0..5u64 {
+            let at = NOW + index;
+            store
+                .record_service_metrics("tenant-a", "host-1", "agent-1", at, vec![sample(at)])
+                .expect("metrics");
+        }
+
+        let (mut client, _) = start_api(store, PolicyEffect::Allow).await;
+        let bounded = client
+            .query_service_metrics(authed(
+                v1::QueryServiceMetricsRequest {
+                    api_version: API_VERSION,
+                    tenant_id: "tenant-a".to_owned(),
+                    service_id: "unit:worker".to_owned(),
+                    from_unix_ms: NOW,
+                    to_unix_ms: 0,
+                    limit: 2,
+                },
+                TOKEN_A,
+            ))
+            .await
+            .expect("query")
+            .into_inner();
+        assert_eq!(bounded.metrics.len(), 2);
+        assert!(bounded.truncated);
+        assert_eq!(bounded.metrics[0].sampled_at_unix_ms, NOW);
+        assert_eq!(bounded.metrics[0].rss_kib, 2_048);
+        assert_eq!(
+            bounded.metrics[0]
+                .pressure
+                .as_ref()
+                .expect("pressure")
+                .cpu_some_avg10,
+            0.5
+        );
+
+        let all = client
+            .query_service_metrics(authed(
+                v1::QueryServiceMetricsRequest {
+                    api_version: API_VERSION,
+                    tenant_id: "tenant-a".to_owned(),
+                    service_id: "unit:worker".to_owned(),
+                    from_unix_ms: NOW,
+                    to_unix_ms: NOW + 3,
+                    limit: 0,
+                },
+                TOKEN_A,
+            ))
+            .await
+            .expect("range")
+            .into_inner();
+        assert_eq!(all.metrics.len(), 4);
+        assert!(!all.truncated);
+
+        let reversed = client
+            .query_service_metrics(authed(
+                v1::QueryServiceMetricsRequest {
+                    api_version: API_VERSION,
+                    tenant_id: "tenant-a".to_owned(),
+                    service_id: "unit:worker".to_owned(),
+                    from_unix_ms: NOW + 5,
+                    to_unix_ms: NOW,
+                    limit: 10,
+                },
+                TOKEN_A,
+            ))
+            .await
+            .expect_err("reversed");
+        assert_eq!(reversed.code(), tonic::Code::InvalidArgument);
+
+        let other = client
+            .query_service_metrics(authed(
+                v1::QueryServiceMetricsRequest {
+                    api_version: API_VERSION,
+                    tenant_id: "tenant-a".to_owned(),
+                    service_id: "unit:worker".to_owned(),
+                    from_unix_ms: NOW,
+                    to_unix_ms: 0,
+                    limit: 10,
                 },
                 TOKEN_B,
             ))

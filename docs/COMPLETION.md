@@ -9,7 +9,7 @@ per-item state is tracked in [plan.md](plan.md).
 
 | Suite | Result |
 |-------|--------|
-| Rust workspace (`cargo test --workspace`) | 402 passed, 0 failed |
+| Rust workspace (`cargo test --workspace`) | 404 passed, 0 failed |
 | Rust `cargo fmt --check` / `clippy -D warnings` | clean |
 | Java (`mvn test`) | 302 tests, 0 failures, 0 errors, 26 opt-in skipped |
 | Python (`pytest -q`, default env) | 190 passed, 5 skipped (Qdrant/Redis/live provider absent) |
@@ -125,13 +125,13 @@ local host, measured with `getrusage(RUSAGE_CHILDREN)`: maximum RSS 12.5 MiB,
 
 ## Remaining local work (tracked in plan.md)
 
-- `jobs.completed.v1` and a separate `events.normalized.v1` contract.
 - Runtime-persisted detection rules, cross-metric correlation, and
   trend/seasonality in the anomaly detector.
-- Real log/trace stores behind `services.logs`/`services.traces`.
-- Agent metric producer to `services.metrics.v1`, and the Rust control store's
-  MySQL migration.
-- Frame-level fault proxy, control-plane restart, and soak/load tests in the
-  fleet harness.
+- A dedicated time-series store with downsampling/retention (the bounded
+  durable journal query and MCP/control API path are implemented), and real
+  log/trace stores behind `services.logs`/`services.traces`.
+- The Rust control store's MySQL migration.
+- Soak/load and lost-acknowledgement/revocation-during-execution cases in the
+  fleet harness (frame-level fault injection and control-plane restart are done).
 - The full discovery → anomaly → incident → AI → diagnostics acceptance
   fixture.

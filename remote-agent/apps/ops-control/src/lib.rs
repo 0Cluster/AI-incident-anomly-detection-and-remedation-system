@@ -84,6 +84,15 @@ impl TenantMessage for v1::GetServiceRequest {
     }
 }
 
+impl TenantMessage for v1::QueryServiceMetricsRequest {
+    fn api_version(&self) -> u32 {
+        self.api_version
+    }
+    fn tenant_id_value(&self) -> &str {
+        &self.tenant_id
+    }
+}
+
 impl TenantMessage for v1::ListHostsRequest {
     fn api_version(&self) -> u32 {
         self.api_version
@@ -156,6 +165,39 @@ impl v1::control_api_server::ControlApi for StoreControlApi {
         Ok(tonic::Response::new(v1::ServiceResponse {
             api_version: 1,
             service: view,
+        }))
+    }
+
+    async fn query_service_metrics(
+        &self,
+        request: tonic::Request<v1::QueryServiceMetricsRequest>,
+    ) -> Result<tonic::Response<v1::QueryServiceMetricsResponse>, tonic::Status> {
+        let tenant = Self::tenant(&request)?;
+        let message = request.get_ref();
+        let limit = if message.limit == 0 {
+            agent_control_api::DEFAULT_METRIC_QUERY_LIMIT
+        } else {
+            (message.limit as usize).min(agent_control::MAX_METRIC_QUERY_RESULTS)
+        };
+        let result = self.store_value(|store| {
+            store.query_service_metrics(
+                &tenant,
+                &message.service_id,
+                message.from_unix_ms,
+                (message.to_unix_ms != 0).then_some(message.to_unix_ms),
+                limit,
+            )
+        })?;
+        let result = result.map_err(|error| tonic::Status::invalid_argument(error.to_string()))?;
+        Ok(tonic::Response::new(v1::QueryServiceMetricsResponse {
+            api_version: 1,
+            metrics: result
+                .samples
+                .iter()
+                .map(agent_control_api::metric_view_from)
+                .collect(),
+            truncated: result.truncated,
+            scanned_records: result.scanned_records,
         }))
     }
 
