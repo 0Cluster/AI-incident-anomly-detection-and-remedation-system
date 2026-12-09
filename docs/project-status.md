@@ -766,6 +766,18 @@ timeline from `GET /api/v1/jobs/{id}/timeline` (tenant-scoped, limit capped at
 console can use the OIDC browser session with its CSRF token, or the header
 test seam when sessions are not configured.
 
+#### Incident → AI process-level acceptance
+
+`scripts/incident-ai-acceptance.py` runs the real ingestion, AI-analyst, and
+operations-service processes without Kafka, MySQL, or Redis. It creates and
+transitions an incident, reads it back through the facade as the owning tenant,
+confirms another tenant gets 404, runs an AI investigation with a tenant-bound
+trace, reads the persisted findings, and approves a `service.restart` job. The
+run exposed and fixed an adapter path bug (`/v1/incidents` vs
+`/api/v1/incidents`). The AI workflow intentionally stops at root-cause
+assessment because the Java boundary forwards no proposal or approval
+authority; execution authorization stays with the operator and control plane.
+
 #### OIDC/JWT authentication
 
 The Rust control API can authenticate callers with OIDC/JWT bearer tokens via

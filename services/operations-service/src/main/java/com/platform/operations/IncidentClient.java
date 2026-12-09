@@ -97,17 +97,17 @@ public final class IncidentClient {
     }
 
     public JsonNode list(String tenantId) {
-        return fetch(tenantId, "v1/incidents");
+        return fetch(tenantId, "api/v1/incidents");
     }
 
     public JsonNode incident(String tenantId, String incidentId) {
         validateId(incidentId, "incident_id");
-        return fetch(tenantId, "v1/incidents/" + incidentId);
+        return fetch(tenantId, "api/v1/incidents/" + incidentId);
     }
 
     public JsonNode timeline(String tenantId, String incidentId) {
         validateId(incidentId, "incident_id");
-        return fetch(tenantId, "v1/incidents/" + incidentId + "/timeline");
+        return fetch(tenantId, "api/v1/incidents/" + incidentId + "/timeline");
     }
 
     private JsonNode fetch(String tenantId, String path) {

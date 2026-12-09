@@ -59,9 +59,9 @@ class IncidentClientTest {
         assertThat(client.incident("tenant-a", "inc-1").isObject()).isTrue();
         assertThat(client.timeline("tenant-a", "inc-1").isObject()).isTrue();
         assertThat(stub.urls).containsExactly(
-                "http://127.0.0.1:8080/v1/incidents",
-                "http://127.0.0.1:8080/v1/incidents/inc-1",
-                "http://127.0.0.1:8080/v1/incidents/inc-1/timeline");
+                "http://127.0.0.1:8080/api/v1/incidents",
+                "http://127.0.0.1:8080/api/v1/incidents/inc-1",
+                "http://127.0.0.1:8080/api/v1/incidents/inc-1/timeline");
         assertThat(stub.tenants).containsOnly("tenant-a");
         assertThat(stub.authorizations).containsOnly("secret-token");
         assertThat(stub.timeout).isEqualTo(Duration.ofSeconds(3));

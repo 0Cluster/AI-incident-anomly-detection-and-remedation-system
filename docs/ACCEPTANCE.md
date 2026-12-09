@@ -65,6 +65,7 @@ Live dependency runs (rootless Podman, containers removed afterwards):
 | Bounded fleet soak | three agents × 20 jobs (60 total) complete create → authorize → dispatch → result → verification with no rejected results or lost jobs |
 | Operator console read views | exact-allowlist asset test asserts the Services, Investigations, and Incidents tabs and their loaders are served; service detail, investigation, incident (list/detail/timeline), and bounded per-job timeline (`limit` ≤ 200, tenant-scoped) read routes are covered by the service-metadata, incident-client, and operations API tests |
 | Durable admission (202) | with a durable store, the event is persisted before 202; a failed persist returns 503 `urn:problem:ingestion:durability-unavailable` with `Retry-After: 1`; a full queue does not persist |
+| Incident → AI acceptance (`scripts/incident-ai-acceptance.py`) | three real local processes (ingestion, AI analyst, operations facade) with no broker or database: incident create/transition, facade list/detail/timeline with evidence, AI investigation whose tenant-bound trace reaches `ROOT_CAUSE_ASSESSMENT`, persisted findings read-back, tenant isolation, and an authorized `service.restart` job with a `grant_issued` timeline event |
 
 ## Service-discovery acceptance fixture
 
@@ -78,9 +79,40 @@ restarting the unit and killing/starting the container. Result:
 ```
 
 This covers discovery, mapping, metrics, health transitions, and restart
-detection in about 30 seconds. Incident creation, AI investigation, remote
-diagnostics, and root-cause assessment in the same fixture remain open; they
-are covered separately by fixture-backed suites.
+detection in about 30 seconds. The same Podman/systemd fixture does not create
+incidents or run AI investigations; those are covered by the separate
+`scripts/incident-ai-acceptance.py` process-level fixture below.
+
+## Incident → AI investigation acceptance fixture
+
+`scripts/incident-ai-acceptance.py` starts three real local processes without
+Kafka, MySQL, or Redis:
+
+- `ingestion-service` with `INGESTION_KAFKA_ENABLED=false`,
+  `INGESTION_CONSUMER_ENABLED=false`, `INGESTION_PERSISTENCE_ENABLED=false`,
+  and `INGESTION_RATE_LIMIT_ENABLED=false`;
+- `ai-analyst` with the mock LLM provider and hash embeddings under a bearer
+  token mapped to one tenant;
+- `operations-service` with `OPS_INCIDENT_URL` and
+  `OPS_AI_INVESTIGATION_URL` pointed at the two processes above.
+
+It creates an incident (`OPEN`, version 0), transitions it to `INVESTIGATING`
+with an evidence reference, reads list/detail/timeline back through the
+operations facade, and confirms another tenant receives 404. It then runs an
+AI investigation through the facade, checks the stored record keeps the
+tenant-bound `trace_id` and `ai_body`, and submits/approves a `service.restart`
+job whose timeline contains `grant_issued`. Result:
+
+```json
+{"incident_id":"inc-...","incident_status":"INVESTIGATING","timeline_events":2,
+ "investigation_status":"insufficient_evidence","investigation_root_cause":"confirmed",
+ "ai_states":7,"job_id":"job-...","job_state":"AUTHORIZED","tenant_isolation":"enforced"}
+```
+
+The investigation stops at `insufficient_evidence` by design: the Java
+boundary forwards incident id, summary, and evidence only, so the AI fixture
+cannot propose, approve, or execute anything itself. The separate job path is
+authorized by an explicit operator approval.
 
 ## Root helper on a KVM guest
 

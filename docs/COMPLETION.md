@@ -108,6 +108,27 @@ passed the configured AI investigation client into the HTTP boundary. A failed
 method check now raises an internal signal instead of sending a response and
 continuing, which removes a double-send path.
 
+### Live incident → AI acceptance fixture
+
+Before: the Java incident, AI investigation, and job paths were each covered by
+fixture-backed tests, but no single run exercised real processes across the
+boundary.
+
+Implemented: `scripts/incident-ai-acceptance.py` starts real ingestion,
+AI-analyst, and operations-service processes with no Kafka, MySQL, or Redis.
+It creates and transitions an incident, reads list/detail/timeline back through
+the operations facade (including the evidence reference and another tenant
+receiving 404), runs an AI investigation, verifies the stored record keeps the
+tenant-bound `trace_id` and AI body, and submits/approves a `service.restart`
+job whose timeline contains `grant_issued`. The fixture found and fixed one
+real bug: the incident adapter requested `/v1/incidents` while the ingestion
+service serves `/api/v1/incidents`, so every proxied read was a 404.
+
+The investigation stops at `insufficient_evidence` by design: the Java boundary
+forwards only incident id, summary, and evidence, so the AI fixture has no
+proposal, approval, or execution authority. Job authorization remains an
+explicit operator action.
+
 ## Resource measurement
 
 Debug build, one-shot `node-agent --operation host.uptime.inspect` on the

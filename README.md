@@ -637,37 +637,37 @@ in this repository) or external (needs infrastructure or credentials).
 1. **Full acceptance fixture (local):** two discovered services → anomaly →
    idempotent incident → AI investigation → read-only diagnostics → evidence →
    typed proposal → approval → authorized `service.restart` → verification →
-   incident resolution, as one reproducible scenario.
-2. **Live Java incident → AI integration (local):** authenticated context,
-   delegated tenant, trace propagation, and persisted findings (the boundary
-   and store exist; the live path is the gap).
-3. **Live AI → MCP/control evidence (local):** replace fixture evidence with
+   incident resolution, as one reproducible scenario. The process-level
+   `scripts/incident-ai-acceptance.py` already covers incident → facade →
+   AI investigation → evidence read-back → authorized job; remote agent
+   execution, post-execution verification, and incident resolution remain.
+2. **Live AI → MCP/control evidence (local):** replace fixture evidence with
    authenticated read-only tools for services, hosts, metrics and health.
 
 ### Then - evidence and storage
 
-4. **Time-series hardening (local):** the bounded durable journal query is
+3. **Time-series hardening (local):** the bounded durable journal query is
    implemented; add downsampling/retention and a replaceable dedicated store
    behind the same interface before treating it as a time-series backend.
-5. **Real log and trace stores (local):** collect, retain, query and tenant-scope
+4. **Real log and trace stores (local):** collect, retain, query and tenant-scope
    them before `services.logs`/`services.traces` can return evidence.
-6. **OTel SDK instrumentation and cross-plane correlation (local):** incident →
+5. **OTel SDK instrumentation and cross-plane correlation (local):** incident →
    investigation → MCP call → job → agent → grant in one trace; a deployed
    collector remains external.
-7. **RAG evaluation (local + external):** a real embedding provider and an
+6. **RAG evaluation (local + external):** a real embedding provider and an
    evaluation set with measured retrieval quality; the deterministic hash
    adapter stays a test fixture.
 
 ### Then - control-plane and identity hardening
 
-8. **MCP calling-service identity and signed tenant delegation (local):**
+7. **MCP calling-service identity and signed tenant delegation (local):**
    replace the fixed tenant bearer with authenticated service identity.
-9. **Rust control-store MySQL migration and full entity coverage (local):**
+8. **Rust control-store MySQL migration and full entity coverage (local):**
    one authoritative relational design with recovery tests.
-10. **Full job state machine and attempt lifecycle (local):** the remaining
+9. **Full job state machine and attempt lifecycle (local):** the remaining
     states beyond the verified subset.
-11. **gRPC ingestion (local):** the HTTP boundary is implemented; gRPC is not.
-12. **Backup/restore and a tenant-isolation acceptance suite (local):** MySQL,
+10. **gRPC ingestion (local):** the HTTP boundary is implemented; gRPC is not.
+11. **Backup/restore and a tenant-isolation acceptance suite (local):** MySQL,
     Qdrant, object storage, agent journals, certificates and signing keys.
 
 ### External - needs infrastructure or credentials
