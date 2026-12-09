@@ -26,7 +26,7 @@ mode only permits plan files there. A build agent should mirror it to
 
 ```text
 Rust    cargo fmt --check + clippy -D warnings PASS   407 tests, 0 failed
-Java    mvn test                                      303 tests, 0 failures, 0 errors (26 opt-in skipped)
+Java    mvn test                                      307 tests, 0 failures, 0 errors (26 opt-in skipped)
 Python  ruff check + mypy PASS                        190 passed, 5 skipped (no Qdrant/Redis/live provider)
 MySQL   V4 JDBC integration (real 8.0.40 container)   2 tests passed
 Sandbox unprivileged ops-helper sandbox-check         Landlock ABI 10, seccomp, caps dropped
@@ -55,7 +55,7 @@ and Trino were last verified in earlier increments, not in the service increment
 | 6 OIDC/JWT | [~] local | Rust `agent-authn` + `OidcAuth`; Java `OidcAuthenticator`; browser login with PKCE, bounded sessions, and CSRF; loopback JWKS issuer fixture exercised by both verifiers for real HTTP fetch, rotation, and fail-closed revocation, plus exact role checks; a production IdP and refresh/revocation remain |
 | 7 Real helper | [x] local | `ops-helper` binary with peer UID check, grant verification, bounded `/proc` backend, hash-chained audit, and a real Landlock+seccomp+capability-drop sandbox verified unprivileged (ABI 10); one narrow mutating `service.restart` with an exact unit allowlist, direct `systemctl` execution, bounded timeout, unknown-outcome handling, post-execution active-state verification, and node-agent-to-helper forwarding over the Unix socket; installed as a socket-activated root systemd service on a KVM guest (Landlock ABI 11) and verified there: allowlisted restart changed the unit's `MainPID`, non-allowlisted denial, read-only diagnostics, `verified` result, audit chain; cross-UID rejection and install scripts remain |
 | 8 Fleet harness | [~] local | `agent-fleet-tests`: 3 in-process agents with separate identities/enrollments/channels, denied-enrollment isolation, aborted-agent unknown-outcome reconciliation, no blind retry, and a deterministic frame-level fault proxy (drop/duplicate/reorder assignments and results); two-VM KVM split, real network partition, control-plane restart, and a bounded 60-job in-process soak exercised; sustained high-rate load remains |
-| 9 Frontend | [~] local | allowlisted console with jobs/approvals/audit/operations, tenant-scoped service detail (health, instances, recent anomalies), investigation findings, and a bounded per-job lifecycle timeline, plus OIDC login, bounded sessions, and CSRF-aware mutations; incident timeline/evidence and agent-side attempt/result views remain |
+| 9 Frontend | [~] local | allowlisted console with jobs/approvals/audit/operations, tenant-scoped service detail (health, instances, recent anomalies), investigation findings, incidents with timeline/evidence, and a bounded per-job lifecycle timeline, plus OIDC login, bounded sessions, and CSRF-aware mutations; host/agent and agent-side attempt/result views remain |
 | 10 Acceptance/docs | [~] local | `docs/ACCEPTANCE.md` records executed suites and the external split; multi-VPS, hosted providers, HSM, and host-root helper proof remain external |
 
 ## Hard constraints (unchanged)
@@ -179,7 +179,8 @@ tests that exist now, not documentation claims.
       client forwards incident evidence (validated evidence array) to the AI
       service with timeouts, redaction, and normalized errors; results and
       failures are stored per tenant/incident (V6) and exposed through
-      POST/GET /api/v1/investigations when OPS_AI_INVESTIGATION_URL is configured
+      POST/GET /api/v1/investigations; `OpsApp` passes the configured client
+      into the HTTP boundary when `OPS_AI_INVESTIGATION_URL` is set
 - [x] Live Java-to-AI trace and tenant binding: the facade forwards a valid W3C
       `traceparent`, the Python workflow continues that trace and returns its
       `trace_id`, and the response tenant must equal the caller's tenant or the
@@ -421,7 +422,7 @@ tests that exist now, not documentation claims.
 
 ## N. Testing and performance
 
-- [x] Unit/integration tests (Rust 407, Java 303 with 26 opt-in skipped, Python
+- [x] Unit/integration tests (Rust 407, Java 307 with 26 opt-in skipped, Python
       190 passed with 5 opt-in skipped)
 - [x] Loopback mTLS, Unix socket, MySQL, Kafka integration tests
 - [x] Replay/tamper/tenant/revocation/approval/prompt-injection cases
@@ -672,11 +673,14 @@ foundation.
 
 - Implemented: allowlisted single-page console with jobs, approvals, audit,
   operations, service detail (health checks, instances, recent anomalies),
-  investigation findings, and a bounded per-job lifecycle timeline, OIDC login,
-  bounded sessions, and CSRF-aware mutations; tenant-scoped incident and
-  investigation APIs; bounded service metadata reads.
-- Remaining: host/agent views, incident timeline and evidence views, agent-side
-  attempt/result views, and deployment of the console beyond loopback.
+  investigation findings, incidents with timeline/evidence, and a bounded
+  per-job lifecycle timeline, OIDC login, bounded sessions, and CSRF-aware
+  mutations; tenant-scoped incident and investigation APIs; bounded service
+  metadata reads. The facade proxies bounded read-only incident reads through
+  `OPS_INCIDENT_URL` (optional `OPS_INCIDENT_TOKEN`) and now actually passes
+  the configured AI investigation client into the HTTP boundary.
+- Remaining: host/agent views, agent-side attempt/result views, and deployment
+  of the console beyond loopback.
 
 ## Batch 10 — Acceptance, docs, validation (§12)
 

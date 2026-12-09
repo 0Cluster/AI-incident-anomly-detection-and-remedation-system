@@ -11,7 +11,7 @@ per-item state is tracked in [plan.md](plan.md).
 |-------|--------|
 | Rust workspace (`cargo test --workspace`) | 407 passed, 0 failed |
 | Rust `cargo fmt --check` / `clippy -D warnings` | clean |
-| Java (`mvn test`) | 303 tests, 0 failures, 0 errors, 26 opt-in skipped |
+| Java (`mvn test`) | 307 tests, 0 failures, 0 errors, 26 opt-in skipped |
 | Python (`pytest -q`, default env) | 190 passed, 5 skipped (Qdrant/Redis/live provider absent) |
 | `ops-helper sandbox-check` (read-only) | allowed reads succeed; write, outside read, exec, socket, fork denied (Landlock ABI 10) |
 | `ops-helper sandbox-check --profile service-control` | fixed binary runs; another binary, writes, and TCP connect denied; seccomp + capability drop + Landlock active |
@@ -97,11 +97,16 @@ detail and investigation records were available only through the API.
 
 Implemented: Services and Investigations views over the existing tenant-scoped
 facade, rendering health checks, instances, recent anomalies, and persisted
-investigation findings. A new bounded `GET /api/v1/jobs/{id}/timeline` returns
-the job's audit trail (limit capped at 200, tenant-scoped) and the console shows
-it with the job state, operation, decision, approval, grant, and request digest.
-A failed method check now raises an internal signal instead of sending a
-response and continuing, which removes a double-send path.
+investigation findings. A bounded read-only `IncidentClient` (`OPS_INCIDENT_URL`,
+optional `OPS_INCIDENT_TOKEN`) proxies tenant-scoped incident list, detail, and
+timeline reads, and the Incidents view renders the timeline and evidence
+references. A new bounded `GET /api/v1/jobs/{id}/timeline` returns the job's
+audit trail (limit capped at 200, tenant-scoped) and the console shows it with
+the job state, operation, decision, approval, grant, and request digest. The
+same wiring change fixes `OpsApp`, which previously constructed but never
+passed the configured AI investigation client into the HTTP boundary. A failed
+method check now raises an internal signal instead of sending a response and
+continuing, which removes a double-send path.
 
 ## Resource measurement
 

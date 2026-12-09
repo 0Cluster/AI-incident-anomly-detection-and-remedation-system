@@ -32,6 +32,7 @@
     <button data-view="operations">Operations</button>
     <button data-view="services">Services</button>
     <button data-view="investigations">Investigations</button>
+    <button data-view="incidents">Incidents</button>
   </nav>
 
   <main>
@@ -110,6 +111,17 @@
           <tbody id="investigations-body"></tbody>
         </table>
         <p class="muted">Investigations are read-only here; the AI cannot approve or execute work.</p>
+      </div>
+    </section>
+
+    <section id="view-incidents" class="view hidden">
+      <div class="panel">
+        <h2>Incidents</h2>
+        <table>
+          <thead><tr><th>Incident</th><th>Service</th><th>Status</th><th>Severity</th><th>Version</th><th>Updated</th><th></th></tr></thead>
+          <tbody id="incidents-body"></tbody>
+        </table>
+        <p class="muted">Read-only via the incident service; timeline entries show actor, transition and evidence reference.</p>
       </div>
     </section>
   </main>

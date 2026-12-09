@@ -84,12 +84,14 @@ class OpsHttpApiTest {
                 .contains("frame-ancestors 'none'");
         assertThat(index.body()).contains("Operations Console");
         assertThat(index.body()).contains("data-view=\"services\"");
+        assertThat(index.body()).contains("data-view=\"incidents\"");
         assertThat(index.body()).contains("data-view=\"investigations\"");
 
         HttpResponse<String> script = staticRequest("GET", "/app.js");
         assertThat(script.statusCode()).isEqualTo(200);
         assertThat(script.body()).contains("async function loadServices");
         assertThat(script.body()).contains("async function loadInvestigations");
+        assertThat(script.body()).contains("async function loadIncidents");
         assertThat(staticRequest("GET", "/styles.css").statusCode()).isEqualTo(200);
 
         // Exact allowlist: traversal and unknown assets are not served.

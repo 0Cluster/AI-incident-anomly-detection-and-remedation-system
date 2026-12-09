@@ -6505,7 +6505,7 @@ deployed or verified here.
 
 ```text
 Rust   cargo fmt + clippy -D warnings PASS   407 tests, 0 failed
-Java   mvn test                             303 tests, 0 failures, 0 errors (26 opt-in skipped)
+Java   mvn test                             307 tests, 0 failures, 0 errors (26 opt-in skipped)
 Python ruff + mypy PASS                     190 passed, 5 skipped
 ```
 

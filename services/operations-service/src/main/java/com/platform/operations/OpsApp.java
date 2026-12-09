@@ -42,8 +42,20 @@ public final class OpsApp {
         int burst = Integer.parseInt(System.getenv().getOrDefault("OPS_RATE_LIMIT_BURST", "60"));
         startRetention(metadata);
         OperatorSession sessions = sessions(mapper);
+        IncidentClient incidents = IncidentClient.fromEnvironment();
         HttpServer server =
-                new OpsHttpApi(mapper, service, oidc, tracing, metadata, sessions)
+                new OpsHttpApi(
+                                mapper,
+                                service,
+                                oidc,
+                                tracing,
+                                metadata,
+                                sessions,
+                                new TenantRateLimiter(
+                                        new TenantRateLimiter.Config(rate, burst)),
+                                new OpsMetrics(),
+                                investigations,
+                                incidents)
                         .createServer(port);
         server.start();
         System.out.println("operations-service listening on 127.0.0.1:" + port

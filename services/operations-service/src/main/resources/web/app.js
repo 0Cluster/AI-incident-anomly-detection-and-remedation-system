@@ -373,6 +373,69 @@ async function showInvestigation(incidentId) {
   ]);
 }
 
+async function loadIncidents() {
+  const data = await api("/incidents");
+  const body = $("incidents-body");
+  body.replaceChildren();
+  for (const incident of data.incidents || []) {
+    const row = document.createElement("tr");
+    cell(row, shortId(incident.incident_id)).title = incident.incident_id;
+    cell(row, incident.service_name);
+    cell(row, incident.status);
+    cell(row, incident.severity);
+    cell(row, incident.version);
+    cell(row, incident.updated_at);
+    const actions = cell(row, "");
+    actions.appendChild(button("Details", "", () => showIncident(incident.incident_id)));
+    body.appendChild(row);
+  }
+}
+
+async function showIncident(incidentId) {
+  const detail = await api("/incidents/" + encodeURIComponent(incidentId));
+  let events = [];
+  try {
+    events = (await api(
+      "/incidents/" + encodeURIComponent(incidentId) + "/timeline"
+    )).events || [];
+  } catch (_) {
+    events = [];
+  }
+  const incident = detail.incident || {};
+  showDetail("Incident " + incidentId, [
+    detailTable(
+      ["Field", "Value"],
+      [
+        ["Service", incident.service_name],
+        ["Title", incident.title],
+        ["Status", incident.status],
+        ["Severity", incident.severity],
+        ["Owner", incident.owner_id],
+        ["Evidence", incident.evidence_ref],
+        ["Dedupe key", incident.dedupe_key],
+        ["Version", incident.version],
+        ["Created", incident.created_at],
+        ["Updated", incident.updated_at],
+        ["Resolved", incident.resolved_at],
+      ]
+    ),
+    detailSection("Timeline"),
+    events.length
+      ? detailTable(
+          ["#", "Event", "Transition", "Actor", "Evidence", "Recorded"],
+          events.map((event) => [
+            event.sequence,
+            event.event_type,
+            (event.from_status || "-") + " -> " + (event.to_status || "-"),
+            event.actor,
+            event.evidence_ref,
+            event.recorded_at,
+          ])
+        )
+      : detailJson({ events: "no timeline entries recorded" }),
+  ]);
+}
+
 async function submitJob(event) {
   event.preventDefault();
   const status = $("job-submit-status");
@@ -406,6 +469,7 @@ async function refresh() {
     if (state.view === "operations") await loadOperations();
     if (state.view === "services") await loadServices();
     if (state.view === "investigations") await loadInvestigations();
+    if (state.view === "incidents") await loadIncidents();
     setStatus(status, "Updated " + new Date().toLocaleTimeString(), "ok");
   } catch (error) {
     if (error.status === 401 && !state.token) {

@@ -51,6 +51,7 @@ public final class OpsHttpApi {
     private final TenantRateLimiter rateLimiter;
     private final OpsMetrics metrics;
     private final InvestigationClient investigations;
+    private final IncidentClient incidents;
 
     public OpsHttpApi(ObjectMapper mapper, OpsService service) {
         this(mapper, service, null, null, null, null);
@@ -111,6 +112,22 @@ public final class OpsHttpApi {
             TenantRateLimiter rateLimiter,
             OpsMetrics metrics,
             InvestigationClient investigations) {
+        this(mapper, service, oidc, tracing, metadataRepository, sessions, rateLimiter, metrics,
+                investigations, null);
+    }
+
+    OpsHttpApi(
+            ObjectMapper mapper,
+            OpsService service,
+            OidcAuthenticator oidc,
+            Tracing tracing,
+            ServiceMetadataRepository metadataRepository,
+            OperatorSession sessions,
+            TenantRateLimiter rateLimiter,
+            OpsMetrics metrics,
+            InvestigationClient investigations,
+            IncidentClient incidents) {
+        this.incidents = incidents;
         this.investigations = investigations;
         this.rateLimiter = rateLimiter;
         this.metrics = metrics;
@@ -316,7 +333,44 @@ public final class OpsHttpApi {
                     send(exchange, 200, mapper.writeValueAsBytes(
                             Pagination.from(exchange).page(service.audit(tenant), "events")));
                 }
+                case "/api/v1/incidents" -> {
+                    requireMethod(exchange, method, "GET");
+                    if (incidents == null) {
+                        fail(exchange, 404, "incidents_not_configured");
+                        return;
+                    }
+                    try {
+                        send(exchange, 200, mapper.writeValueAsBytes(incidents.list(tenant)));
+                    } catch (IncidentClient.IncidentException error) {
+                        incidentFailure(exchange, error);
+                    }
+                }
                 default -> {
+                    if (path.startsWith("/api/v1/incidents/")) {
+                        requireMethod(exchange, method, "GET");
+                        if (incidents == null) {
+                            fail(exchange, 404, "incidents_not_configured");
+                            return;
+                        }
+                        String rest = path.substring("/api/v1/incidents/".length());
+                        int slash = rest.indexOf('/');
+                        String incidentId = slash < 0 ? rest : rest.substring(0, slash);
+                        String action = slash < 0 ? "" : rest.substring(slash + 1);
+                        try {
+                            if (action.isEmpty()) {
+                                send(exchange, 200, mapper.writeValueAsBytes(
+                                        incidents.incident(tenant, incidentId)));
+                            } else if (action.equals("timeline")) {
+                                send(exchange, 200, mapper.writeValueAsBytes(
+                                        incidents.timeline(tenant, incidentId)));
+                            } else {
+                                fail(exchange, 404, "not_found");
+                            }
+                        } catch (IncidentClient.IncidentException error) {
+                            incidentFailure(exchange, error);
+                        }
+                        return;
+                    }
                     if (path.startsWith("/api/v1/investigations/")) {
                         requireMethod(exchange, method, "GET");
                         String incidentId = path.substring("/api/v1/investigations/".length());
@@ -627,6 +681,12 @@ public final class OpsHttpApi {
     static void fail(HttpExchange exchange, int status, String code) throws IOException {
         byte[] body = ("{\"error\":\"" + code.replace("\"", "") + "\"}").getBytes(StandardCharsets.UTF_8);
         send(exchange, status, body);
+    }
+
+    private static void incidentFailure(
+            HttpExchange exchange, IncidentClient.IncidentException error) throws IOException {
+        int status = error.status() == 404 || error.status() == 503 ? error.status() : 502;
+        fail(exchange, status, error.code());
     }
 
     static void send(HttpExchange exchange, int status, byte[] body) throws IOException {
