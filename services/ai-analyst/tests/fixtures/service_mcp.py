@@ -72,11 +72,93 @@ def build() -> MCPServer:
         raise ValueError("unknown service")
 
     @server.tool(
+        name="services.check_health",
+        description="Read stored health checks without probing.",
+    )
+    async def services_check_health(service_id: str, max_age_ms: int = 60_000) -> dict[str, object]:
+        for service in SERVICES:
+            if service["service_id"] != service_id:
+                continue
+            checks = [
+                {
+                    "check_id": check["check_id"],
+                    "status": check["status"],
+                    "fresh": True,
+                    "age_ms": 1_000,
+                    "consecutive_failures": check["consecutive_failures"],
+                }
+                for check in service["health"]
+            ]
+            return {
+                "service_id": service_id,
+                "max_age_ms": max_age_ms,
+                "health": checks,
+                "current": any(check["status"] == "down" for check in checks),
+            }
+        raise ValueError("unknown service")
+
+    @server.tool(
+        name="services.metrics",
+        description="Read bounded recent metric samples.",
+    )
+    async def services_metrics(service_id: str, limit: int | None = None) -> dict[str, object]:
+        if service_id == "unit:broken":
+            raise ValueError("metrics are unavailable for this service")
+        for service in SERVICES:
+            if service["service_id"] == service_id:
+                return {
+                    "service_id": service_id,
+                    "metrics": [
+                        {
+                            "sampled_at_unix_ms": 1_700_000_000_000,
+                            "cpu_percent": 42.5,
+                            "rss_kib": service["total_rss_kib"],
+                            "threads": 7,
+                            "fd_count": service["total_fds"],
+                        }
+                    ],
+                    "truncated": False,
+                }
+        raise ValueError("unknown service")
+
+    @server.tool(
+        name="services.anomalies",
+        description="Flag bounded metric outliers.",
+    )
+    async def services_anomalies(service_id: str) -> dict[str, object]:
+        if service_id == "unit:broken":
+            raise ValueError("anomalies are unavailable for this service")
+        for service in SERVICES:
+            if service["service_id"] == service_id:
+                return {
+                    "service_id": service_id,
+                    "metrics_examined": 1,
+                    "anomalies": [
+                        {
+                            "metric": "rss_kib",
+                            "value": float(service["total_rss_kib"]),
+                            "baseline": 1024.0,
+                            "sampled_at_unix_ms": 1_700_000_000_000,
+                        }
+                    ],
+                    "method": "fixture",
+                }
+        raise ValueError("unknown service")
+
+    @server.tool(
         name="hosts.list",
         description="List hosts.",
     )
     async def hosts_list() -> dict[str, object]:
-        return {"hosts": [{"host_id": "host-1", "agents": [{"agent_id": "agent-1"}]}]}
+        return {
+            "hosts": [
+                {
+                    "host_id": "host-1",
+                    "environment": "local",
+                    "agents": [{"agent_id": "agent-1"}],
+                }
+            ]
+        }
 
     return server
 

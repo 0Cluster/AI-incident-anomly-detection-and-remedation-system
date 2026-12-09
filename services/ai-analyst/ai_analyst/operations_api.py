@@ -215,6 +215,9 @@ class _FixtureServices:
             for item in self._services
         )
 
+    def hosts(self) -> tuple[dict[str, object], ...]:
+        return ()
+
 
 class _FixtureExecution:
     def __init__(self, verify: bool) -> None:

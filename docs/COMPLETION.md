@@ -12,7 +12,7 @@ per-item state is tracked in [plan.md](plan.md).
 | Rust workspace (`cargo test --workspace`) | 407 passed, 0 failed |
 | Rust `cargo fmt --check` / `clippy -D warnings` | clean |
 | Java (`mvn test`) | 307 tests, 0 failures, 0 errors, 26 opt-in skipped |
-| Python (`pytest -q`, default env) | 190 passed, 5 skipped (Qdrant/Redis/live provider absent) |
+| Python (`pytest -q`, default env) | 192 passed, 5 skipped (Qdrant/Redis/live provider absent) |
 | `ops-helper sandbox-check` (read-only) | allowed reads succeed; write, outside read, exec, socket, fork denied (Landlock ABI 10) |
 | `ops-helper sandbox-check --profile service-control` | fixed binary runs; another binary, writes, and TCP connect denied; seccomp + capability drop + Landlock active |
 | KVM guest root helper | socket-activated root service; 3 consecutive live runs passed: allowlisted restart (MainPID changed), allowlist denial, read-only diagnostics, `verified`, audit chain (Landlock ABI 11) |
@@ -128,6 +128,26 @@ The investigation stops at `insufficient_evidence` by design: the Java boundary
 forwards only incident id, summary, and evidence, so the AI fixture has no
 proposal, approval, or execution authority. Job authorization remains an
 explicit operator action.
+
+### Live AI → MCP control-plane evidence
+
+Before: the AI analyst could snapshot `services.list` through an optional MCP
+server, but no metric, health, anomaly or host evidence reached the workflow,
+and the live control-plane path was unexercised.
+
+Implemented: the MCP evidence bridge now calls `hosts.list` once and, for a
+bounded set of services, `services.check_health`, `services.metrics` and
+`services.anomalies`. Every payload is validated, truncated and treated as
+untrusted tool output; any individual call failure is dropped without failing
+the investigation. The workflow adds service signals and host inventory as
+`TOOL_OUTPUT` evidence with `trusted=false`, and the result reports
+`service_evidence_summary`.
+
+`scripts/live-mcp-evidence-acceptance.py` proves the live path with the real
+`ops-control`, `node-agent` and `ops-mcp` binaries over loopback mTLS. The AI
+investigation reported `service_evidence=live`: 32 discovered services, 1 host,
+13 metric samples and 1 anomaly. It also found and corrected the documented
+environment variable name (`AI_ANALYST_SERVICE_MCP_JSON`).
 
 ## Resource measurement
 

@@ -51,7 +51,7 @@ Live dependency runs (rootless Podman, containers removed afterwards):
 | Rust workspace tests | 407 passed, 0 failed |
 | Rust clippy (`-D warnings`) | clean |
 | Java suite (`mvn test`) | 307 tests, 0 failures, 0 errors, 26 opt-in skipped |
-| Python suite | 190 passed, 5 skipped (Qdrant/Redis absent in the default run) |
+| Python suite | 192 passed, 5 skipped (Qdrant/Redis absent in the default run) |
 | Python integration suite with live Qdrant + Redis | 4 passed, 1 skipped (live provider) |
 | Ruff and mypy | clean |
 | MySQL V4 repository integration | 2 passed against MySQL 8.0.40 (rootless Podman) |
@@ -66,6 +66,7 @@ Live dependency runs (rootless Podman, containers removed afterwards):
 | Operator console read views | exact-allowlist asset test asserts the Services, Investigations, and Incidents tabs and their loaders are served; service detail, investigation, incident (list/detail/timeline), and bounded per-job timeline (`limit` ≤ 200, tenant-scoped) read routes are covered by the service-metadata, incident-client, and operations API tests |
 | Durable admission (202) | with a durable store, the event is persisted before 202; a failed persist returns 503 `urn:problem:ingestion:durability-unavailable` with `Retry-After: 1`; a full queue does not persist |
 | Incident → AI acceptance (`scripts/incident-ai-acceptance.py`) | three real local processes (ingestion, AI analyst, operations facade) with no broker or database: incident create/transition, facade list/detail/timeline with evidence, AI investigation whose tenant-bound trace reaches `ROOT_CAUSE_ASSESSMENT`, persisted findings read-back, tenant isolation, and an authorized `service.restart` job with a `grant_issued` timeline event |
+| Live AI → MCP evidence (`scripts/live-mcp-evidence-acceptance.py`) | real `ops-control serve`, `node-agent serve` and `ops-mcp` over loopback mTLS; the AI investigation reported `service_evidence=live` with 32 discovered services, 1 host, 13 metric samples and 1 anomaly, all marked untrusted in the workflow trace |
 
 ## Service-discovery acceptance fixture
 
@@ -113,6 +114,29 @@ The investigation stops at `insufficient_evidence` by design: the Java
 boundary forwards incident id, summary, and evidence only, so the AI fixture
 cannot propose, approve, or execute anything itself. The separate job path is
 authorized by an explicit operator approval.
+
+## Live AI → MCP evidence fixture
+
+`scripts/live-mcp-evidence-acceptance.py` starts the real Rust control plane
+and agent, then points the AI analyst at the real `ops-mcp` stdio gateway:
+
+- `ops-control init` writes a temporary CA, agent certificates, grant key and
+  operator token under a temporary directory;
+- `ops-control serve` listens on loopback for the agent (`mTLS`) and operator
+  API (bearer token);
+- `node-agent serve` enrolls, discovers services, and reports inventory,
+  metrics and health over the session;
+- `ai-analyst` receives `AI_ANALYST_SERVICE_MCP_JSON` with the `ops-mcp`
+  command, endpoint and `0600` token file;
+- the investigation calls `services.list`, `hosts.list`, and per-service
+  `services.check_health`, `services.metrics` and `services.anomalies`.
+
+Result: `service_evidence=live`, 32 discovered services, 1 host, 13 bounded
+metric samples, 1 anomaly, and `service_evidence`/`host_evidence` trace events
+marked `trusted=false`. Health was empty because the fixture configures no
+health probes; the tool call itself succeeded. The workflow still stopped at
+`insufficient_evidence` because no operation was proposed, which is the
+expected fail-closed boundary.
 
 ## Root helper on a KVM guest
 

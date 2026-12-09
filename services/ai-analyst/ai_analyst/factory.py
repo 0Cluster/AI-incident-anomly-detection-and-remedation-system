@@ -183,9 +183,10 @@ def create_app(
         store.put(auth.tenant_id, body.incident_id, fingerprint, result)
         # Network export is blocking and failure-isolated; keep it off the loop.
         await asyncio.to_thread(exporter.export_jsonl)
-        result["service_evidence"] = (
-            "live" if service_evidence is not None else "fixture_or_none"
-        )
+        result["service_evidence"] = "live" if service_evidence is not None else "fixture_or_none"
+        summarize = getattr(service_evidence, "summary", None)
+        if callable(summarize):
+            result["service_evidence_summary"] = summarize()
         result["telemetry"] = {
             "exporters": len(exporters),
             "spans": len(exporter.spans),

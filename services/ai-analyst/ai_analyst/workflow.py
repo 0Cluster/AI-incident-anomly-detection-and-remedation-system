@@ -257,9 +257,58 @@ class DiagnosticPort(Protocol):
 
 @runtime_checkable
 class ServiceEvidencePort(Protocol):
-    """Read-only service inventory/metrics for one host."""
+    """Read-only service and host inventory with optional bounded signals."""
 
     def services(self, host_id: str) -> tuple[dict[str, Any], ...]: ...
+
+    def hosts(self) -> tuple[dict[str, Any], ...]: ...
+
+
+def _service_statement(item: Mapping[str, Any]) -> str:
+    """Render one bounded, untrusted service evidence statement."""
+    parts = [
+        "service={} state={} instances={} rss_kib={} note={}".format(
+            item.get("service_id", "unknown"),
+            item.get("state", "unknown"),
+            item.get("instances", 0),
+            item.get("rss_kib", 0),
+            item.get("note", ""),
+        )
+    ]
+    health = item.get("health")
+    if isinstance(health, (list, tuple)):
+        statuses = sorted(
+            {str(check.get("status", "unknown")) for check in health if isinstance(check, dict)}
+        )
+        if statuses:
+            parts.append("health=" + ",".join(statuses)[:120])
+    metrics = item.get("metrics")
+    if isinstance(metrics, (list, tuple)) and metrics:
+        latest = metrics[-1]
+        if isinstance(latest, dict):
+            parts.append(
+                "cpu_percent={} threads={} fd_count={}".format(
+                    latest.get("cpu_percent", 0),
+                    latest.get("threads", 0),
+                    latest.get("fd_count", 0),
+                )
+            )
+    anomalies = item.get("anomalies")
+    if isinstance(anomalies, (list, tuple)):
+        names = sorted(
+            {
+                str(anomaly.get("metric"))
+                for anomaly in anomalies
+                if isinstance(anomaly, dict) and anomaly.get("metric")
+            }
+        )
+        if names:
+            parts.append("anomalies=" + ",".join(names)[:120])
+    return neutralise_untrusted_text(" ".join(parts))
+
+
+def _signal_count(items: tuple[dict[str, Any], ...], key: str) -> int:
+    return sum(len(value) for item in items if isinstance((value := item.get(key)), (list, tuple)))
 
 
 @runtime_checkable
@@ -393,24 +442,16 @@ class WorkflowEngine:
         if self.services is not None:
             reported: tuple[dict[str, Any], ...] = ()
             try:
-                reported = tuple(self.services.services(self.host_id))[:MAX_EVIDENCE]
+                budget = max(0, MAX_EVIDENCE - len(evidence))
+                reported = tuple(self.services.services(self.host_id))[:budget]
             except Exception:  # noqa: BLE001 - an unavailable evidence source is not a fact
                 reported = ()
             for index, item in enumerate(reported):
-                statement = neutralise_untrusted_text(
-                    "service={} state={} instances={} rss_kib={} note={}".format(
-                        item.get("service_id", "unknown"),
-                        item.get("state", "unknown"),
-                        item.get("instances", 0),
-                        item.get("rss_kib", 0),
-                        item.get("note", ""),
-                    )
-                )
                 evidence.append(
                     Evidence(
                         id=f"svc-{index}",
                         kind=EvidenceKind.TOOL_OUTPUT,
-                        statement=statement,
+                        statement=_service_statement(item),
                         source="service-inventory",
                         confidence=Confidence.LOW,
                     )
@@ -420,8 +461,48 @@ class WorkflowEngine:
                 trace,
                 WorkflowState.COLLECT_INITIAL_EVIDENCE,
                 "service_evidence",
-                {"count": len(reported), "trusted": False},
+                {
+                    "count": len(reported),
+                    "trusted": False,
+                    "health": _signal_count(reported, "health"),
+                    "metrics": _signal_count(reported, "metrics"),
+                    "anomalies": _signal_count(reported, "anomalies"),
+                },
             )
+            hosts: tuple[dict[str, Any], ...] = ()
+            list_hosts = getattr(self.services, "hosts", None)
+            if callable(list_hosts):
+                try:
+                    budget = max(0, MAX_EVIDENCE - len(evidence))
+                    hosts = tuple(list_hosts())[:budget]
+                except Exception:  # noqa: BLE001 - optional host inventory
+                    hosts = ()
+            for index, item in enumerate(hosts):
+                if not isinstance(item, dict):
+                    continue
+                evidence.append(
+                    Evidence(
+                        id=f"host-{index}",
+                        kind=EvidenceKind.TOOL_OUTPUT,
+                        statement=neutralise_untrusted_text(
+                            "host={} environment={} agents={}".format(
+                                item.get("host_id", "unknown"),
+                                item.get("environment", ""),
+                                item.get("agents", 0),
+                            )
+                        ),
+                        source="host-inventory",
+                        confidence=Confidence.LOW,
+                    )
+                )
+            if hosts:
+                self._trace(
+                    states,
+                    trace,
+                    WorkflowState.COLLECT_INITIAL_EVIDENCE,
+                    "host_evidence",
+                    {"count": len(hosts), "trusted": False},
+                )
         self._trace(
             states,
             trace,

@@ -6,7 +6,7 @@ approved, narrowly scoped remediation through secure remote agents.
 
 > **Status baseline:** 7 December 2026, verified against this repository.
 > Test counts come from the latest full local runs: Rust 407 passed, Java 307
-> tests with 0 failures (26 opt-in skipped), Python 190 passed with 5 skipped.
+> tests with 0 failures (26 opt-in skipped), Python 192 passed with 5 skipped.
 > The previous long-form README is preserved as
 > [docs/legacy-readme.md](docs/legacy-readme.md); the current plan and status are
 > [docs/plan.md](docs/plan.md) and [docs/project-status.md](docs/project-status.md).
@@ -325,7 +325,7 @@ sequenceDiagram
   participant L as LLM gateway
 
   O->>J: start investigation
-  J->>AI: authenticated context (live wiring remains)
+  J->>AI: authenticated context + W3C trace
   AI->>M: read service/host/metric/health evidence
   M-->>AI: bounded, redacted, untrusted evidence
   AI->>Q: tenant-filtered retrieval
@@ -335,8 +335,12 @@ sequenceDiagram
   J-->>O: findings and next steps
 ```
 
-The AI workflow, investigation persistence and Java-to-AI boundary exist; the
-live end-to-end Java incident → AI → MCP evidence path is still being closed.
+Both process-level fixtures now exercise this path with real services:
+`scripts/incident-ai-acceptance.py` covers Java incident → facade → AI →
+persisted findings → authorized job, and `scripts/live-mcp-evidence-acceptance.py`
+points the AI analyst at the real `ops-mcp` gateway, which reads service,
+host and metric evidence from a live Rust control plane over mTLS. Remote
+agent execution, post-execution verification and incident resolution remain.
 
 ### 5.3 Proposal to verified remediation
 
@@ -508,6 +512,13 @@ must not become Prometheus labels.
   `OPS_INCIDENT_TOKEN`) proxies tenant-scoped incident list/detail/timeline
   reads without exposing a mutation path, and the configured AI investigation
   client is now actually installed by `OpsApp`.
+- Live AI → MCP evidence: when `AI_ANALYST_SERVICE_MCP_JSON` is set, the
+  investigation prefetches `services.list`, `hosts.list`, and per-service
+  `services.check_health`, `services.metrics` and `services.anomalies` through
+  `ops-mcp`. Each signal is bounded and optional; failures degrade to less
+  evidence, never to trusted or fabricated facts. A process-level fixture runs
+  the real control plane, agent and MCP gateway and asserts live services,
+  hosts and metrics.
 - Deterministic frame-level fault proxy in the fleet harness (dropped,
   duplicated, reordered and delayed frames), lost result acknowledgements
   without duplicate execution/attempts, and certificate revocation during an
@@ -523,7 +534,7 @@ must not become Prometheus labels.
 | Flink anomaly path | Cross-metric correlation, trend/seasonality, dedicated time-series store (bounded journal query exists) |
 | OTel/Langfuse | SDK instrumentation, collector deployment, end-to-end trace correlation |
 | Fleet testing | Sustained high-rate load (a bounded 60-job in-process soak is implemented) |
-| AI investigation | Live Java incident integration; live MCP/control evidence; real model/embedding validation |
+| AI investigation | Real model/embedding validation and evaluation (live Java incident integration and live MCP/control evidence are implemented) |
 | RAG | Real semantic embeddings, corpus lifecycle, measured retrieval quality |
 | Remote agent | Network byte counters, systemd D-Bus properties, enforced concurrency |
 | Identity | Production IdP, refresh/revocation, MCP calling-service identity + tenant delegation |
@@ -641,33 +652,31 @@ in this repository) or external (needs infrastructure or credentials).
    `scripts/incident-ai-acceptance.py` already covers incident → facade →
    AI investigation → evidence read-back → authorized job; remote agent
    execution, post-execution verification, and incident resolution remain.
-2. **Live AI → MCP/control evidence (local):** replace fixture evidence with
-   authenticated read-only tools for services, hosts, metrics and health.
 
 ### Then - evidence and storage
 
-3. **Time-series hardening (local):** the bounded durable journal query is
+2. **Time-series hardening (local):** the bounded durable journal query is
    implemented; add downsampling/retention and a replaceable dedicated store
    behind the same interface before treating it as a time-series backend.
-4. **Real log and trace stores (local):** collect, retain, query and tenant-scope
+3. **Real log and trace stores (local):** collect, retain, query and tenant-scope
    them before `services.logs`/`services.traces` can return evidence.
-5. **OTel SDK instrumentation and cross-plane correlation (local):** incident →
+4. **OTel SDK instrumentation and cross-plane correlation (local):** incident →
    investigation → MCP call → job → agent → grant in one trace; a deployed
    collector remains external.
-6. **RAG evaluation (local + external):** a real embedding provider and an
+5. **RAG evaluation (local + external):** a real embedding provider and an
    evaluation set with measured retrieval quality; the deterministic hash
    adapter stays a test fixture.
 
 ### Then - control-plane and identity hardening
 
-7. **MCP calling-service identity and signed tenant delegation (local):**
+6. **MCP calling-service identity and signed tenant delegation (local):**
    replace the fixed tenant bearer with authenticated service identity.
-8. **Rust control-store MySQL migration and full entity coverage (local):**
+7. **Rust control-store MySQL migration and full entity coverage (local):**
    one authoritative relational design with recovery tests.
-9. **Full job state machine and attempt lifecycle (local):** the remaining
+8. **Full job state machine and attempt lifecycle (local):** the remaining
     states beyond the verified subset.
-10. **gRPC ingestion (local):** the HTTP boundary is implemented; gRPC is not.
-11. **Backup/restore and a tenant-isolation acceptance suite (local):** MySQL,
+9. **gRPC ingestion (local):** the HTTP boundary is implemented; gRPC is not.
+10. **Backup/restore and a tenant-isolation acceptance suite (local):** MySQL,
     Qdrant, object storage, agent journals, certificates and signing keys.
 
 ### External - needs infrastructure or credentials

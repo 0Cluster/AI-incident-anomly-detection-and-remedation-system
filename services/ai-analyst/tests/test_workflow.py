@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import pytest
 from pydantic import ValidationError
@@ -91,6 +91,23 @@ class Services:
 
     def services(self, host_id: str) -> tuple[dict[str, object], ...]:
         return self.items
+
+
+@dataclass
+class CapturingPlanner(Planner):
+    seen: list[Evidence] = field(default_factory=list)
+
+    def hypotheses(self, evidence: tuple[Evidence, ...]) -> tuple[Hypothesis, ...]:
+        self.seen = list(evidence)
+        return super().hypotheses(evidence)
+
+
+@dataclass
+class SignalServices(Services):
+    host_items: tuple[dict[str, object], ...] = ()
+
+    def hosts(self) -> tuple[dict[str, object], ...]:
+        return self.host_items
 
 
 @dataclass
@@ -450,3 +467,45 @@ def test_service_evidence_is_untrusted_and_cannot_become_an_instruction() -> Non
     event = next(item for item in result.trace if item.code == "service_evidence")
     assert event.data["count"] == 1
     assert event.data["trusted"] is False
+
+
+def test_live_service_signals_become_bounded_untrusted_evidence() -> None:
+    planner = CapturingPlanner()
+    services = SignalServices(
+        (
+            {
+                "service_id": "unit:worker",
+                "state": "degraded",
+                "instances": 2,
+                "rss_kib": 4096,
+                "note": "observed over one minute",
+                "health": ({"check_id": "http", "status": "down", "fresh": True},),
+                "metrics": ({"cpu_percent": 91.5, "threads": 7, "fd_count": 12},),
+                "anomalies": ({"metric": "rss_kib", "value": 4096.0},),
+            },
+        ),
+        host_items=({"host_id": "host-1", "environment": "local", "agents": 2},),
+    )
+    result = engine(
+        planner=planner,
+        services=services,
+        policy=Policy(),
+        execution=Execution(),
+    ).run(CONTEXT, evidence())
+    event = next(item for item in result.trace if item.code == "service_evidence")
+    assert event.data == {
+        "count": 1,
+        "trusted": False,
+        "health": 1,
+        "metrics": 1,
+        "anomalies": 1,
+    }
+    host_event = next(item for item in result.trace if item.code == "host_evidence")
+    assert host_event.data == {"count": 1, "trusted": False}
+
+    statements = {item.source: item.statement for item in planner.seen}
+    service_statement = statements["service-inventory"]
+    assert "health=down" in service_statement
+    assert "cpu_percent=91.5" in service_statement
+    assert "anomalies=rss_kib" in service_statement
+    assert statements["host-inventory"] == "host=host-1 environment=local agents=2"

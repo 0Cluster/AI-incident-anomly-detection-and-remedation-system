@@ -27,7 +27,7 @@ mode only permits plan files there. A build agent should mirror it to
 ```text
 Rust    cargo fmt --check + clippy -D warnings PASS   407 tests, 0 failed
 Java    mvn test                                      307 tests, 0 failures, 0 errors (26 opt-in skipped)
-Python  ruff check + mypy PASS                        190 passed, 5 skipped (no Qdrant/Redis/live provider)
+Python  ruff check + mypy PASS                        192 passed, 5 skipped (no Qdrant/Redis/live provider)
 MySQL   V4 JDBC integration (real 8.0.40 container)   2 tests passed
 Sandbox unprivileged ops-helper sandbox-check         Landlock ABI 10, seccomp, caps dropped
 VPS     single KVM guest, split topology              job dispatched and recorded Succeeded
@@ -423,7 +423,7 @@ tests that exist now, not documentation claims.
 ## N. Testing and performance
 
 - [x] Unit/integration tests (Rust 407, Java 307 with 26 opt-in skipped, Python
-      190 passed with 5 opt-in skipped)
+      192 passed with 5 opt-in skipped)
 - [x] Loopback mTLS, Unix socket, MySQL, Kafka integration tests
 - [x] Replay/tamper/tenant/revocation/approval/prompt-injection cases
 - [x] Idle and one-shot resource measurements
@@ -470,10 +470,10 @@ tests that exist now, not documentation claims.
       and Kafka anomaly sink; durable incident wiring and loaded rules are in
       place; baseline/trend/seasonality/correlation remain
 - [ ] **F. Time-series storage:** only a bounded in-memory Prometheus exposition view; no replaceable backend or external backend integration
-- [~] **G. AI:** untrusted `ServiceEvidencePort`, a live stdio MCP client
-      bridge, a live Java-to-AI boundary with tenant/trace binding, and a
-      durable investigation store exist; log/trace evidence and live AI→MCP
-      control evidence remain
+- [~] **G. AI:** untrusted `ServiceEvidencePort`, a live Java-to-AI boundary
+      with tenant/trace binding, a durable investigation store, and live
+      AI→MCP evidence for services, hosts, metrics and health exist; log/trace
+      evidence and model/embedding evaluation remain
 - [x] **H. MCP:** list/get/inspect/metrics/health/anomalies
 - [x] **I. Inventory model (metadata):** V4 MySQL `managed_services`,
       `service_instances`, `service_discovery_events`, `service_health_checks`,
@@ -549,8 +549,10 @@ reordered only where the dependency column allows it.
   control-store ring buffers, V4 MySQL metadata tables + JDBC repository with
   bounded retention (integration-tested).
 - Implemented (3d/3e): bounded Prometheus sink and endpoint, Rust MCP stdio
-  gateway, Python service-evidence bridge, `services.check_health` freshness
-  tool, and a live two-service acceptance fixture.
+  gateway, Python service-evidence bridge (inventory, hosts, health, metrics,
+  anomalies) with a live control-plane/MCP acceptance fixture,
+  `services.check_health` freshness tool, and a live two-service acceptance
+  fixture.
 - Remaining: network byte counters, DB/app health probes, downsampling/retention
   and a dedicated time-series store (a bounded durable journal range query is
   implemented), `services.logs`/`services.traces` (no backing store yet), systemd
@@ -692,8 +694,9 @@ foundation.
 **State:** [~] implemented.
 
 - Implemented: `docs/ACCEPTANCE.md` records executed suites, live dependency
-  runs, the single-VPS split, and the process-level incident → AI acceptance
-  fixture; service acceptance fixture; staged validation;
+  runs, the single-VPS split, and two process-level fixtures (incident → AI →
+  authorized job, and live AI → MCP control-plane evidence); service acceptance
+  fixture; staged validation;
   `docs/COMPLETION.md` reports this build's increments, tests, resource
   measurement, and remaining gaps; `README.md` is a verified architecture guide
   (the previous long-form README is preserved as `docs/legacy-readme.md`).

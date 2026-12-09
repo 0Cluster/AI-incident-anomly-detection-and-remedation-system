@@ -1054,7 +1054,7 @@ reconciliation record.
 ```text
 agent-control-api   5 tests (2 new: token binding, mTLS)
 agent-transport    13 tests (1 new: reconciled dispatch)
-Full workspace    190 passed, 0 failed
+Full workspace    192 passed, 0 failed
 ```
 
 New coverage:
@@ -6477,6 +6477,19 @@ pass through the same instruction-filtering and trace-redaction path as other
 tool output. The AI can correlate them but cannot approve or execute based on
 them.
 
+When `AI_ANALYST_SERVICE_MCP_JSON` names the `ops-mcp` stdio gateway, the
+endpoint prefetches a bounded snapshot before running the workflow:
+`services.list` and `hosts.list` once, then
+`services.check_health`, `services.metrics` (with a bounded `limit`, selecting
+the durable range query) and `services.anomalies` for at most eight services.
+The payloads are validated field by field, text is truncated, and any single
+call failure is dropped rather than failing the investigation. Services and
+hosts enter evidence as `TOOL_OUTPUT` with `confidence=low`; the trace records
+`trusted=false` and per-signal counts. The overview reports
+`service_evidence_summary` so an operator can see what was actually retrieved.
+`scripts/live-mcp-evidence-acceptance.py` runs this path against the real
+control plane, agent and MCP gateway over loopback mTLS.
+
 #### Flink detection logic
 
 `ServiceAnomalyDetector` computes EWMA plus median/MAD scores per
@@ -6506,7 +6519,7 @@ deployed or verified here.
 ```text
 Rust   cargo fmt + clippy -D warnings PASS   407 tests, 0 failed
 Java   mvn test                             307 tests, 0 failures, 0 errors (26 opt-in skipped)
-Python ruff + mypy PASS                     190 passed, 5 skipped
+Python ruff + mypy PASS                     192 passed, 5 skipped
 ```
 
 New Rust tests cover /proc fixture discovery, identity stability, service

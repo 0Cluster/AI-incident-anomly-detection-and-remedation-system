@@ -307,8 +307,8 @@ creation through post-execution verification. It has typed evidence, bounded
 diagnostic hops, policy/approval/grant/execution ports, separation of duties,
 prompt-injection filtering of untrusted tool output, and redacted trace events.
 A command result alone never resolves an incident. Current offline suite:
-190 passed (including local trace export and the operations investigation
-endpoint).
+192 passed (including local trace export, live MCP signal validation, and the
+operations investigation endpoint).
 
 Details: [docs/ARCHITECTURE.md#ai-investigation-workflow](ARCHITECTURE.md#ai-investigation-workflow).
 
@@ -501,10 +501,17 @@ control store as the agent transport; mutating RPCs return `unimplemented`.
 `apps/ops-mcp` is a stdio MCP gateway over that API: bounded lines, a `0600`
 token file, and a loopback-only endpoint so the bearer token is never sent over
 a network. Verified end-to-end: `initialize`, `hosts.list`, and `services.list`
-returned real store data through the MCP JSON-RPC boundary. The Python AI service can also consume a stdio MCP server: when
-`AI_ANALYST_SERVICE_MCP` is configured, the investigation endpoint prefetches a
-bounded `services.list` snapshot and feeds it to the workflow as untrusted
-service evidence, degrading to no evidence on failure.
+returned real store data through the MCP JSON-RPC boundary. The Python AI service consumes that gateway directly. When
+`AI_ANALYST_SERVICE_MCP_JSON` is configured, the investigation endpoint
+prefetches `services.list` and `hosts.list` plus per-service
+`services.check_health`, `services.metrics` and `services.anomalies` calls.
+Every payload is validated and bounded, and each failed call is dropped instead
+of failing the investigation. Services and hosts enter the workflow as
+untrusted `TOOL_OUTPUT` evidence, and the response reports a
+`service_evidence_summary`. `scripts/live-mcp-evidence-acceptance.py` proves
+the live path with a real control plane, agent and MCP gateway: 32 services,
+1 host, 13 metric samples and 1 anomaly, with health queried but empty because
+the fixture configures no probes.
 
 #### Transport metrics
 
