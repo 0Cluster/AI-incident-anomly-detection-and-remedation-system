@@ -128,7 +128,39 @@ async function loadJobs() {
 
 async function showJob(jobId) {
   const data = await api("/jobs/" + encodeURIComponent(jobId));
-  showDetail("Job " + jobId, [detailJson(data)]);
+  let events = [];
+  try {
+    events = (await api("/jobs/" + encodeURIComponent(jobId) + "/timeline")).events || [];
+  } catch (_) {
+    events = [];
+  }
+  const job = data.job || {};
+  const request = job.request || {};
+  showDetail("Job " + jobId, [
+    detailTable(
+      ["Field", "Value"],
+      [
+        ["State", job.state],
+        ["Operation", request.operation_id + " v" + request.operation_version],
+        ["Host", request.host_id],
+        ["Agent", request.agent_id],
+        ["Proposer", request.proposer],
+        ["Policy version", job.policy_version],
+        ["Decision", job.decision_id],
+        ["Approval", job.approval_id],
+        ["Grant", job.grant_id],
+        ["Request digest", data.request_digest],
+        ["Created", job.created_at],
+      ]
+    ),
+    detailSection("Lifecycle"),
+    events.length
+      ? detailTable(
+          ["#", "Type", "Detail", "At"],
+          events.map((event) => [event.sequence, event.type, event.detail, event.at])
+        )
+      : detailJson({ events: "no lifecycle events recorded" }),
+  ]);
 }
 
 async function cancelJob(jobId) {

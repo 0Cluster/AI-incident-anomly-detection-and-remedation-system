@@ -261,4 +261,34 @@ class OpsHttpApiTest {
         assertThat(audit.path("events")).isNotEmpty();
         assertThat(audit.path("events").toString()).contains("grant_issued", "job_cancelled");
     }
+
+    @Test
+    void job_timeline_is_bounded_and_tenant_scoped() throws Exception {
+        HttpResponse<String> submitted = request("POST", "/jobs", "tenant-a", null,
+                jobBody("host.cpu.inspect", "3", "agent-ai"));
+        String jobId = mapper.readTree(submitted.body()).path("job").path("job_id").asText();
+
+        HttpResponse<String> timeline = request(
+                "GET", "/jobs/" + jobId + "/timeline?limit=10", "tenant-a", null, null);
+        assertThat(timeline.statusCode()).isEqualTo(200);
+        JsonNode body = mapper.readTree(timeline.body());
+        assertThat(body.path("events")).isNotEmpty();
+        assertThat(body.path("limit").asInt()).isEqualTo(10);
+        assertThat(body.path("total").asInt()).isEqualTo(body.path("events").size());
+        for (JsonNode event : body.path("events")) {
+            assertThat(event.path("job_id").asText()).isEqualTo(jobId);
+        }
+        assertThat(body.path("events").toString()).contains("job_created", "grant_issued");
+
+        // A job belongs to one tenant; its timeline is not readable elsewhere.
+        assertThat(request("GET", "/jobs/" + jobId + "/timeline", "tenant-b", null, null)
+                .statusCode()).isEqualTo(404);
+        // Pagination is bounded and validated.
+        assertThat(request("GET", "/jobs/" + jobId + "/timeline?limit=0", "tenant-a", null, null)
+                .statusCode()).isEqualTo(400);
+        assertThat(request("GET", "/jobs/" + jobId + "/timeline?limit=201", "tenant-a", null, null)
+                .statusCode()).isEqualTo(400);
+        assertThat(request("POST", "/jobs/" + jobId + "/timeline", "tenant-a", null, "{}")
+                .statusCode()).isEqualTo(405);
+    }
 }

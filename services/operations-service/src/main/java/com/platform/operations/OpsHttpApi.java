@@ -334,6 +334,8 @@ public final class OpsHttpApi {
                     }
                 }
             }
+        } catch (MethodNotAllowed error) {
+            fail(exchange, 405, "method_not_allowed");
         } catch (IllegalArgumentException error) {
             fail(exchange, 400, error.getMessage());
         } catch (IllegalStateException error) {
@@ -408,6 +410,13 @@ public final class OpsHttpApi {
             JsonNode body = readBody(exchange);
             String reason = body.path("reason").asText("");
             send(exchange, 200, mapper.writeValueAsBytes(service.cancel(tenant, id, reason)));
+            return;
+        }
+        if (action && parts[5].equals("timeline")) {
+            requireMethod(exchange, method, "GET");
+            Pagination page = Pagination.from(exchange);
+            send(exchange, 200, mapper.writeValueAsBytes(page.page(
+                    service.jobTimeline(tenant, id, Pagination.MAX_LIMIT), "events")));
             return;
         }
         requireMethod(exchange, method, "GET");
@@ -601,9 +610,17 @@ public final class OpsHttpApi {
         return value == null || value.isNull() ? 0 : value.asInt();
     }
 
-    static void requireMethod(HttpExchange exchange, String actual, String expected) throws IOException {
+    static void requireMethod(HttpExchange exchange, String actual, String expected)
+            throws IOException {
         if (!actual.equals(expected)) {
-            fail(exchange, 405, "method_not_allowed");
+            throw new MethodNotAllowed();
+        }
+    }
+
+    /** Unchecked control-flow signal so a failed method check cannot double-send. */
+    static final class MethodNotAllowed extends RuntimeException {
+        MethodNotAllowed() {
+            super("method_not_allowed");
         }
     }
 

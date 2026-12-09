@@ -30,6 +30,9 @@ public interface OperationsRepository {
 
     List<AuditEvent> audit(String tenantId);
 
+    /** Bounded audit trail for one tenant-scoped job, oldest first. */
+    List<AuditEvent> auditForJob(String tenantId, String jobId, int limit);
+
     /** Persist a new job, its outbox event, and its audit events atomically. */
     void createJob(Job job, List<AuditEvent> events);
 

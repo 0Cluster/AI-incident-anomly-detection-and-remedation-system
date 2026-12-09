@@ -181,6 +181,33 @@ public final class JdbcOperationsRepository implements OperationsRepository {
     }
 
     @Override
+    public List<AuditEvent> auditForJob(String tenantId, String jobId, int limit) {
+        if (limit < 1) {
+            throw new IllegalArgumentException("limit_invalid");
+        }
+        return query(connection -> {
+            List<AuditEvent> result = new ArrayList<>();
+            try (PreparedStatement statement = connection.prepareStatement(
+                    "SELECT sequence, tenant_id, event_type, job_id, detail, recorded_at "
+                            + "FROM operation_audit_events WHERE tenant_id = ? AND job_id = ? "
+                            + "ORDER BY sequence LIMIT ?")) {
+                statement.setString(1, tenantId);
+                statement.setString(2, jobId);
+                statement.setInt(3, limit);
+                try (ResultSet rows = statement.executeQuery()) {
+                    while (rows.next()) {
+                        result.add(new AuditEvent(
+                                rows.getLong(1), rows.getString(2), rows.getString(3),
+                                rows.getString(4), rows.getString(5),
+                                rows.getTimestamp(6).toInstant()));
+                    }
+                }
+            }
+            return result;
+        });
+    }
+
+    @Override
     public void createJob(Job job, List<AuditEvent> events) {
         execute(connection -> {
             try (PreparedStatement statement = connection.prepareStatement(

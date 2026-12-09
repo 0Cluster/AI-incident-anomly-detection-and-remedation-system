@@ -27,6 +27,7 @@ import java.util.UUID;
  */
 public final class OpsService {
     public static final String POLICY_VERSION = "3";
+    public static final int MAX_JOB_TIMELINE = 200;
     private static final String ALLOW = "ALLOW";
     private static final String DENY = "DENY";
     private static final String REQUIRE_APPROVAL = "REQUIRE_APPROVAL";
@@ -84,6 +85,14 @@ public final class OpsService {
 
     public List<AuditEvent> audit(String tenantId) {
         return repository.audit(tenantId);
+    }
+
+    /** Bounded, tenant-scoped lifecycle trail for one job, oldest first. */
+    public List<AuditEvent> jobTimeline(String tenantId, String jobId, int limit) {
+        if (limit < 1 || limit > MAX_JOB_TIMELINE) {
+            throw new IllegalArgumentException("limit_invalid");
+        }
+        return repository.auditForJob(tenantId, jobId, limit);
     }
 
     public synchronized Job submit(JobRequest request) {

@@ -74,6 +74,15 @@ public final class InMemoryOperationsRepository implements OperationsRepository 
     }
 
     @Override
+    public synchronized List<AuditEvent> auditForJob(String tenantId, String jobId, int limit) {
+        return audit.stream()
+                .filter(event -> event.tenantId().equals(tenantId)
+                        && jobId.equals(event.jobId()))
+                .limit(limit)
+                .toList();
+    }
+
+    @Override
     public synchronized void createJob(Job job, List<AuditEvent> events) {
         jobs.put(job.jobId(), job);
         audit.addAll(events);

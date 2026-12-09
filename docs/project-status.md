@@ -758,8 +758,10 @@ exact allowlist (`/`, `/index.html`, `/app.js`, `/styles.css`) with a strict
 Content-Security-Policy, `nosniff`, and `no-store`. It lists and submits jobs,
 cancels jobs, approves or rejects with the expected digest, and shows audit and
 registered operations. Read views cover managed services (health checks,
-instances, recent anomalies) and persisted investigations (status, root cause,
-trace id, findings). All server values are inserted with `textContent`. The
+instances, recent anomalies), persisted investigations (status, root cause,
+trace id, findings), and a bounded per-job lifecycle timeline from
+`GET /api/v1/jobs/{id}/timeline` (tenant-scoped, limit capped at 200). All
+server values are inserted with `textContent`. The
 console can use the OIDC browser session with its CSRF token, or the header
 test seam when sessions are not configured.
 

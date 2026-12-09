@@ -5,7 +5,7 @@ problems, investigates them with evidence-backed AI, and can carry out
 approved, narrowly scoped remediation through secure remote agents.
 
 > **Status baseline:** 7 December 2026, verified against this repository.
-> Test counts come from the latest full local runs: Rust 407 passed, Java 302
+> Test counts come from the latest full local runs: Rust 407 passed, Java 303
 > tests with 0 failures (26 opt-in skipped), Python 190 passed with 5 skipped.
 > The previous long-form README is preserved as
 > [docs/legacy-readme.md](docs/legacy-readme.md); the current plan and status are
@@ -500,8 +500,9 @@ must not become Prometheus labels.
 - MCP resources and prompts (static, bounded), and a Prometheus label allowlist
   that rejects high-cardinality identifiers.
 - Operator console read views over the same tenant-scoped facade: service
-  detail (health checks, instances, recent anomalies) and persisted
-  investigation findings, rendered with `textContent` only.
+  detail (health checks, instances, recent anomalies), persisted investigation
+  findings, and a bounded per-job lifecycle timeline from
+  `GET /api/v1/jobs/{id}/timeline`, rendered with `textContent` only.
 - Deterministic frame-level fault proxy in the fleet harness (dropped,
   duplicated, reordered and delayed frames), lost result acknowledgements
   without duplicate execution/attempts, and certificate revocation during an
@@ -523,7 +524,7 @@ must not become Prometheus labels.
 | Identity | Production IdP, refresh/revocation, MCP calling-service identity + tenant delegation |
 | Persistence | Rust control-store MySQL migration, entity coverage, object storage for large outputs, recovery tests |
 | Logs/traces/metrics | Dedicated time-series store/retention, log/trace stores, tenant-aware query APIs |
-| Frontend | Incident timeline/evidence and job-attempt views; console deployment beyond loopback |
+| Frontend | Incident timeline/evidence and agent-side attempt views; console deployment beyond loopback |
 | Acceptance | Full closed loop from live anomaly to verified resolution |
 
 ### 9.3 External-only
