@@ -25,7 +25,7 @@ mode only permits plan files there. A build agent should mirror it to
 ## Verified baseline (2026-12-07, this build)
 
 ```text
-Rust    cargo fmt --check + clippy -D warnings PASS   406 tests, 0 failed
+Rust    cargo fmt --check + clippy -D warnings PASS   407 tests, 0 failed
 Java    mvn test                                      302 tests, 0 failures, 0 errors (26 opt-in skipped)
 Python  ruff check + mypy PASS                        190 passed, 5 skipped (no Qdrant/Redis/live provider)
 MySQL   V4 JDBC integration (real 8.0.40 container)   2 tests passed
@@ -54,7 +54,7 @@ and Trino were last verified in earlier increments, not in the service increment
 | 5 OTel/Langfuse | [~] local | Python OTLP/HTTP + Langfuse adapters; Java OTLP exporter + traceparent; Rust OTLP exporter + W3C context; bounded Prometheus/OTel/Grafana Compose profiles (YAML-validated, not run here) |
 | 6 OIDC/JWT | [~] local | Rust `agent-authn` + `OidcAuth`; Java `OidcAuthenticator`; browser login with PKCE, bounded sessions, and CSRF; loopback JWKS issuer fixture exercised by both verifiers for real HTTP fetch, rotation, and fail-closed revocation, plus exact role checks; a production IdP and refresh/revocation remain |
 | 7 Real helper | [x] local | `ops-helper` binary with peer UID check, grant verification, bounded `/proc` backend, hash-chained audit, and a real Landlock+seccomp+capability-drop sandbox verified unprivileged (ABI 10); one narrow mutating `service.restart` with an exact unit allowlist, direct `systemctl` execution, bounded timeout, unknown-outcome handling, post-execution active-state verification, and node-agent-to-helper forwarding over the Unix socket; installed as a socket-activated root systemd service on a KVM guest (Landlock ABI 11) and verified there: allowlisted restart changed the unit's `MainPID`, non-allowlisted denial, read-only diagnostics, `verified` result, audit chain; cross-UID rejection and install scripts remain |
-| 8 Fleet harness | [~] local | `agent-fleet-tests`: 3 in-process agents with separate identities/enrollments/channels, denied-enrollment isolation, aborted-agent unknown-outcome reconciliation, no blind retry, and a deterministic frame-level fault proxy (drop/duplicate/reorder assignments and results); two-VM KVM split, real network partition, and control-plane restart exercised; soak and load remain |
+| 8 Fleet harness | [~] local | `agent-fleet-tests`: 3 in-process agents with separate identities/enrollments/channels, denied-enrollment isolation, aborted-agent unknown-outcome reconciliation, no blind retry, and a deterministic frame-level fault proxy (drop/duplicate/reorder assignments and results); two-VM KVM split, real network partition, control-plane restart, and a bounded 60-job in-process soak exercised; sustained high-rate load remains |
 | 9 Frontend | [~] local | allowlisted console with jobs/approvals/audit/operations plus OIDC login, bounded sessions, and CSRF-aware mutations; richer read APIs remain |
 | 10 Acceptance/docs | [~] local | `docs/ACCEPTANCE.md` records executed suites and the external split; multi-VPS, hosted providers, HSM, and host-root helper proof remain external |
 
@@ -421,7 +421,7 @@ tests that exist now, not documentation claims.
 
 ## N. Testing and performance
 
-- [x] Unit/integration tests (Rust 406, Java 302 with 26 opt-in skipped, Python
+- [x] Unit/integration tests (Rust 407, Java 302 with 26 opt-in skipped, Python
       190 passed with 5 opt-in skipped)
 - [x] Loopback mTLS, Unix socket, MySQL, Kafka integration tests
 - [x] Replay/tamper/tenant/revocation/approval/prompt-injection cases
@@ -662,7 +662,8 @@ foundation.
   or the accepted result on reconnect. Revoking a client certificate during an
   open session rejects new connections but preserves the already-accepted
   result.
-- Remaining: soak/load and sustained-rate behavior. Property-based
+- Remaining: sustained high-rate load on production hardware; a bounded 60-job
+  in-process soak over three agents is implemented. Property-based
   journal/control-plane state-machine tests are implemented.
 
 ## Batch 9 — Operator frontend and Java read APIs (§9)

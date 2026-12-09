@@ -249,6 +249,47 @@ impl Fleet {
         })
     }
 
+    /// Spawn an agent that stays connected until it has accepted `results`
+    /// results. Used by the bounded soak test.
+    fn spawn_agent_with_results(
+        &self,
+        index: usize,
+        token: String,
+        diagnostics: Arc<dyn Diagnostics>,
+        results: usize,
+    ) -> JoinHandle<Result<RunnerSummary, RunnerError>> {
+        let ca = self.pki.ca_pem.clone();
+        let (cert, key) = self.pki.clients[index - 1].clone();
+        let endpoint = format!("https://localhost:{}", self.address.port());
+        let trusted = self.trusted.clone();
+        let id = agent_id(index);
+        tokio::spawn(async move {
+            let channel = Channel::from_shared(endpoint)
+                .expect("endpoint")
+                .tls_config(client_tls_config(&ca, &cert, &key, "localhost"))
+                .expect("client tls")
+                .connect()
+                .await
+                .expect("connect");
+            let runtime =
+                AgentRuntime::new(Arc::new(LocalPolicy::r0_diagnostics()), diagnostics, 65_536);
+            let runner = AgentRunner::new(
+                RunnerConfig::new(
+                    TENANT,
+                    HOST,
+                    ENVIRONMENT,
+                    id,
+                    vec![OPERATION.to_owned()],
+                    token,
+                    format!("nonce-soak-{index}"),
+                ),
+                GrantVerifier::new(trusted),
+                runtime,
+            );
+            runner.run(channel, results).await
+        })
+    }
+
     /// Spawn an agent with deterministic frame-level faults applied at the
     /// runner's protocol boundary.
     fn spawn_agent_with_faults(
@@ -321,12 +362,17 @@ impl Fleet {
 
     /// Create and authorize exactly one job so the next dispatch sees only it.
     fn create_job(&self, index: usize) {
+        self.create_job_with_id(index, &job_id(index));
+    }
+
+    /// Create and authorize one named job for an agent.
+    fn create_job_with_id(&self, index: usize, job_id: &str) {
         let request = AuthorizationRequest::new(
             TENANT,
             HOST,
             ENVIRONMENT,
             agent_id(index),
-            job_id(index),
+            job_id,
             OPERATION,
             1,
             agent_session::canonical_empty_parameter_hash(),
@@ -344,7 +390,7 @@ impl Fleet {
                         TENANT,
                         HOST,
                         &agent_id(index),
-                        &job_id(index),
+                        job_id,
                         OPERATION,
                         1,
                         &request.parameter_hash,
@@ -359,6 +405,10 @@ impl Fleet {
     }
 
     async fn dispatch_for_agent(&self, index: usize) {
+        self.dispatch_for_agent_expect(index, &job_id(index)).await;
+    }
+
+    async fn dispatch_for_agent_expect(&self, index: usize, expected: &str) {
         let pairs = self
             .service
             .connected_session_agents()
@@ -368,7 +418,6 @@ impl Fleet {
             .find(|(_, agent)| agent == &agent_id(index))
             .map(|(session, _)| session.clone())
             .expect("session for agent");
-        let expected = job_id(index);
         let outcomes = self
             .service
             .dispatch_pending_authorized(TENANT, &session, now_unix_ms())
@@ -377,7 +426,7 @@ impl Fleet {
         assert!(
             outcomes.iter().any(|outcome| matches!(
                 outcome,
-                DispatchOutcome::Dispatched { job_id } if job_id == &expected
+                DispatchOutcome::Dispatched { job_id } if job_id == expected
             )),
             "agent {index} was not dispatched: {outcomes:?}"
         );
@@ -865,6 +914,108 @@ async fn lost_result_acknowledgement_does_not_duplicate_execution_or_result() {
             .state,
         ControlJobState::Succeeded
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn bounded_soak_runs_repeated_jobs_without_losing_results() {
+    const AGENTS: usize = 3;
+    const JOBS_PER_AGENT: usize = 20;
+    const ROUNDS: usize = JOBS_PER_AGENT;
+
+    let fleet = fleet(AGENTS).await;
+    let mut handles = Vec::with_capacity(AGENTS);
+    for index in 1..=AGENTS {
+        handles.push(fleet.spawn_agent_with_results(
+            index,
+            fleet.enrollments[index - 1].clone(),
+            Arc::new(FakeDiagnostics),
+            JOBS_PER_AGENT,
+        ));
+    }
+    fleet.wait_for_sessions(AGENTS).await;
+
+    for round in 0..ROUNDS {
+        let mut expected = Vec::with_capacity(AGENTS);
+        for index in 1..=AGENTS {
+            let id = format!("job-{index}-{round}");
+            fleet.create_job_with_id(index, &id);
+            fleet.dispatch_for_agent_expect(index, &id).await;
+            expected.push((index, id));
+        }
+        // Wait for every result in the round before pipelining the next one.
+        for (index, id) in &expected {
+            let mut verifying = false;
+            for _ in 0..2_000 {
+                let job = fleet
+                    .service
+                    .control_job(TENANT, id)
+                    .expect("control")
+                    .expect("job");
+                if job.state == ControlJobState::Verifying {
+                    verifying = true;
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+            assert!(verifying, "agent {index} lost result for {id}");
+            fleet
+                .service
+                .with_control_store_mut(|store| {
+                    store.record_verification(
+                        TENANT,
+                        id,
+                        ControlJobState::Succeeded,
+                        "verification:soak",
+                        None,
+                        now_unix_ms(),
+                    )
+                })
+                .expect("verification")
+                .expect("job");
+        }
+    }
+
+    for handle in handles {
+        let summary = tokio::time::timeout(Duration::from_secs(60), handle)
+            .await
+            .expect("soak runner finished")
+            .expect("join")
+            .expect("run");
+        assert_eq!(summary.assignments_executed, JOBS_PER_AGENT);
+        assert_eq!(summary.results_accepted, JOBS_PER_AGENT);
+    }
+
+    let metrics = fleet.service.metrics_snapshot().expect("metrics");
+    assert_eq!(metrics.sessions_opened_total, AGENTS as u64);
+    assert!(metrics.assignments_sent_total >= (AGENTS * JOBS_PER_AGENT) as u64);
+    assert!(metrics.results_accepted_total >= (AGENTS * JOBS_PER_AGENT) as u64);
+    assert_eq!(metrics.results_rejected_total, 0);
+    assert_eq!(metrics.verification_failures_total, 0);
+    let mut closed = false;
+    for _ in 0..1_000 {
+        if fleet.service.connected_sessions().expect("sessions") == 0 {
+            closed = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(closed, "agent sessions did not close after the soak");
+
+    for index in 1..=AGENTS {
+        for round in 0..ROUNDS {
+            let id = format!("job-{index}-{round}");
+            assert_eq!(
+                fleet
+                    .service
+                    .control_job(TENANT, &id)
+                    .expect("control")
+                    .expect("job")
+                    .state,
+                ControlJobState::Succeeded,
+                "{id} did not complete"
+            );
+        }
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

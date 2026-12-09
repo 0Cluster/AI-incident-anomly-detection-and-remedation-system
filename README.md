@@ -5,7 +5,7 @@ problems, investigates them with evidence-backed AI, and can carry out
 approved, narrowly scoped remediation through secure remote agents.
 
 > **Status baseline:** 7 December 2026, verified against this repository.
-> Test counts come from the latest full local runs: Rust 406 passed, Java 302
+> Test counts come from the latest full local runs: Rust 407 passed, Java 302
 > tests with 0 failures (26 opt-in skipped), Python 190 passed with 5 skipped.
 > The previous long-form README is preserved as
 > [docs/legacy-readme.md](docs/legacy-readme.md); the current plan and status are
@@ -503,6 +503,9 @@ must not become Prometheus labels.
   duplicated, reordered and delayed frames), lost result acknowledgements
   without duplicate execution/attempts, and certificate revocation during an
   open session that preserves completed work while rejecting new connections.
+- A bounded soak: three agents run 20 jobs each (60 total) through create,
+  authorize, dispatch, result, and verification with no lost results or
+  rejected results; production sustained-rate load remains external.
 
 ### 9.2 Partial - not complete
 
@@ -510,7 +513,7 @@ must not become Prometheus labels.
 |---|---|
 | Flink anomaly path | Cross-metric correlation, trend/seasonality, dedicated time-series store (bounded journal query exists) |
 | OTel/Langfuse | SDK instrumentation, collector deployment, end-to-end trace correlation |
-| Fleet testing | Soak/load and sustained-rate behavior |
+| Fleet testing | Sustained high-rate load (a bounded 60-job in-process soak is implemented) |
 | AI investigation | Live Java incident integration; live MCP/control evidence; real model/embedding validation |
 | RAG | Real semantic embeddings, corpus lifecycle, measured retrieval quality |
 | Remote agent | Network byte counters, systemd D-Bus properties, enforced concurrency |

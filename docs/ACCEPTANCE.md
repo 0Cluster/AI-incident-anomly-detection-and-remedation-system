@@ -48,7 +48,7 @@ Live dependency runs (rootless Podman, containers removed afterwards):
 
 | Check | Result |
 |-------|--------|
-| Rust workspace tests | 406 passed, 0 failed |
+| Rust workspace tests | 407 passed, 0 failed |
 | Rust clippy (`-D warnings`) | clean |
 | Java suite (`mvn test`) | 302 tests, 0 failures, 0 errors, 26 opt-in skipped |
 | Python suite | 190 passed, 5 skipped (Qdrant/Redis absent in the default run) |
@@ -62,6 +62,7 @@ Live dependency runs (rootless Podman, containers removed afterwards):
 | Local OIDC issuer fixture | Rust and Java verifiers fetch a loopback JWKS document, rotate keys, fail closed on an unknown old key, and enforce exact roles |
 | Property-based state machines | 4,000 random job operations and 2,000 random lease operations per run, deterministic seed, state survives reopen |
 | Fleet fault injection | duplicated assignment executed once; dropped assignment stays `Dispatched` with no blind retry; duplicated result leaves `Verifying`; lost result ack does not duplicate the attempt or result; revocation during an open session rejects new connections but keeps the accepted result |
+| Bounded fleet soak | three agents × 20 jobs (60 total) complete create → authorize → dispatch → result → verification with no rejected results or lost jobs |
 | Durable admission (202) | with a durable store, the event is persisted before 202; a failed persist returns 503 `urn:problem:ingestion:durability-unavailable` with `Retry-After: 1`; a full queue does not persist |
 
 ## Service-discovery acceptance fixture

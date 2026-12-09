@@ -37,7 +37,7 @@ Observed:
 ```text
 cargo fmt --check: PASS
 cargo clippy -D warnings: PASS
-cargo test --workspace: 406 passed, 0 failed
+cargo test --workspace: 407 passed, 0 failed
 ```
 
 Test groups (unit tests unless noted):
@@ -55,7 +55,7 @@ core 10
 diagnostics 8
 dispatch 2
 enrollment 10
-fleet-tests 9 (integration)
+fleet-tests 10 (integration)
 gate 14
 helper 23 (+1 socket integration)
 journal 17
@@ -420,7 +420,9 @@ dropped assignments (stay `dispatched`, no blind retry), duplicated results
 result acknowledgements (the accepted result and attempt are not duplicated on
 reconnect). Revoking a client certificate during an open session rejects new
 connections while the already-accepted result is preserved. Network partitions
-and control-plane restarts are also exercised; soak/load runs remain.
+and control-plane restarts are also exercised, and a bounded soak runs 60 jobs
+across three agents through dispatch, result, and verification with no lost or
+rejected results; sustained high-rate load remains.
 
 #### Java trace export
 
