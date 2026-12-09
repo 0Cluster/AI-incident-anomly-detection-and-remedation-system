@@ -86,3 +86,8 @@ dialog {
   max-width: min(860px, 92vw);
 }
 pre { white-space: pre-wrap; word-break: break-word; max-height: 60vh; overflow: auto; }
+
+.detail { max-height: 70vh; overflow: auto; }
+.detail h3 { margin: 16px 0 8px; font-size: 13px; color: var(--muted); font-weight: 500; }
+.detail h3:first-child { margin-top: 0; }
+.detail table { margin-bottom: 8px; }

@@ -66,6 +66,45 @@ function shortId(value) {
   return value ? String(value).slice(0, 12) : "";
 }
 
+function detailSection(title) {
+  const heading = document.createElement("h3");
+  heading.textContent = title;
+  return heading;
+}
+
+function detailTable(headers, rows) {
+  const table = document.createElement("table");
+  const head = document.createElement("thead");
+  const headRow = document.createElement("tr");
+  for (const label of headers) {
+    const th = document.createElement("th");
+    th.textContent = label;
+    headRow.appendChild(th);
+  }
+  head.appendChild(headRow);
+  table.appendChild(head);
+  const body = document.createElement("tbody");
+  for (const values of rows) {
+    const row = document.createElement("tr");
+    for (const value of values) cell(row, value);
+    body.appendChild(row);
+  }
+  table.appendChild(body);
+  return table;
+}
+
+function detailJson(data) {
+  const pre = document.createElement("pre");
+  pre.textContent = JSON.stringify(data, null, 2);
+  return pre;
+}
+
+function showDetail(title, nodes) {
+  $("detail-title").textContent = title;
+  $("detail-body").replaceChildren(...nodes);
+  $("detail").showModal();
+}
+
 async function loadJobs() {
   const data = await api("/jobs");
   const body = $("jobs-body");
@@ -89,9 +128,7 @@ async function loadJobs() {
 
 async function showJob(jobId) {
   const data = await api("/jobs/" + encodeURIComponent(jobId));
-  $("detail-title").textContent = "Job " + jobId;
-  $("detail-body").textContent = JSON.stringify(data, null, 2);
-  $("detail").showModal();
+  showDetail("Job " + jobId, [detailJson(data)]);
 }
 
 async function cancelJob(jobId) {
@@ -202,6 +239,108 @@ async function loadOperations() {
   $("policy-version").textContent = policy.policy_version;
 }
 
+async function loadServices() {
+  const data = await api("/services");
+  const body = $("services-body");
+  body.replaceChildren();
+  for (const service of data.services || []) {
+    const row = document.createElement("tr");
+    cell(row, service.service_id);
+    cell(row, service.host_id);
+    cell(row, service.kind);
+    cell(row, service.state);
+    cell(row, service.updated_at);
+    const actions = cell(row, "");
+    actions.appendChild(button("Details", "", () => showService(service.service_id)));
+    body.appendChild(row);
+  }
+}
+
+async function showService(serviceId) {
+  const detail = await api("/services/" + encodeURIComponent(serviceId));
+  const service = detail.service || {};
+  const health = (detail.health || []).map((check) => [
+    check.status,
+    check.consecutive_failures,
+    check.detail,
+    check.observed_at,
+  ]);
+  const instances = (detail.instances || []).map((instance) => [
+    instance.instance_id,
+    instance.pid,
+    instance.state,
+    instance.observed_at,
+  ]);
+  const anomalies = (detail.recent_anomalies || []).map((anomaly) => [
+    anomaly.metric_name,
+    anomaly.severity,
+    anomaly.score,
+    anomaly.method,
+    anomaly.observed_at,
+  ]);
+  showDetail("Service " + serviceId, [
+    detailTable(
+      ["Field", "Value"],
+      [
+        ["Host", service.host_id],
+        ["Kind", service.kind],
+        ["Display name", service.display_name],
+        ["State", service.state],
+        ["Created", service.created_at],
+        ["Updated", service.updated_at],
+      ]
+    ),
+    detailSection("Health checks"),
+    health.length
+      ? detailTable(["Status", "Failures", "Detail", "Observed"], health)
+      : detailJson({ health: "no health checks recorded" }),
+    detailSection("Instances"),
+    instances.length
+      ? detailTable(["Instance", "PID", "State", "Observed"], instances)
+      : detailJson({ instances: "no instances recorded" }),
+    detailSection("Recent anomalies"),
+    anomalies.length
+      ? detailTable(["Metric", "Severity", "Score", "Method", "Observed"], anomalies)
+      : detailJson({ anomalies: "no anomalies recorded" }),
+  ]);
+}
+
+async function loadInvestigations() {
+  const data = await api("/investigations");
+  const body = $("investigations-body");
+  body.replaceChildren();
+  for (const record of data.investigations || []) {
+    const row = document.createElement("tr");
+    cell(row, shortId(record.incident_id)).title = record.incident_id;
+    cell(row, record.status);
+    cell(row, record.root_cause);
+    cell(row, record.requested_by);
+    cell(row, record.updated_at);
+    const actions = cell(row, "");
+    actions.appendChild(button("Details", "", () => showInvestigation(record.incident_id)));
+    body.appendChild(row);
+  }
+}
+
+async function showInvestigation(incidentId) {
+  const record = await api("/investigations/" + encodeURIComponent(incidentId));
+  showDetail("Investigation " + incidentId, [
+    detailTable(
+      ["Field", "Value"],
+      [
+        ["Status", record.status],
+        ["Root cause", record.root_cause],
+        ["Requested by", record.requested_by],
+        ["Trace", record.trace_id],
+        ["Created", record.created_at],
+        ["Updated", record.updated_at],
+      ]
+    ),
+    detailSection("Findings"),
+    detailJson(record.summary || {}),
+  ]);
+}
+
 async function submitJob(event) {
   event.preventDefault();
   const status = $("job-submit-status");
@@ -233,6 +372,8 @@ async function refresh() {
     if (state.view === "approvals") await loadApprovals();
     if (state.view === "audit") await loadAudit();
     if (state.view === "operations") await loadOperations();
+    if (state.view === "services") await loadServices();
+    if (state.view === "investigations") await loadInvestigations();
     setStatus(status, "Updated " + new Date().toLocaleTimeString(), "ok");
   } catch (error) {
     if (error.status === 401 && !state.token) {

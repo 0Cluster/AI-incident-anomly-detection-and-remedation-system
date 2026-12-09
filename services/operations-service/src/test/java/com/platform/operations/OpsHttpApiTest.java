@@ -83,8 +83,13 @@ class OpsHttpApiTest {
         assertThat(index.headers().firstValue("content-security-policy").orElse(""))
                 .contains("frame-ancestors 'none'");
         assertThat(index.body()).contains("Operations Console");
+        assertThat(index.body()).contains("data-view=\"services\"");
+        assertThat(index.body()).contains("data-view=\"investigations\"");
 
-        assertThat(staticRequest("GET", "/app.js").statusCode()).isEqualTo(200);
+        HttpResponse<String> script = staticRequest("GET", "/app.js");
+        assertThat(script.statusCode()).isEqualTo(200);
+        assertThat(script.body()).contains("async function loadServices");
+        assertThat(script.body()).contains("async function loadInvestigations");
         assertThat(staticRequest("GET", "/styles.css").statusCode()).isEqualTo(200);
 
         // Exact allowlist: traversal and unknown assets are not served.

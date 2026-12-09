@@ -499,6 +499,9 @@ must not become Prometheus labels.
   the AI service's configured tenant before findings are persisted.
 - MCP resources and prompts (static, bounded), and a Prometheus label allowlist
   that rejects high-cardinality identifiers.
+- Operator console read views over the same tenant-scoped facade: service
+  detail (health checks, instances, recent anomalies) and persisted
+  investigation findings, rendered with `textContent` only.
 - Deterministic frame-level fault proxy in the fleet harness (dropped,
   duplicated, reordered and delayed frames), lost result acknowledgements
   without duplicate execution/attempts, and certificate revocation during an
@@ -520,7 +523,7 @@ must not become Prometheus labels.
 | Identity | Production IdP, refresh/revocation, MCP calling-service identity + tenant delegation |
 | Persistence | Rust control-store MySQL migration, entity coverage, object storage for large outputs, recovery tests |
 | Logs/traces/metrics | Dedicated time-series store/retention, log/trace stores, tenant-aware query APIs |
-| Frontend | Richer incident/service/investigation views |
+| Frontend | Incident timeline/evidence and job-attempt views; console deployment beyond loopback |
 | Acceptance | Full closed loop from live anomaly to verified resolution |
 
 ### 9.3 External-only

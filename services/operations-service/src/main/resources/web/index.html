@@ -30,6 +30,8 @@
     <button data-view="approvals">Approvals</button>
     <button data-view="audit">Audit</button>
     <button data-view="operations">Operations</button>
+    <button data-view="services">Services</button>
+    <button data-view="investigations">Investigations</button>
   </nav>
 
   <main>
@@ -88,11 +90,33 @@
         <p class="muted">Policy version: <span id="policy-version">-</span></p>
       </div>
     </section>
+
+    <section id="view-services" class="view hidden">
+      <div class="panel">
+        <h2>Managed services</h2>
+        <table>
+          <thead><tr><th>Service</th><th>Host</th><th>Kind</th><th>State</th><th>Updated</th><th></th></tr></thead>
+          <tbody id="services-body"></tbody>
+        </table>
+        <p class="muted">Health, instances and recent anomalies come from the bounded service-observability read API.</p>
+      </div>
+    </section>
+
+    <section id="view-investigations" class="view hidden">
+      <div class="panel">
+        <h2>Investigations</h2>
+        <table>
+          <thead><tr><th>Incident</th><th>Status</th><th>Root cause</th><th>Requested by</th><th>Updated</th><th></th></tr></thead>
+          <tbody id="investigations-body"></tbody>
+        </table>
+        <p class="muted">Investigations are read-only here; the AI cannot approve or execute work.</p>
+      </div>
+    </section>
   </main>
 
   <dialog id="detail">
     <h2 id="detail-title">Job</h2>
-    <pre id="detail-body"></pre>
+    <div id="detail-body" class="detail"></div>
     <div class="row"><button id="detail-close">Close</button></div>
   </dialog>
 

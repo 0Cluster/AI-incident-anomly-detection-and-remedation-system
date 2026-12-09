@@ -63,6 +63,7 @@ Live dependency runs (rootless Podman, containers removed afterwards):
 | Property-based state machines | 4,000 random job operations and 2,000 random lease operations per run, deterministic seed, state survives reopen |
 | Fleet fault injection | duplicated assignment executed once; dropped assignment stays `Dispatched` with no blind retry; duplicated result leaves `Verifying`; lost result ack does not duplicate the attempt or result; revocation during an open session rejects new connections but keeps the accepted result |
 | Bounded fleet soak | three agents × 20 jobs (60 total) complete create → authorize → dispatch → result → verification with no rejected results or lost jobs |
+| Operator console read views | exact-allowlist asset test asserts the Services and Investigations tabs and their loaders are served; service detail and investigation read routes are covered by the service-metadata and investigation API tests |
 | Durable admission (202) | with a durable store, the event is persisted before 202; a failed persist returns 503 `urn:problem:ingestion:durability-unavailable` with `Retry-After: 1`; a full queue does not persist |
 
 ## Service-discovery acceptance fixture
