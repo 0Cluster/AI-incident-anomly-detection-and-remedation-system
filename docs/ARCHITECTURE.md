@@ -6517,7 +6517,7 @@ deployed or verified here.
 #### Verification
 
 ```text
-Rust   cargo fmt + clippy -D warnings PASS   407 tests, 0 failed
+Rust   cargo fmt + clippy -D warnings PASS   408 tests, 0 failed
 Java   mvn test                             307 tests, 0 failures, 0 errors (26 opt-in skipped)
 Python ruff + mypy PASS                     192 passed, 5 skipped
 ```

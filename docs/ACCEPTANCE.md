@@ -48,7 +48,7 @@ Live dependency runs (rootless Podman, containers removed afterwards):
 
 | Check | Result |
 |-------|--------|
-| Rust workspace tests | 407 passed, 0 failed |
+| Rust workspace tests | 408 passed, 0 failed, 3 ignored |
 | Rust clippy (`-D warnings`) | clean |
 | Java suite (`mvn test`) | 307 tests, 0 failures, 0 errors, 26 opt-in skipped |
 | Python suite | 192 passed, 5 skipped (Qdrant/Redis absent in the default run) |
@@ -65,7 +65,7 @@ Live dependency runs (rootless Podman, containers removed afterwards):
 | Bounded fleet soak | three agents × 20 jobs (60 total) complete create → authorize → dispatch → result → verification with no rejected results or lost jobs |
 | Operator console read views | exact-allowlist asset test asserts the Services, Investigations, and Incidents tabs and their loaders are served; service detail, investigation, incident (list/detail/timeline), and bounded per-job timeline (`limit` ≤ 200, tenant-scoped) read routes are covered by the service-metadata, incident-client, and operations API tests |
 | Durable admission (202) | with a durable store, the event is persisted before 202; a failed persist returns 503 `urn:problem:ingestion:durability-unavailable` with `Retry-After: 1`; a full queue does not persist |
-| Incident → AI acceptance (`scripts/incident-ai-acceptance.py`) | three real local processes (ingestion, AI analyst, operations facade) with no broker or database: incident create/transition, facade list/detail/timeline with evidence, AI investigation whose tenant-bound trace reaches `ROOT_CAUSE_ASSESSMENT`, persisted findings read-back, tenant isolation, and an authorized `service.restart` job with a `grant_issued` timeline event |
+| Closed-loop acceptance (`scripts/incident-ai-acceptance.py`) | six real local processes (ingestion, AI analyst, operations facade, Rust control plane, node agent, helper) with no broker or database: incident create → investigating → mitigating, facade reads, AI investigation whose tenant-bound trace reaches `ROOT_CAUSE_ASSESSMENT`, persisted findings, tenant isolation, operator-approved `service.restart`, real agent/helper execution, `Verifying` → explicit verification → `Succeeded`, and incident `RESOLVED` with the hash-verified helper audit as evidence |
 | Live AI → MCP evidence (`scripts/live-mcp-evidence-acceptance.py`) | real `ops-control serve`, `node-agent serve` and `ops-mcp` over loopback mTLS; the AI investigation reported `service_evidence=live` with 32 discovered services, 1 host, 13 metric samples and 1 anomaly, all marked untrusted in the workflow trace |
 
 ## Service-discovery acceptance fixture
@@ -84,9 +84,9 @@ detection in about 30 seconds. The same Podman/systemd fixture does not create
 incidents or run AI investigations; those are covered by the separate
 `scripts/incident-ai-acceptance.py` process-level fixture below.
 
-## Incident → AI investigation acceptance fixture
+## Closed-loop incident → AI → execution → resolution fixture
 
-`scripts/incident-ai-acceptance.py` starts three real local processes without
+`scripts/incident-ai-acceptance.py` starts six real local processes without
 Kafka, MySQL, or Redis:
 
 - `ingestion-service` with `INGESTION_KAFKA_ENABLED=false`,
@@ -95,25 +95,65 @@ Kafka, MySQL, or Redis:
 - `ai-analyst` with the mock LLM provider and hash embeddings under a bearer
   token mapped to one tenant;
 - `operations-service` with `OPS_INCIDENT_URL` and
-  `OPS_AI_INVESTIGATION_URL` pointed at the two processes above.
+  `OPS_AI_INVESTIGATION_URL` pointed at the two processes above;
+- the real Rust `ops-control serve` over loopback mTLS;
+- the real unprivileged `node-agent serve`, enrolled for `agent-1`;
+- the real `ops-helper serve`, unprivileged in the fixture, with an exact
+  `capstone-demo.service` allowlist and a compiled fake `systemctl`.
 
-It creates an incident (`OPEN`, version 0), transitions it to `INVESTIGATING`
-with an evidence reference, reads list/detail/timeline back through the
-operations facade, and confirms another tenant receives 404. It then runs an
-AI investigation through the facade, checks the stored record keeps the
-tenant-bound `trace_id` and `ai_body`, and submits/approves a `service.restart`
-job whose timeline contains `grant_issued`. Result:
+Flow:
+
+1. Create an incident (`OPEN`, version 0), transition it to `INVESTIGATING`
+   with an evidence reference, and read list/detail/timeline through the
+   operations facade. Another tenant receives 404.
+2. Run an AI investigation through the facade, check the stored record keeps
+   the tenant-bound `trace_id` and `ai_body`, and confirm it stops at
+   `insufficient_evidence`; the AI has no proposal, approval, or execution
+   authority.
+3. Submit and approve a `service.restart` job with arguments
+   `{"unit":"capstone-demo.service"}`. The parameter hash is the canonical hash
+   of those arguments, and the job timeline contains `grant_issued`. Transition
+   the incident to `MITIGATING` with the authorized job as evidence.
+4. Initialize the Rust control plane with `service.restart` registered as a
+   helper-backed R3 policy operation, then queue the same job id and arguments
+   through `ops-control queue --job-id`. The emitted parameter hash must equal
+   the Java job's hash.
+5. Start the helper and control plane, then let the unprivileged agent connect,
+   receive the assignment, verify the grant, and forward it to the helper. The
+   helper re-verifies the grant, enforces the unit allowlist, executes the
+   fixed `systemctl` binary, and records a hash-chained audit entry. The agent
+   exits only after the server acknowledges the result.
+6. Stop the control plane, confirm the job is `Verifying`, re-hash the helper
+   audit chain, and record an explicit `succeeded` verification with a bounded
+   evidence reference derived from the verified audit hash. Confirm the job is
+   `Succeeded`.
+7. Transition the incident `MITIGATING` → `RESOLVED` with that verification
+   reference, confirm `resolved_at` and the final timeline event, and confirm
+   tenant B still receives 404.
+
+Result from the executed run:
 
 ```json
-{"incident_id":"inc-...","incident_status":"INVESTIGATING","timeline_events":2,
+{"incident_id":"inc-...","incident_status":"RESOLVED","timeline_events":4,
  "investigation_status":"insufficient_evidence","investigation_root_cause":"confirmed",
- "ai_states":7,"job_id":"job-...","job_state":"AUTHORIZED","tenant_isolation":"enforced"}
+ "ai_states":7,"job_id":"job-...","job_state":"AUTHORIZED",
+ "execution_state":"Verifying","final_job_state":"Succeeded",
+ "verification_evidence":"job:job-...:helper-audit:...",
+ "helper_audit_hash":"...","tenant_isolation":"enforced"}
 ```
 
-The investigation stops at `insufficient_evidence` by design: the Java
-boundary forwards incident id, summary, and evidence only, so the AI fixture
-cannot propose, approve, or execute anything itself. The separate job path is
-authorized by an explicit operator approval.
+The investigation still stops at `insufficient_evidence` by design: the Java
+boundary forwards incident id, summary, and evidence only, so the AI cannot
+propose, approve, or execute anything itself. The job is authorized by an
+explicit operator approval, and the execution plane independently authorizes
+and signs the grant.
+
+The fixture uses the existing `ops-control queue` CLI with an explicit job id
+to hand the approved identity to the execution plane. The production
+`jobs.requested.v1` consumer from the Java outbox is still not implemented, so
+that handoff is an explicit operator/acceptance step rather than an unattended
+service. The helper executes a compiled fake `systemctl`; the real systemctl
+path is covered by the helper unit tests and the KVM acceptance run.
 
 ## Live AI → MCP evidence fixture
 

@@ -9,7 +9,7 @@ per-item state is tracked in [plan.md](plan.md).
 
 | Suite | Result |
 |-------|--------|
-| Rust workspace (`cargo test --workspace`) | 407 passed, 0 failed |
+| Rust workspace (`cargo test --workspace`) | 408 passed, 0 failed, 3 ignored |
 | Rust `cargo fmt --check` / `clippy -D warnings` | clean |
 | Java (`mvn test`) | 307 tests, 0 failures, 0 errors, 26 opt-in skipped |
 | Python (`pytest -q`, default env) | 192 passed, 5 skipped (Qdrant/Redis/live provider absent) |
@@ -148,6 +148,46 @@ the investigation. The workflow adds service signals and host inventory as
 investigation reported `service_evidence=live`: 32 discovered services, 1 host,
 13 metric samples and 1 anomaly. It also found and corrected the documented
 environment variable name (`AI_ANALYST_SERVICE_MCP_JSON`).
+
+### Closed-loop remote execution and incident resolution
+
+Before: the incident → AI fixture ended at an authorized Java job. The Rust
+agent/helper and the Java approval were proven separately (including on KVM),
+but no single reproducible local run carried an approved job through real
+remote execution, verification and incident resolution.
+
+Implemented:
+
+- `ops-control init` accepts `--helper-socket` and `--helper-operations`. Helper
+  operations are validated against `OperationId::SERVICE_CONTROL`, added to the
+  control-plane policy and advertised as session capabilities, while the
+  unprivileged agent's `diagnostics` allowlist stays R0-only. `init` rejects
+  one option without the other.
+- `ops-control queue` accepts `--job-id` (validated with `agent-contracts`) and
+  prints `parameter_hash`, so an operator-approved Java job can be handed to
+  the execution plane without inventing a second identity. The same seam keeps
+  the production `jobs.requested.v1` gap explicit.
+- `scripts/incident-ai-acceptance.py` now starts six real processes including
+  `ops-control serve`, `node-agent serve` and `ops-helper serve`. It submits and
+  approves `service.restart` with canonical arguments
+  `{"unit":"capstone-demo.service"}`, queues the same job id, and asserts the
+  Java and Rust parameter hashes match. The agent verifies the grant, forwards
+  to the helper, and the helper enforces the unit allowlist and audits
+  `completed`/`verified`.
+- The fixture stops the control plane, asserts the job reached `Verifying`,
+  re-hashes the helper audit chain (rejecting a broken chain or bad record),
+  records an explicit `succeeded` verification with a bounded evidence
+  reference, and transitions the incident `MITIGATING` → `RESOLVED`. Tenant B
+  still receives 404.
+- Real systemctl is not touched locally: the helper executes a compiled ELF
+  fake `systemctl` that answers `active` to `is-active`. The real path remains
+  covered by the helper tests and the KVM run.
+
+Executed result: incident `RESOLVED`, 4 timeline events, job
+`AUTHORIZED` → `Verifying` → `Succeeded`, helper audit hash re-verified, tenant
+isolation enforced. One real bug in the earlier fixture was corrected along the
+way: the Java job's parameter hash had been the hash of `{}` rather than the
+restart arguments.
 
 ## Resource measurement
 

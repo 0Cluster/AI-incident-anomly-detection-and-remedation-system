@@ -25,7 +25,7 @@ mode only permits plan files there. A build agent should mirror it to
 ## Verified baseline (2026-12-07, this build)
 
 ```text
-Rust    cargo fmt --check + clippy -D warnings PASS   407 tests, 0 failed
+Rust    cargo fmt --check + clippy -D warnings PASS   408 tests, 0 failed, 3 ignored
 Java    mvn test                                      307 tests, 0 failures, 0 errors (26 opt-in skipped)
 Python  ruff check + mypy PASS                        192 passed, 5 skipped (no Qdrant/Redis/live provider)
 MySQL   V4 JDBC integration (real 8.0.40 container)   2 tests passed
@@ -422,8 +422,8 @@ tests that exist now, not documentation claims.
 
 ## N. Testing and performance
 
-- [x] Unit/integration tests (Rust 407, Java 307 with 26 opt-in skipped, Python
-      192 passed with 5 opt-in skipped)
+- [x] Unit/integration tests (Rust 408 with 3 ignored, Java 307 with 26 opt-in
+      skipped, Python 192 passed with 5 opt-in skipped)
 - [x] Loopback mTLS, Unix socket, MySQL, Kafka integration tests
 - [x] Replay/tamper/tenant/revocation/approval/prompt-injection cases
 - [x] Idle and one-shot resource measurements
@@ -484,12 +484,16 @@ tests that exist now, not documentation claims.
       enrollment and certificate record persistence, full job attempt/grant/
       decision/result persistence, and the Rust control-store JSONL → MySQL
       migration are still open (see §K).
-- [~] **J. Acceptance:** `scripts/incident-ai-acceptance.py` runs real
-      ingestion, AI, and operations processes through incident create/transition,
-      facade reads, tenant isolation, AI investigation with trace binding,
-      persisted findings, and an authorized `service.restart`; discovery →
-      anomaly → remote diagnostics → evidence-backed root cause → resolution
-      remain
+- [~] **J. Acceptance:** `scripts/incident-ai-acceptance.py` runs six real
+      local processes (ingestion, AI, operations facade, Rust control plane,
+      node agent, helper) through incident create/transition, facade reads,
+      tenant isolation, AI investigation with trace binding, persisted
+      findings, an operator-approved `service.restart`, real agent/helper
+      execution, explicit `Verifying` → `Succeeded` verification, and incident
+      `RESOLVED` with the hash-verified helper audit as evidence. Remaining:
+      discovery → anomaly → remote diagnostics → evidence-backed root cause in
+      the same scenario, and a production consumer for `jobs.requested.v1`
+      (the fixture bridges the approved identity through `ops-control queue`).
 
 ---
 

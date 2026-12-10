@@ -1356,6 +1356,7 @@ dependencies = [
  "agent-mcp",
  "agent-metrics",
  "agent-pki",
+ "agent-protocol",
  "agent-session",
  "agent-transport",
  "getrandom 0.4.3",

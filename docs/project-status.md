@@ -37,7 +37,7 @@ Observed:
 ```text
 cargo fmt --check: PASS
 cargo clippy -D warnings: PASS
-cargo test --workspace: 407 passed, 0 failed
+cargo test --workspace: 408 passed, 0 failed, 3 ignored
 ```
 
 Test groups (unit tests unless noted):
@@ -73,7 +73,7 @@ runner 1
 services 17
 session 20
 transport 20
-CLI 12
+CLI 13
 ops-console 3
 ```
 
@@ -773,17 +773,32 @@ timeline from `GET /api/v1/jobs/{id}/timeline` (tenant-scoped, limit capped at
 console can use the OIDC browser session with its CSRF token, or the header
 test seam when sessions are not configured.
 
-#### Incident → AI process-level acceptance
+#### Closed-loop incident → AI → execution → resolution acceptance
 
-`scripts/incident-ai-acceptance.py` runs the real ingestion, AI-analyst, and
-operations-service processes without Kafka, MySQL, or Redis. It creates and
+`scripts/incident-ai-acceptance.py` runs six real local processes without
+Kafka, MySQL, or Redis: ingestion-service, ai-analyst, operations-service, the
+Rust `ops-control` control plane, `node-agent`, and `ops-helper`. It creates and
 transitions an incident, reads it back through the facade as the owning tenant,
 confirms another tenant gets 404, runs an AI investigation with a tenant-bound
-trace, reads the persisted findings, and approves a `service.restart` job. The
-run exposed and fixed an adapter path bug (`/v1/incidents` vs
-`/api/v1/incidents`). The AI workflow intentionally stops at root-cause
-assessment because the Java boundary forwards no proposal or approval
-authority; execution authorization stays with the operator and control plane.
+trace, reads the persisted findings, and submits/approves a `service.restart`
+job with canonical arguments `{"unit":"capstone-demo.service"}`.
+
+The fixture then queues the same job id into the execution plane
+(`ops-control queue --job-id`), asserts the Java and Rust parameter hashes
+match, and lets the real unprivileged agent verify the signed grant and forward
+the operation to the helper. The helper enforces an exact unit allowlist,
+executes a compiled fake `systemctl` (real systemctl is covered by the helper
+tests and the KVM run), and records a hash-chained `completed`/`verified` audit
+entry. After stopping the control plane, the fixture asserts `Verifying`,
+re-hashes the audit chain, records explicit `succeeded` verification with a
+bounded evidence reference, and transitions the incident `MITIGATING` →
+`RESOLVED`. Tenant B still receives 404.
+
+The AI workflow intentionally stops at root-cause assessment because the Java
+boundary forwards no proposal or approval authority; execution authorization
+stays with the operator and control plane. Two earlier fixture bugs were found
+and fixed: the adapter path (`/v1/incidents` vs `/api/v1/incidents`) and a
+parameter hash that covered `{}` instead of the restart arguments.
 
 #### OIDC/JWT authentication
 

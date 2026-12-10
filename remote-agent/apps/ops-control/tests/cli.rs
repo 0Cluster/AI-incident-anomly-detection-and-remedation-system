@@ -205,6 +205,115 @@ fn init_queue_and_show_work_end_to_end() {
 }
 
 #[test]
+fn helper_operations_are_configured_and_queue_accepts_an_external_job_id() {
+    let dir = temp_dir("helper");
+    let root = dir.to_str().expect("utf8");
+    let socket = dir.join("helper.sock");
+    let socket_text = socket.to_str().expect("utf8");
+    let job_id = "job-from-the-java-facade";
+    let arguments = serde_json::json!({"unit": "capstone-demo.service"});
+    let expected_hash = agent_gate::canonical_parameter_hash(&arguments).expect("hash");
+
+    let (ok, stdout, stderr) = run(&[
+        "init",
+        "--dir",
+        root,
+        "--tenant",
+        "tenant-a",
+        "--host",
+        "host-1",
+        "--environment",
+        "prod",
+        "--agent-id",
+        "agent-1",
+        "--server-name",
+        "localhost",
+        "--operation",
+        "host.uptime.inspect",
+        "--helper-operations",
+        "service.restart",
+        "--helper-socket",
+        socket_text,
+    ]);
+    assert!(ok, "init failed: {stderr}");
+    assert!(stdout.contains("\"service.restart\""));
+
+    let config: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(dir.join("config.json")).expect("config"))
+            .expect("config json");
+    assert_eq!(
+        config["operations"],
+        serde_json::json!(["host.uptime.inspect", "service.restart"])
+    );
+    let agent: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(dir.join("agent/agent.json")).expect("agent"))
+            .expect("agent json");
+    assert_eq!(
+        agent["diagnostics"],
+        serde_json::json!(["host.uptime.inspect"])
+    );
+    assert_eq!(
+        agent["helper_operations"],
+        serde_json::json!(["service.restart"])
+    );
+    assert_eq!(agent["helper_socket"], socket_text);
+
+    let (ok, stdout, stderr) = run(&[
+        "queue",
+        "--dir",
+        root,
+        "--job-id",
+        job_id,
+        "--operation",
+        "service.restart",
+        "--arguments",
+        "{\"unit\":\"capstone-demo.service\"}",
+        "--playbook-version",
+        "1",
+    ]);
+    assert!(ok, "queue failed: {stderr}");
+    assert!(stdout.contains(job_id));
+    assert!(stdout.contains(&expected_hash));
+    let store = ControlStore::open(dir.join("control.jsonl")).expect("store");
+    let job = store.job("tenant-a", job_id).expect("job");
+    assert_eq!(job.operation_id, "service.restart");
+    assert_eq!(job.parameter_hash, expected_hash);
+    assert!(job.arguments_json.contains("capstone-demo.service"));
+    assert!(store.job_authorization("tenant-a", job_id).is_some());
+    drop(store);
+
+    let (ok, _, stderr) = run(&["init", "--dir", root, "--tenant", "tenant-a"]);
+    assert!(!ok);
+    assert!(stderr.contains("already initialized"));
+
+    let missing_socket = temp_dir("helper-missing-socket");
+    let missing_root = missing_socket.to_str().expect("utf8");
+    let (ok, _, stderr) = run(&[
+        "init",
+        "--dir",
+        missing_root,
+        "--tenant",
+        "tenant-a",
+        "--host",
+        "host-1",
+        "--environment",
+        "prod",
+        "--agent-id",
+        "agent-1",
+        "--server-name",
+        "localhost",
+        "--operation",
+        "host.uptime.inspect",
+        "--helper-operations",
+        "service.restart",
+    ]);
+    assert!(!ok);
+    assert!(stderr.contains("must be set together"));
+    let _ = std::fs::remove_dir_all(&missing_socket);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn serve_refuses_a_missing_directory_and_bad_arguments() {
     let (ok, _, _) = run(&["serve", "--dir", "/nonexistent/ops-control-test"]);
     assert!(!ok);

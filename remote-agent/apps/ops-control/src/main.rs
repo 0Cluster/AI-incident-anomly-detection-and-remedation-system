@@ -228,6 +228,37 @@ fn init(args: &[String]) -> Result<(), String> {
     if operations.is_empty() {
         return Err("at least one --operation is required".to_owned());
     }
+    // R3 service-control operations are advertised as helper-backed
+    // capabilities and added to the policy, but they are never placed in the
+    // unprivileged agent's local diagnostics allowlist.
+    let helper_operations: Vec<String> = map
+        .get("helper-operations")
+        .map(|value| {
+            value
+                .split(',')
+                .map(str::trim)
+                .filter(|item| !item.is_empty())
+                .map(ToOwned::to_owned)
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    let helper_socket = map.get("helper-socket").cloned();
+    if helper_operations.is_empty() != helper_socket.is_none() {
+        return Err("--helper-operations and --helper-socket must be set together".to_owned());
+    }
+    for operation in &helper_operations {
+        let parsed = agent_protocol::OperationId::parse(operation)
+            .ok_or_else(|| "helper_operations".to_owned())?;
+        if !agent_protocol::OperationId::SERVICE_CONTROL.contains(&parsed) {
+            return Err("helper_operations".to_owned());
+        }
+    }
+    let mut policy_operations = operations.clone();
+    for operation in &helper_operations {
+        if !policy_operations.contains(operation) {
+            policy_operations.push(operation.clone());
+        }
+    }
     let agent_bind = map
         .get("agent-bind")
         .cloned()
@@ -343,7 +374,7 @@ fn init(args: &[String]) -> Result<(), String> {
     )?;
 
     // 5. Enrollment token for the agent (durable in the control store).
-    let capabilities: BTreeSet<String> = operations.iter().cloned().collect();
+    let capabilities: BTreeSet<String> = policy_operations.iter().cloned().collect();
     let transport = TransportService::with_control_store(
         store,
         Journal::open(dir.join("journal.jsonl")).map_err(|e| e.to_string())?,
@@ -387,6 +418,8 @@ fn init(args: &[String]) -> Result<(), String> {
         "reconnect_max_ms": 30000,
         "log_level": "info",
         "diagnostics": operations,
+        "helper_socket": helper_socket,
+        "helper_operations": helper_operations,
     });
     write_private(
         &agent_dir.join("agent.json"),
@@ -408,7 +441,7 @@ fn init(args: &[String]) -> Result<(), String> {
         agent_endpoint,
         agent_bind,
         api_bind,
-        operations,
+        operations: policy_operations,
         policy_version: POLICY_VERSION,
     };
     write_private(
@@ -706,7 +739,13 @@ fn queue(args: &[String]) -> Result<(), String> {
     let issuer = issuer(&dir)?;
     let authorizer = Authorizer::new(policy(&config, &issuer)?, issuer);
     let now = now_unix_ms();
-    let job_id = format!("job-{}", now);
+    // An explicit identity lets an operator-approved job from the Java facade
+    // be queued into the execution plane without inventing a second identity.
+    let job_id = map
+        .get("job-id")
+        .cloned()
+        .unwrap_or_else(|| format!("job-{}", now));
+    agent_contracts::validate_id(&job_id, "job_id").map_err(|_| "job_id".to_owned())?;
     let request = agent_authorization::AuthorizationRequest::new(
         &config.tenant_id,
         &config.host_id,
@@ -745,6 +784,7 @@ fn queue(args: &[String]) -> Result<(), String> {
             "queued": job_id,
             "operation": operation,
             "agent_id": config.agent_id,
+            "parameter_hash": request.parameter_hash,
         })
     );
     Ok(())

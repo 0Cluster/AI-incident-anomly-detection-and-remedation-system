@@ -5,7 +5,7 @@ problems, investigates them with evidence-backed AI, and can carry out
 approved, narrowly scoped remediation through secure remote agents.
 
 > **Status baseline:** 7 December 2026, verified against this repository.
-> Test counts come from the latest full local runs: Rust 407 passed, Java 307
+> Test counts come from the latest full local runs: Rust 408 passed, Java 307
 > tests with 0 failures (26 opt-in skipped), Python 192 passed with 5 skipped.
 > The previous long-form README is preserved as
 > [docs/legacy-readme.md](docs/legacy-readme.md); the current plan and status are
@@ -337,10 +337,14 @@ sequenceDiagram
 
 Both process-level fixtures now exercise this path with real services:
 `scripts/incident-ai-acceptance.py` covers Java incident → facade → AI →
-persisted findings → authorized job, and `scripts/live-mcp-evidence-acceptance.py`
-points the AI analyst at the real `ops-mcp` gateway, which reads service,
-host and metric evidence from a live Rust control plane over mTLS. Remote
-agent execution, post-execution verification and incident resolution remain.
+persisted findings → operator approval → real Rust agent/helper execution →
+explicit verification → incident resolution, and
+`scripts/live-mcp-evidence-acceptance.py` points the AI analyst at the real
+`ops-mcp` gateway, which reads service, host and metric evidence from a live
+Rust control plane over mTLS. The closed-loop fixture queues the approved job
+identity into the execution plane through the existing `ops-control queue` CLI;
+a Kafka consumer for `jobs.requested.v1` is still not implemented, so the
+production Java→execution handoff remains an explicit operator step.
 
 ### 5.3 Proposal to verified remediation
 
@@ -374,7 +378,12 @@ sequenceDiagram
 ```
 
 This path was verified end to end on a KVM guest for `service.restart` (see
-Section 10); it is not yet verified as one unattended flow from a live anomaly.
+Section 10), and `scripts/incident-ai-acceptance.py` now runs the local version
+as one reproducible scenario: operator-approved job → real unprivileged agent
+and helper → hash-chained helper audit → explicit post-execution verification →
+`RESOLVED` incident with that verification as evidence. The helper executes a
+compiled fake `systemctl` in the fixture; the real systemctl path is covered by
+the helper tests and the KVM run.
 
 ---
 
@@ -645,13 +654,15 @@ in this repository) or external (needs infrastructure or credentials).
 
 ### Next - close the operational loop
 
-1. **Full acceptance fixture (local):** two discovered services → anomaly →
-   idempotent incident → AI investigation → read-only diagnostics → evidence →
-   typed proposal → approval → authorized `service.restart` → verification →
-   incident resolution, as one reproducible scenario. The process-level
-   `scripts/incident-ai-acceptance.py` already covers incident → facade →
-   AI investigation → evidence read-back → authorized job; remote agent
-   execution, post-execution verification, and incident resolution remain.
+1. **Full acceptance fixture (local, implemented):** incident → AI
+   investigation → evidence → operator approval → authorized
+   `service.restart` → real agent/helper execution → explicit verification →
+   incident resolution now runs as one reproducible scenario in
+   `scripts/incident-ai-acceptance.py`. Remaining production gap: the Java
+   outbox topic `jobs.requested.v1` still has no consumer that submits the
+   approved job to the Rust execution plane; the fixture uses the existing
+   `ops-control queue` seam with the same job identity. A live anomaly →
+   incident trigger and two discovered services in the same scenario remain.
 
 ### Then - evidence and storage
 
