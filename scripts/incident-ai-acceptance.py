@@ -486,11 +486,14 @@ def main() -> int:
                 "parameter_hash": parameter_hash,
                 "playbook_version": 1,
                 "proposer": "acceptance-script",
+                "arguments": arguments,
             },
         )
         require(status == 201, f"job submit returned {status}: {submitted}")
         require(submitted["job"]["state"] == "AWAITING_APPROVAL",
                 f"job not awaiting approval: {submitted}")
+        require(submitted["job"]["request"]["arguments"] == arguments,
+                f"job arguments were not preserved: {submitted}")
         job_id = submitted["job"]["job_id"]
         digest = submitted["request_digest"]
 

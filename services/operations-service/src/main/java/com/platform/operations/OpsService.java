@@ -112,6 +112,11 @@ public final class OpsService {
         if (definition == null || definition.version() != request.operationVersion()) {
             throw new IllegalArgumentException("unsupported_operation");
         }
+        CanonicalParameters.validateForOperation(request.operationId(), request.arguments());
+        String computedHash = CanonicalParameters.hash(request.arguments());
+        if (!computedHash.equals(request.parameterHash())) {
+            throw new IllegalArgumentException("parameter_hash_mismatch");
+        }
 
         String digest = IntentDigest.of(request);
         Job existing = repository.jobByIntent(request.tenantId(), digest);

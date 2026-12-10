@@ -91,6 +91,12 @@ class JdbcOperationsRepositoryIntegrationTest {
     }
 
     private JobRequest request(String operation, String proposer) {
+        if ("service.restart".equals(operation)) {
+            return new JobRequest(
+                    "tenant-a", "host-1", "agent-1", operation, 1,
+                    "5c92edd0a948498c3297e16c3ac07080cacd99a84d8ac8cad52612d2ddb630b5",
+                    3, proposer, java.util.Map.of("unit", "capstone-demo.service"));
+        }
         return new JobRequest(
                 "tenant-a", "host-1", "agent-1", operation, 1, HASH, 3, proposer);
     }
@@ -125,6 +131,10 @@ class JdbcOperationsRepositoryIntegrationTest {
         Job job = service.submit(request("service.restart", "agent-ai"));
         assertThat(job.state()).isEqualTo("AWAITING_APPROVAL");
         assertThat(job.grantId()).isNull();
+        assertThat(job.request().arguments()).containsEntry("unit", "capstone-demo.service");
+        // Only the two submission audit events are published; the dispatch
+        // event must wait for a real approval decision.
+        assertThat(count("SELECT COUNT(*) FROM operation_outbox")).isEqualTo(2);
         String digest = service.digestFor("tenant-a", job.jobId());
 
         ApprovalRequest wrong = new ApprovalRequest(true, "wrong", "b".repeat(64));
@@ -155,6 +165,8 @@ class JdbcOperationsRepositoryIntegrationTest {
         OpsService reopened = new OpsService(mapper, new JdbcOperationsRepository(dataSource));
         assertThat(reopened.approvals("tenant-a")).hasSize(1);
         assertThat(reopened.approvals("tenant-a").get(0).approver()).isEqualTo("operator-1");
+        assertThat(reopened.job("tenant-a", job.jobId()).request().arguments())
+                .containsEntry("unit", "capstone-demo.service");
     }
 
 

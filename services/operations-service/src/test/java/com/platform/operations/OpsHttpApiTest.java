@@ -57,14 +57,21 @@ class OpsHttpApiTest {
     }
 
     private String jobBody(String operation, String jobSuffix, String proposer) throws Exception {
-        return mapper.writeValueAsString(Map.of(
-                "host_id", "host-1",
-                "agent_id", "agent-1",
-                "operation_id", operation,
-                "operation_version", 1,
-                "parameter_hash", "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a",
-                "playbook_version", 3,
-                "proposer", proposer));
+        Map<String, Object> body = new java.util.LinkedHashMap<>();
+        body.put("host_id", "host-1");
+        body.put("agent_id", "agent-1");
+        body.put("operation_id", operation);
+        body.put("operation_version", 1);
+        body.put("parameter_hash",
+                "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a");
+        body.put("playbook_version", 3);
+        body.put("proposer", proposer);
+        if ("service.restart".equals(operation)) {
+            body.put("arguments", Map.of("unit", "capstone-demo.service"));
+            body.put("parameter_hash",
+                    "5c92edd0a948498c3297e16c3ac07080cacd99a84d8ac8cad52612d2ddb630b5");
+        }
+        return mapper.writeValueAsString(body);
     }
 
     private HttpResponse<String> staticRequest(String method, String path) throws Exception {
@@ -170,6 +177,45 @@ class OpsHttpApiTest {
         assertThat(metrics.body()).contains("ops_approval_latency_seconds_count 1");
         assertThat(metrics.body()).contains("ops_approval_latency_seconds_sum");
         assertThat(metrics.body()).contains("ops_http_responses_total{route=\"job\"");
+    }
+
+    @Test
+    void service_restart_requires_exact_bounded_arguments_and_matching_hash() throws Exception {
+        String missing = mapper.writeValueAsString(Map.of(
+                "host_id", "host-1",
+                "agent_id", "agent-1",
+                "operation_id", "service.restart",
+                "operation_version", 1,
+                "parameter_hash",
+                "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a",
+                "playbook_version", 1,
+                "proposer", "agent-ai"));
+        assertThat(request("POST", "/jobs", "tenant-a", null, missing).statusCode())
+                .isEqualTo(400);
+
+        String mismatch = missing.replace(
+                "\"parameter_hash\":\"44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a\"",
+                "\"parameter_hash\":\"" + "a".repeat(64) + "\"")
+                .replace("}", ",\"arguments\":{\"unit\":\"capstone-demo.service\"}}");
+        assertThat(request("POST", "/jobs", "tenant-a", null, mismatch).statusCode())
+                .isEqualTo(400);
+
+        String invalidUnit = mapper.writeValueAsString(Map.of(
+                "host_id", "host-1",
+                "agent_id", "agent-1",
+                "operation_id", "service.restart",
+                "operation_version", 1,
+                "playbook_version", 1,
+                "proposer", "agent-ai",
+                "arguments", Map.of("unit", "bad unit")));
+        assertThat(request("POST", "/jobs", "tenant-a", null, invalidUnit).statusCode())
+                .isEqualTo(400);
+
+        HttpResponse<String> accepted = request("POST", "/jobs", "tenant-a", null,
+                jobBody("service.restart", "args", "agent-ai"));
+        assertThat(accepted.statusCode()).isEqualTo(201);
+        assertThat(mapper.readTree(accepted.body()).path("job").path("request")
+                .path("arguments").path("unit").asText()).isEqualTo("capstone-demo.service");
     }
 
     @Test

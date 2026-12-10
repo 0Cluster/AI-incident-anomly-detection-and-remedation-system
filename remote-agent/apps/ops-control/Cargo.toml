@@ -21,8 +21,10 @@ agent-protocol.workspace = true
 agent-session.workspace = true
 agent-transport.workspace = true
 getrandom.workspace = true
+rdkafka.workspace = true
 serde = { workspace = true }
 serde_json.workspace = true
+thiserror.workspace = true
 tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 tokio-stream.workspace = true
 tonic.workspace = true

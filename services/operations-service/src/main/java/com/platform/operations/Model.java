@@ -17,7 +17,27 @@ public final class Model {
             int operationVersion,
             String parameterHash,
             int playbookVersion,
-            String proposer) {}
+            String proposer,
+            java.util.Map<String, Object> arguments) {
+
+        public JobRequest {
+            arguments = CanonicalParameters.immutable(arguments);
+        }
+
+        /** Backward-compatible constructor for operations without arguments. */
+        public JobRequest(
+                String tenantId,
+                String hostId,
+                String agentId,
+                String operationId,
+                int operationVersion,
+                String parameterHash,
+                int playbookVersion,
+                String proposer) {
+            this(tenantId, hostId, agentId, operationId, operationVersion, parameterHash,
+                    playbookVersion, proposer, java.util.Map.of());
+        }
+    }
 
     public record Job(
             String jobId,

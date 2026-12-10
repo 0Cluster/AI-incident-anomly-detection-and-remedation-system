@@ -25,6 +25,8 @@
 //! plane, not a production deployment: there is no database, no control API
 //! listener, and no HA.
 
+mod job_ingest;
+
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs::OpenOptions;
 use std::io::Write as _;
@@ -45,7 +47,11 @@ use agent_metrics::MetricsHttpServer;
 use agent_pki::{CertificateAuthority, CertificateStore, CertificateUse};
 use agent_transport::{TransportService, now_unix_ms, server, server_tls_config};
 use ops_control::{StoreControlApi, StoreMetrics};
+use rdkafka::Message as _;
+use rdkafka::config::ClientConfig;
+use rdkafka::consumer::{CommitMode, Consumer, StreamConsumer};
 use serde::{Deserialize, Serialize};
+use std::sync::Arc;
 use tokio::net::TcpListener;
 use tokio_stream::wrappers::TcpListenerStream;
 use tonic::transport::Server as TonicServer;
@@ -810,6 +816,113 @@ fn terminal(state: ControlJobState) -> bool {
     )
 }
 
+/// Consume authorized Java jobs and persist them in the local execution store.
+///
+/// Offsets are committed per record. A replay is idempotent at the store, and a
+/// permanently invalid record is logged and skipped so it cannot block the
+/// partition forever. Transport failures stop `serve` instead of silently
+/// leaving approvals unexecuted.
+async fn ingest_authorized_jobs(
+    transport: TransportService,
+    authorizer: Arc<Authorizer>,
+    config: job_ingest::IngestConfig,
+    bootstrap: String,
+) -> Result<(), String> {
+    let consumer: StreamConsumer = ClientConfig::new()
+        .set("bootstrap.servers", &bootstrap)
+        .set(
+            "group.id",
+            format!("ops-control-jobs-{}-{}", config.tenant_id, config.agent_id),
+        )
+        .set("enable.auto.commit", "false")
+        .set("auto.offset.reset", "earliest")
+        .set("session.timeout.ms", "10000")
+        .set("max.poll.interval.ms", "60000")
+        .create()
+        .map_err(|error| format!("job ingest consumer: {error}"))?;
+    consumer
+        .subscribe(&[job_ingest::JOBS_REQUESTED_TOPIC])
+        .map_err(|error| format!("job ingest subscribe: {error}"))?;
+    println!(
+        "{}",
+        serde_json::json!({
+            "job_ingest": "kafka",
+            "topic": job_ingest::JOBS_REQUESTED_TOPIC,
+            "group": format!("ops-control-jobs-{}-{}", config.tenant_id, config.agent_id),
+        })
+    );
+
+    loop {
+        let message = match consumer.recv().await {
+            Ok(message) => message,
+            Err(error) => {
+                eprintln!("job ingest receive failed: {error}");
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                continue;
+            }
+        };
+        let Some(payload) = message.payload() else {
+            consumer
+                .commit_message(&message, CommitMode::Async)
+                .map_err(|error| format!("job ingest commit: {error}"))?;
+            continue;
+        };
+        let result = transport.with_control_store_mut(|store| {
+            let event = job_ingest::parse(payload)?;
+            job_ingest::ingest(
+                store,
+                authorizer.as_ref(),
+                &config,
+                &event,
+                now_unix_ms(),
+                GRANT_TTL_MS,
+            )
+        });
+        match result {
+            Ok(Ok(job_ingest::IngestOutcome::Skipped(reason))) => {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "job_ingest_skipped": message.key().map(|key| String::from_utf8_lossy(key).into_owned()),
+                        "reason": reason,
+                    })
+                );
+            }
+            Ok(Ok(outcome)) => {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "job_ingested": message.key().map(|key| String::from_utf8_lossy(key).into_owned()),
+                        "outcome": match outcome {
+                            job_ingest::IngestOutcome::Authorized => "authorized",
+                            job_ingest::IngestOutcome::Duplicate => "duplicate",
+                            job_ingest::IngestOutcome::Skipped(_) => "skipped",
+                        },
+                    })
+                );
+            }
+            Ok(Err(error)) => {
+                // Permanent validation or conflict: record and skip. A replay
+                // would fail identically and would otherwise block the topic.
+                if !error.is_permanent() {
+                    return Err(format!("job ingest failed: {error}"));
+                }
+                eprintln!(
+                    "{}",
+                    serde_json::json!({
+                        "job_ingest_rejected": message.key().map(|key| String::from_utf8_lossy(key).into_owned()),
+                        "code": error.to_string(),
+                    })
+                );
+            }
+            Err(error) => return Err(format!("job ingest store: {error}")),
+        }
+        consumer
+            .commit_message(&message, CommitMode::Async)
+            .map_err(|error| format!("job ingest commit: {error}"))?;
+    }
+}
+
 async fn serve(args: &[String]) -> Result<(), String> {
     let map = options(args)?;
     let dir = directory(&map);
@@ -911,6 +1024,44 @@ async fn serve(args: &[String]) -> Result<(), String> {
         serde_json::json!({"control_api": api_bind.to_string()})
     );
 
+    // Optional Java outbox ingestion. Disabled unless both settings are
+    // present, so the local fixture and offline tests need no broker.
+    let jobs_bootstrap = match (
+        std::env::var("KAFKA_BOOTSTRAP_SERVERS").ok(),
+        std::env::var("JOBS_REQUESTED_ENABLED").ok(),
+    ) {
+        (Some(bootstrap), Some(enabled)) if enabled == "1" && !bootstrap.is_empty() => {
+            Some(bootstrap)
+        }
+        _ => None,
+    };
+    let job_ingest_config = job_ingest::IngestConfig {
+        tenant_id: config.tenant_id.clone(),
+        host_id: config.host_id.clone(),
+        environment: config.environment.clone(),
+        agent_id: config.agent_id.clone(),
+        operations: config.operations.clone(),
+    };
+    let mut job_ingest_task = {
+        let policy = policy(&config, &issuer)?;
+        let authorizer = Arc::new(Authorizer::new(policy, issuer));
+        let ingest_transport = transport.clone();
+        Box::pin(async move {
+            match jobs_bootstrap {
+                Some(bootstrap) => {
+                    ingest_authorized_jobs(
+                        ingest_transport,
+                        authorizer,
+                        job_ingest_config,
+                        bootstrap,
+                    )
+                    .await
+                }
+                None => std::future::pending::<Result<(), String>>().await,
+            }
+        })
+    };
+
     // Optional Prometheus exposition over the same bounded control store.
     let metrics_server = match map.get("metrics-bind") {
         Some(bind) => Some(
@@ -982,6 +1133,12 @@ async fn serve(args: &[String]) -> Result<(), String> {
                         return Err("timed out waiting for results".to_owned());
                     }
                 }
+            }
+            result = &mut job_ingest_task => {
+                return Err(match result {
+                    Ok(()) => "job ingest stopped unexpectedly".to_owned(),
+                    Err(error) => error,
+                });
             }
             _ = tokio::signal::ctrl_c() => {
                 println!("{}", serde_json::json!({"shutdown": "signal"}));

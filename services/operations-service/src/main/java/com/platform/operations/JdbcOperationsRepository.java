@@ -212,9 +212,10 @@ public final class JdbcOperationsRepository implements OperationsRepository {
         execute(connection -> {
             try (PreparedStatement statement = connection.prepareStatement(
                     "INSERT INTO operation_jobs (job_id, tenant_id, host_id, agent_id, proposer, "
-                            + "operation_id, operation_version, parameter_hash, playbook_version, "
-                            + "intent_digest, state, policy_version, decision_id, approval_id, grant_id, "
-                            + "created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")) {
+                            + "operation_id, operation_version, parameter_hash, arguments_json, "
+                            + "playbook_version, intent_digest, state, policy_version, decision_id, "
+                            + "approval_id, grant_id, created_at) "
+                            + "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")) {
                 JobRequest request = job.request();
                 statement.setString(1, job.jobId());
                 statement.setString(2, request.tenantId());
@@ -224,28 +225,29 @@ public final class JdbcOperationsRepository implements OperationsRepository {
                 statement.setString(6, request.operationId());
                 statement.setInt(7, request.operationVersion());
                 statement.setString(8, request.parameterHash());
-                statement.setInt(9, request.playbookVersion());
-                statement.setString(10, IntentDigest.of(request));
-                statement.setString(11, job.state());
-                statement.setInt(12, Integer.parseInt(job.policyVersion()));
-                statement.setString(13, job.decisionId());
-                statement.setString(14, job.approvalId());
-                statement.setString(15, job.grantId());
-                statement.setTimestamp(16, Timestamp.from(job.createdAt()));
+                statement.setString(9, mapper.writeValueAsString(request.arguments()));
+                statement.setInt(10, request.playbookVersion());
+                statement.setString(11, IntentDigest.of(request));
+                statement.setString(12, job.state());
+                statement.setInt(13, Integer.parseInt(job.policyVersion()));
+                statement.setString(14, job.decisionId());
+                statement.setString(15, job.approvalId());
+                statement.setString(16, job.grantId());
+                statement.setTimestamp(17, Timestamp.from(job.createdAt()));
                 statement.executeUpdate();
             }
-            insertOutbox(
-                    connection,
-                    job.request().tenantId(),
-                    job.jobId(),
-                    "job.authorized",
-                    "job:" + job.jobId() + ":authorized",
-                    Map.of(
-                            "job_id", job.jobId(),
-                            "tenant_id", job.request().tenantId(),
-                            "state", job.state(),
-                            "grant_id", job.grantId() == null ? "" : job.grantId()),
-                    job.createdAt());
+            // Only an actually authorized job reaches the execution topic. An
+            // awaiting-approval job is published after the approval decision.
+            if ("AUTHORIZED".equals(job.state())) {
+                insertOutbox(
+                        connection,
+                        job.request().tenantId(),
+                        job.jobId(),
+                        JobAuthorizedEvent.EVENT_TYPE,
+                        "job:" + job.jobId() + ":authorized",
+                        JobAuthorizedEvent.payload(job),
+                        job.createdAt());
+            }
             insertAudit(connection, events);
             return null;
         });
@@ -273,13 +275,9 @@ public final class JdbcOperationsRepository implements OperationsRepository {
                         connection,
                         job.request().tenantId(),
                         job.jobId(),
-                        "job.authorized",
+                        JobAuthorizedEvent.EVENT_TYPE,
                         "job:" + job.jobId() + ":authorized",
-                        Map.of(
-                                "job_id", job.jobId(),
-                                "tenant_id", job.request().tenantId(),
-                                "state", job.state(),
-                                "grant_id", job.grantId() == null ? "" : job.grantId()),
+                        JobAuthorizedEvent.payload(job),
                         approval.decidedAt());
             }
             insertAudit(connection, events);
@@ -485,11 +483,23 @@ public final class JdbcOperationsRepository implements OperationsRepository {
 
     private static String jobSelect() {
         return "SELECT job_id, tenant_id, host_id, agent_id, proposer, operation_id, "
-                + "operation_version, parameter_hash, playbook_version, state, policy_version, "
-                + "decision_id, approval_id, grant_id, created_at, intent_digest FROM operation_jobs";
+                + "operation_version, parameter_hash, arguments_json, playbook_version, state, "
+                + "policy_version, decision_id, approval_id, grant_id, created_at, intent_digest "
+                + "FROM operation_jobs";
     }
 
-    private static Job job(ResultSet rows) throws SQLException {
+    private Job job(ResultSet rows) throws SQLException {
+        Map<String, Object> arguments = Map.of();
+        String argumentsJson = rows.getString("arguments_json");
+        if (argumentsJson != null && !argumentsJson.isBlank()) {
+            try {
+                arguments = mapper.readValue(
+                        argumentsJson,
+                        new com.fasterxml.jackson.core.type.TypeReference<Map<String, Object>>() {});
+            } catch (com.fasterxml.jackson.core.JsonProcessingException error) {
+                throw new SQLException("stored job arguments are invalid", error);
+            }
+        }
         JobRequest request = new JobRequest(
                 rows.getString("tenant_id"),
                 rows.getString("host_id"),
@@ -498,7 +508,8 @@ public final class JdbcOperationsRepository implements OperationsRepository {
                 rows.getInt("operation_version"),
                 rows.getString("parameter_hash"),
                 rows.getInt("playbook_version"),
-                rows.getString("proposer"));
+                rows.getString("proposer"),
+                arguments);
         return new Job(
                 rows.getString("job_id"), request, rows.getString("state"),
                 Integer.toString(rows.getInt("policy_version")), rows.getString("decision_id"),

@@ -9,15 +9,15 @@ per-item state is tracked in [plan.md](plan.md).
 
 | Suite | Result |
 |-------|--------|
-| Rust workspace (`cargo test --workspace`) | 408 passed, 0 failed, 3 ignored |
+| Rust workspace (`cargo test --workspace`) | 413 passed, 0 failed, 3 ignored |
 | Rust `cargo fmt --check` / `clippy -D warnings` | clean |
-| Java (`mvn test`) | 307 tests, 0 failures, 0 errors, 26 opt-in skipped |
+| Java (`mvn test`) | 313 tests, 0 failures, 0 errors, 26 opt-in skipped |
 | Python (`pytest -q`, default env) | 192 passed, 5 skipped (Qdrant/Redis/live provider absent) |
 | `ops-helper sandbox-check` (read-only) | allowed reads succeed; write, outside read, exec, socket, fork denied (Landlock ABI 10) |
 | `ops-helper sandbox-check --profile service-control` | fixed binary runs; another binary, writes, and TCP connect denied; seccomp + capability drop + Landlock active |
 | KVM guest root helper | socket-activated root service; 3 consecutive live runs passed: allowlisted restart (MainPID changed), allowlist denial, read-only diagnostics, `verified`, audit chain (Landlock ABI 11) |
 | KVM full loop | control plane (host) → agent (guest) → root helper (guest) → `systemctl restart` → `is-active` → job `Succeeded`; MainPID 5032 → 5192, audit `completed`/`verified` |
-| KVM two-VM split | control plane on `archlinux` (.36), agent on cloned `archlinux2` (.241); job dispatched and verified `Succeeded` |
+| KVM two-VM split | control plane on `<vm-1>`, agent on cloned `<vm-2>`; job dispatched and verified `Succeeded` |
 | KVM network partition | `virsh domif-setlink` mid-restart; healed: one result and `Succeeded`; persistent + control-plane kill: `Dispatched` → no re-dispatch → reconciled `UnknownOutcome`, unit restarted once |
 
 ## Increments in this build
@@ -165,8 +165,9 @@ Implemented:
   one option without the other.
 - `ops-control queue` accepts `--job-id` (validated with `agent-contracts`) and
   prints `parameter_hash`, so an operator-approved Java job can be handed to
-  the execution plane without inventing a second identity. The same seam keeps
-  the production `jobs.requested.v1` gap explicit.
+  the execution plane without inventing a second identity. This remains the
+  broker-free acceptance seam; the production Kafka consumer is described
+  below.
 - `scripts/incident-ai-acceptance.py` now starts six real processes including
   `ops-control serve`, `node-agent serve` and `ops-helper serve`. It submits and
   approves `service.restart` with canonical arguments
@@ -188,6 +189,46 @@ Executed result: incident `RESOLVED`, 4 timeline events, job
 isolation enforced. One real bug in the earlier fixture was corrected along the
 way: the Java job's parameter hash had been the hash of `{}` rather than the
 restart arguments.
+
+### Production Java outbox → Rust execution handoff
+
+Before: an approved Java job produced a `job.authorized` outbox row containing
+only `{job_id, tenant_id, state, grant_id}`. Nothing consumed
+`jobs.requested.v1`, and the payload lacked the operation and arguments needed
+to dispatch, so the acceptance fixture had to bridge the job identity through
+`ops-control queue --job-id`.
+
+Implemented:
+
+- `CanonicalParameters` in the Java facade: bounded (4 KiB, depth 8, 64 nodes,
+  128-character ASCII keys, 1,024-character text), recursively key-sorted
+  canonical JSON for objects, arrays, strings, integral numbers, booleans and
+  null. Floating point and control characters are rejected so the Java hash
+  matches the Rust agent gate byte for byte. `service.restart` accepts exactly
+  one bounded `unit`; every other operation accepts `{}`.
+- `JobRequest.arguments` and `operation_jobs.arguments_json`
+  (`V7__job_arguments.sql`). Submission rejects a hash that does not match the
+  canonical arguments; the HTTP boundary canonicalizes and fills the hash when
+  it is omitted. The console gained an optional arguments field.
+- An enriched schema-versioned `job.authorized` payload (`JobAuthorizedEvent`)
+  with operation id/version, parameter hash, playbook version and exact
+  arguments. Only a job in `AUTHORIZED` is enqueued; an awaiting-approval job
+  publishes after the human decision. The outbox relay is started by
+  `OPS_OUTBOX_ENABLED=1` + `OPS_KAFKA_BOOTSTRAP`.
+- `ops-control` consumes `jobs.requested.v1` (rdkafka, manual offset commits).
+  It re-validates schema, event type, tenant, state, job id, operation version,
+  exact arguments and canonical hash; rejects conflicting intents; skips
+  other-tenant and read-only events; applies local policy; signs its own grant;
+  persists idempotently with `with_control_store_mut`; and lets the existing
+  dispatch loop deliver the job. Invalid records are logged and committed so
+  they cannot block a partition; a store or authorization failure stops
+  `serve` before the offset commits rather than dropping an approval. Enabled
+  with `KAFKA_BOOTSTRAP_SERVERS` + `JOBS_REQUESTED_ENABLED=1`.
+- Tests: 4 Java canonical-parameter tests, a payload test, an HTTP
+  exact-argument test, existing approval/JDBC assertions extended, and 5 pure
+  Rust ingest tests (authorize/duplicate/conflict/hash/tenant/read-only). The
+  broker-backed round trip remains opt-in because no Kafka/MySQL broker is
+  present in the default local run.
 
 ## Resource measurement
 

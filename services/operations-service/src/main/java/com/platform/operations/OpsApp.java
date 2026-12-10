@@ -41,6 +41,7 @@ public final class OpsApp {
         int rate = Integer.parseInt(System.getenv().getOrDefault("OPS_RATE_LIMIT_PER_MINUTE", "600"));
         int burst = Integer.parseInt(System.getenv().getOrDefault("OPS_RATE_LIMIT_BURST", "60"));
         startRetention(metadata);
+        startOutboxRelay(dataSource);
         OperatorSession sessions = sessions(mapper);
         IncidentClient incidents = IncidentClient.fromEnvironment();
         HttpServer server =
@@ -135,6 +136,41 @@ public final class OpsApp {
                         + error.getClass().getSimpleName());
             }
         }, 1, 60, TimeUnit.MINUTES);
+    }
+
+    /**
+     * Opt-in publish loop for the MySQL outbox. It is disabled by default so
+     * the local facade runs without a broker. Publishing is at-least-once; the
+     * execution plane deduplicates on the stable job id.
+     */
+    private static void startOutboxRelay(DataSource dataSource) {
+        if (!"1".equals(System.getenv("OPS_OUTBOX_ENABLED"))) {
+            return;
+        }
+        if (dataSource == null) {
+            throw new IllegalStateException("OPS_OUTBOX_ENABLED requires OPS_DB_URL");
+        }
+        String bootstrap = System.getenv("OPS_KAFKA_BOOTSTRAP");
+        if (bootstrap == null || bootstrap.isBlank()) {
+            throw new IllegalStateException("OPS_OUTBOX_ENABLED requires OPS_KAFKA_BOOTSTRAP");
+        }
+        KafkaOutboxPublisher publisher =
+                new KafkaOutboxPublisher(bootstrap.trim(), "operations-outbox");
+        OutboxRelay relay = new OutboxRelay(dataSource, publisher);
+        ScheduledExecutorService scheduler = Executors.newSingleThreadScheduledExecutor(runnable -> {
+            Thread thread = new Thread(runnable, "operations-outbox-relay");
+            thread.setDaemon(true);
+            return thread;
+        });
+        Runtime.getRuntime().addShutdownHook(new Thread(publisher::close, "outbox-shutdown"));
+        scheduler.scheduleWithFixedDelay(() -> {
+            try {
+                relay.relayOnce(100);
+            } catch (Exception error) {
+                System.err.println("operations outbox relay failed: "
+                        + error.getClass().getSimpleName());
+            }
+        }, 1, 1, TimeUnit.SECONDS);
     }
 
     private static DataSource dataSource() {

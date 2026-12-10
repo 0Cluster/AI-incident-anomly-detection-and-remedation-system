@@ -48,9 +48,9 @@ Live dependency runs (rootless Podman, containers removed afterwards):
 
 | Check | Result |
 |-------|--------|
-| Rust workspace tests | 408 passed, 0 failed, 3 ignored |
+| Rust workspace tests | 413 passed, 0 failed, 3 ignored |
 | Rust clippy (`-D warnings`) | clean |
-| Java suite (`mvn test`) | 307 tests, 0 failures, 0 errors, 26 opt-in skipped |
+| Java suite (`mvn test`) | 313 tests, 0 failures, 0 errors, 26 opt-in skipped |
 | Python suite | 192 passed, 5 skipped (Qdrant/Redis absent in the default run) |
 | Python integration suite with live Qdrant + Redis | 4 passed, 1 skipped (live provider) |
 | Ruff and mypy | clean |
@@ -58,6 +58,9 @@ Live dependency runs (rootless Podman, containers removed afterwards):
 | `ops-helper sandbox-check` | allowed read and `/proc` read succeed; write, outside read, exec, socket, and fork denied (Landlock ABI 10) |
 | `service.restart` helper unit tests | exact allowlist and argument rejection, failure vs unknown outcome, real fixed-binary execution with timeout, and `is-active` verification through a fake `systemctl` |
 | `service.restart` forwarding | gate forwards a verified assignment to the helper instead of the local runtime (and denies without one); an end-to-end test forwards over a real Unix socket to a helper that re-verifies the grant |
+| Java canonical arguments | the `{}` and restart hashes match the Rust fixture constants; recursive key sorting, float/type/unit rejection, and the "no arguments" rule for read-only operations are unit-tested |
+| Java `job.authorized` payload | the payload carries schema version, event type, tenant/job identity, operation version, canonical hash, playbook version, and exact arguments; only an actually `AUTHORIZED` job is enqueued |
+| `jobs.requested.v1` ingest | pure Rust tests: a restart event is persisted with exact arguments and a locally signed grant; replay is idempotent; a conflicting intent, hash mismatch or wrong operation version is rejected; other-tenant and read-only events are skipped |
 | Service-control sandbox | subprocess check: the configured binary runs, another binary cannot, writes are denied, and TCP connect is denied; seccomp, capability drop, and Landlock remain active |
 | Local OIDC issuer fixture | Rust and Java verifiers fetch a loopback JWKS document, rotate keys, fail closed on an unknown old key, and enforce exact roles |
 | Property-based state machines | 4,000 random job operations and 2,000 random lease operations per run, deterministic seed, state survives reopen |
@@ -148,12 +151,55 @@ propose, approve, or execute anything itself. The job is authorized by an
 explicit operator approval, and the execution plane independently authorizes
 and signs the grant.
 
-The fixture uses the existing `ops-control queue` CLI with an explicit job id
-to hand the approved identity to the execution plane. The production
-`jobs.requested.v1` consumer from the Java outbox is still not implemented, so
-that handoff is an explicit operator/acceptance step rather than an unattended
-service. The helper executes a compiled fake `systemctl`; the real systemctl
+The helper executes a compiled fake `systemctl`; the real systemctl
 path is covered by the helper unit tests and the KVM acceptance run.
+
+### Production Java → execution handoff
+
+The approved Java job can also reach the Rust execution plane without the CLI
+bridge. The Java facade stores the exact bounded `arguments` with the job
+(`V7__job_arguments.sql`), validates the canonical hash before accepting the
+submission, and publishes an enriched `job.authorized` payload:
+
+```json
+{
+  "schema_version": 1,
+  "event_type": "job.authorized",
+  "tenant_id": "tenant-a",
+  "job_id": "job-...",
+  "state": "AUTHORIZED",
+  "grant_id": "grant-...",
+  "operation_id": "service.restart",
+  "operation_version": 1,
+  "parameter_hash": "<sha256 of canonical arguments>",
+  "playbook_version": 3,
+  "arguments": {"unit": "capstone-demo.service"}
+}
+```
+
+Enable the publisher and consumer with:
+
+```bash
+# Java operations facade
+OPS_DB_URL=... OPS_OUTBOX_ENABLED=1 OPS_KAFKA_BOOTSTRAP=127.0.0.1:9092 \
+  java -jar services/operations-service/target/operations-service-*.jar
+
+# Rust control plane
+KAFKA_BOOTSTRAP_SERVERS=127.0.0.1:9092 JOBS_REQUESTED_ENABLED=1 \
+  ops-control serve --dir <plan-dir>
+```
+
+`ops-control` re-validates the tenant, `AUTHORIZED` state, operation version,
+exact arguments and canonical hash, applies its own policy and signs its own
+grant. Replays are idempotent on `tenant_id + job_id`; a conflicting intent is
+rejected. Other-tenant and read-only events are skipped, not treated as errors.
+Offsets commit only after a successful local ingest; store or authorization
+failures stop `serve` before the offset is committed, so an approval is never
+silently dropped. This path is covered by Java
+canonical-hash/payload tests, Rust pure-ingest tests for authorization,
+idempotency, hash/tenant mismatch and read-only skips, and the opt-in MySQL/Kafka
+integration environment. The broker-backed round trip requires a running Kafka
+and MySQL and is not part of the default offline suite.
 
 ## Live AI → MCP evidence fixture
 

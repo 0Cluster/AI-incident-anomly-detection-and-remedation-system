@@ -1488,8 +1488,10 @@ definitions, jobs, approvals, tenant-scoped audit events, and a transactional
 outbox, with a unique intent constraint per tenant. `JdbcOperationsRepository`
 uses HikariCP and runs every mutation in one transaction:
 
-- creating a job inserts the job row, its audit events, and its
-  `job.authorized` outbox row together;
+- creating a job inserts the job row and its audit events; an immediately
+  `AUTHORIZED` job also inserts its `job.authorized` outbox row in the same
+  transaction, while an `AWAITING_APPROVAL` job publishes only after the
+  decision;
 - an approval decision inserts the approval, updates the job, and upserts the
   authorization outbox row together;
 - a rollback leaves no partial job, approval, audit, or outbox row.
@@ -1516,8 +1518,44 @@ on the next run. That is at-least-once delivery, not exactly-once; consumers
 must deduplicate on the key. `KafkaOutboxPublisher` uses `acks=all` and an
 idempotent producer, which prevents broker-side duplicates from producer
 retries within one session but does not make the database mark and broker ack
-atomic. There is no consumer, retry/DLQ policy, or scheduling loop in this
-increment.
+atomic.
+
+`OpsApp` starts the relay only when `OPS_OUTBOX_ENABLED=1` and
+`OPS_KAFKA_BOOTSTRAP` are set; the default local facade remains broker-free.
+The relay runs one bounded `relayOnce` batch per second on a daemon scheduler.
+
+The `job.authorized` row is schema-versioned and carries the exact intent the
+execution plane needs:
+
+```json
+{
+  "schema_version": 1,
+  "event_type": "job.authorized",
+  "tenant_id": "tenant-a",
+  "job_id": "job-...",
+  "state": "AUTHORIZED",
+  "grant_id": "grant-...",
+  "operation_id": "service.restart",
+  "operation_version": 1,
+  "parameter_hash": "<sha256 of canonical arguments>",
+  "playbook_version": 3,
+  "arguments": {"unit": "capstone-demo.service"}
+}
+```
+
+`service.restart` arguments are exactly `{"unit": "<bounded unit>"}`. The hash
+is SHA-256 over compact JSON after recursive object-key sorting; floating point
+and control characters are rejected so the Java and Rust implementations agree
+byte for byte. A read-only operation carries `arguments: {}`.
+
+The Rust execution plane consumes this topic when `JOBS_REQUESTED_ENABLED=1`.
+It re-validates every field, re-hashes the arguments, rejects a conflicting
+intent for an existing job, skips other-tenant and read-only events, applies
+local policy and signs its own grant before the normal dispatch loop runs.
+Offsets commit only after a successful local ingest; an invalid record is
+logged and committed, while a store or authorization failure stops `serve` before the offset is committed. The Java approval is
+the human gate; the Rust grant is the execution-plane gate, and neither
+fabricates the other.
 
 #### 6. Outbox consumer
 
@@ -1538,10 +1576,11 @@ consume-process-produce and no exactly-once claim.
 mvn -q test
 ```
 
-Full Java reactor: **216 tests, 0 failures, 0 errors** (23 opt-in/skipped by
-default: 17 historical ingestion integration tests, 4 MySQL/JDBC tests, and 2
-Kafka tests). The operations service contributes six loopback HTTP tests. With local
-MySQL 8.0.40 and Kafka 3.9.0 containers and the opt-in flags set:
+Full Java reactor: **313 tests, 0 failures, 0 errors** (26 opt-in/skipped by
+default: historical ingestion integration tests, MySQL/JDBC tests, and Kafka
+tests). The operations service contributes the canonical-hash, payload,
+job-submission and approval tests. With local MySQL 8.0.40 and Kafka 3.9.0
+containers and the opt-in flags set:
 
 - 4 JDBC tests passed: job/outbox/audit rows commit together, intent
   resubmission is idempotent across reconnect, approval is durable and
@@ -1561,8 +1600,8 @@ recording publisher, Kafka publisher round trip), not one end-to-end test.
 - Replace opaque grant references with signed grants from a protected authority.
 - Wire the facade to the Rust control API/gRPC transport and MCP gateway.
 - Add pagination, rate limits, request schemas, and error-code documentation.
-- Add an outbox relay scheduling loop, consumer, retry/DLQ policy, and a
-  combined relay-to-Kafka end-to-end test.
+- Add an outbox relay scheduling test and a combined relay-to-Kafka-to-Rust
+  integration test when a broker-backed environment is available.
 
 ---
 
@@ -3734,7 +3773,7 @@ inspection. The smoke checkpoint directory under `/tmp` is disposable.
 | `events.retry.v1` | Ingestion consumer | Ingestion retry path | original event key | At-least-once; retry topics are transport contracts, not database tables. |
 | `events.dlq.v1` | Ingestion consumer | Operator/manual | original event key | Dead-letter handoff; a commit failure after handoff can duplicate it. `x-handoff-id` is the application identity. |
 | `incidents.v1` | Flink detection engine | Incident management | `source:event_type` | At-least-once alert emission; incident writes are idempotent by alert identity. |
-| `jobs.requested.v1` | Operations outbox relay | (none implemented) | outbox id | At-least-once from the outbox. Consumers must dedupe on the key. |
+| `jobs.requested.v1` | Operations outbox relay | Rust `ops-control` (opt-in, `JOBS_REQUESTED_ENABLED=1`) | outbox id | At-least-once from the outbox. The consumer re-hashes arguments, re-evaluates policy and signs its own grant; it deduplicates on `tenant_id + job_id`. |
 | `operations.audit.v1` | Operations outbox relay | (none implemented) | outbox id | At-least-once from the outbox. Audit rows are append-only in MySQL first. |
 
 The outbox relay reads `operation_outbox` rows in primary-key order and marks a row dispatched only after the broker acknowledges it. A crash between ack and mark republishes the row; the stable key is the dedupe identity.
@@ -3745,10 +3784,17 @@ The outbox relay reads `operation_outbox` rows in primary-key order and marks a 
 
 ```json
 {
-  "job_id": "job-...",
+  "schema_version": 1,
+  "event_type": "job.authorized",
   "tenant_id": "tenant-a",
+  "job_id": "job-...",
   "state": "AUTHORIZED",
-  "grant_id": "grant-..."
+  "grant_id": "grant-...",
+  "operation_id": "service.restart",
+  "operation_version": 1,
+  "parameter_hash": "<sha256 of canonical arguments>",
+  "playbook_version": 3,
+  "arguments": {"unit": "capstone-demo.service"}
 }
 ```
 
@@ -6517,8 +6563,8 @@ deployed or verified here.
 #### Verification
 
 ```text
-Rust   cargo fmt + clippy -D warnings PASS   408 tests, 0 failed
-Java   mvn test                             307 tests, 0 failures, 0 errors (26 opt-in skipped)
+Rust   cargo fmt + clippy -D warnings PASS   413 tests, 0 failed
+Java   mvn test                             313 tests, 0 failures, 0 errors (26 opt-in skipped)
 Python ruff + mypy PASS                     192 passed, 5 skipped
 ```
 

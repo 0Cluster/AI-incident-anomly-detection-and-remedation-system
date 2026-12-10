@@ -37,7 +37,7 @@ Observed:
 ```text
 cargo fmt --check: PASS
 cargo clippy -D warnings: PASS
-cargo test --workspace: 408 passed, 0 failed, 3 ignored
+cargo test --workspace: 413 passed, 0 failed, 3 ignored
 ```
 
 Test groups (unit tests unless noted):
@@ -80,6 +80,20 @@ ops-console 3
 ### Control Plane
 
 What decides, authorizes, records, and coordinates work.
+
+#### Production Java job handoff (2026-12-10)
+
+The Java facade now stores exact bounded job arguments, validates their
+canonical SHA-256 hash at submission, and publishes a schema-versioned
+`job.authorized` event (operation, version, hash, playbook, arguments) to
+`jobs.requested.v1`. `ops-control serve` consumes that topic when
+`JOBS_REQUESTED_ENABLED=1`; it re-validates the event, re-hashes the arguments,
+applies local policy, signs a fresh grant, persists idempotently and dispatches
+through the existing loop. Replays and conflicting intents are distinguished;
+other-tenant and read-only events are skipped. The Java outbox relay is
+opt-in (`OPS_OUTBOX_ENABLED=1`, `OPS_KAFKA_BOOTSTRAP`). Default offline suites
+cover the canonical hashing, payload, validation, idempotency and rejection
+paths; the broker round trip remains an opt-in integration run.
 
 #### R1c — authorization, grants, and outbox
 

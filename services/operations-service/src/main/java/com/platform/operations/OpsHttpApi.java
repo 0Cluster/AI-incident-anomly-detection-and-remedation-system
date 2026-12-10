@@ -610,15 +610,34 @@ public final class OpsHttpApi {
             fail(exchange, 403, "tenant_mismatch");
             return;
         }
+        String parameterHash = text(body, "parameter_hash");
+        Map<String, Object> arguments = Map.of();
+        JsonNode argumentNode = body.get("arguments");
+        if (argumentNode != null && !argumentNode.isNull()) {
+            try {
+                CanonicalParameters.Canonical canonical =
+                        CanonicalParameters.canonicalize(argumentNode);
+                if (!parameterHash.isBlank() && !parameterHash.equals(canonical.hash())) {
+                    fail(exchange, 400, "parameter_hash_mismatch");
+                    return;
+                }
+                parameterHash = canonical.hash();
+                arguments = canonical.asMap();
+            } catch (IllegalArgumentException error) {
+                fail(exchange, 400, error.getMessage());
+                return;
+            }
+        }
         JobRequest request = new JobRequest(
                 tenant,
                 text(body, "host_id"),
                 text(body, "agent_id"),
                 text(body, "operation_id"),
                 number(body, "operation_version"),
-                text(body, "parameter_hash"),
+                parameterHash,
                 number(body, "playbook_version"),
-                text(body, "proposer"));
+                text(body, "proposer"),
+                arguments);
         Job job = service.submit(request);
         send(exchange, 201, mapper.writeValueAsBytes(Map.of(
                 "job", job, "request_digest", service.digestFor(tenant, job.jobId()))));

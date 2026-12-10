@@ -441,17 +441,23 @@ async function submitJob(event) {
   const status = $("job-submit-status");
   const [operationId, version] = $("job-operation").value.split("|");
   try {
+    const body = {
+      host_id: $("job-host").value,
+      agent_id: $("job-agent").value,
+      operation_id: operationId,
+      operation_version: Number(version || $("job-operation-version").value),
+      playbook_version: Number($("job-playbook-version").value),
+      proposer: $("job-proposer").value,
+    };
+    const argumentsText = $("job-arguments").value.trim();
+    if (argumentsText) {
+      body.arguments = JSON.parse(argumentsText);
+    } else {
+      body.parameter_hash = $("job-parameter-hash").value;
+    }
     const result = await api("/jobs", {
       method: "POST",
-      body: {
-        host_id: $("job-host").value,
-        agent_id: $("job-agent").value,
-        operation_id: operationId,
-        operation_version: Number(version || $("job-operation-version").value),
-        parameter_hash: $("job-parameter-hash").value,
-        playbook_version: Number($("job-playbook-version").value),
-        proposer: $("job-proposer").value,
-      },
+      body,
     });
     setStatus(status, "Submitted " + result.job.job_id, "ok");
     await refresh();

@@ -45,7 +45,8 @@
             <label>Operation version <input id="job-operation-version" type="number" min="1" value="1"></label>
             <label>Host <input id="job-host" value="host-1"></label>
             <label>Agent <input id="job-agent" value="agent-1"></label>
-            <label class="wide">Parameter hash <input id="job-parameter-hash" value="44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a"></label>
+            <label class="wide">Arguments (JSON object, optional) <textarea id="job-arguments" rows="3" placeholder='{"unit":"capstone-demo.service"}'></textarea></label>
+            <label class="wide">Parameter hash (used only when arguments are omitted) <input id="job-parameter-hash" value="44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a"></label>
             <label>Playbook version <input id="job-playbook-version" type="number" min="1" value="1"></label>
             <label>Proposer <input id="job-proposer" value="operator-console"></label>
           </div>

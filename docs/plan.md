@@ -22,11 +22,11 @@ mode only permits plan files there. A build agent should mirror it to
 [d] designed/documented only
 ```
 
-## Verified baseline (2026-12-07, this build)
+## Verified baseline (2026-12-10, this build)
 
 ```text
-Rust    cargo fmt --check + clippy -D warnings PASS   408 tests, 0 failed, 3 ignored
-Java    mvn test                                      307 tests, 0 failures, 0 errors (26 opt-in skipped)
+Rust    cargo fmt --check + clippy -D warnings PASS   413 tests, 0 failed, 3 ignored
+Java    mvn test                                      313 tests, 0 failures, 0 errors (26 opt-in skipped)
 Python  ruff check + mypy PASS                        192 passed, 5 skipped (no Qdrant/Redis/live provider)
 MySQL   V4 JDBC integration (real 8.0.40 container)   2 tests passed
 Sandbox unprivileged ops-helper sandbox-check         Landlock ABI 10, seccomp, caps dropped
@@ -339,6 +339,10 @@ tests that exist now, not documentation claims.
 - [x] `UNKNOWN_OUTCOME`, no automatic retry of uncertain sends
 - [x] Idempotent intent digest and tenant-scoped ordering
 - [x] Transactional MySQL outbox + Kafka relay + bounded consumer/DLQ
+- [x] Approved Java job handoff: bounded canonical arguments, enriched
+      `job.authorized` payload, opt-in outbox relay, and an idempotent Rust
+      `jobs.requested.v1` consumer that re-validates, re-hashes, applies local
+      policy and signs its own grant before dispatch
 - [~] State set is CREATED/DISPATCHED/SUCCEEDED/FAILED/CANCELLED/UNKNOWN_OUTCOME
 - [ ] Full state machine (POLICY_EVALUATION … EXPIRED)
 - [x] Job attempts, result hashes, explicit agent acknowledgements: bounded
@@ -422,7 +426,7 @@ tests that exist now, not documentation claims.
 
 ## N. Testing and performance
 
-- [x] Unit/integration tests (Rust 408 with 3 ignored, Java 307 with 26 opt-in
+- [x] Unit/integration tests (Rust 413 with 3 ignored, Java 313 with 26 opt-in
       skipped, Python 192 passed with 5 opt-in skipped)
 - [x] Loopback mTLS, Unix socket, MySQL, Kafka integration tests
 - [x] Replay/tamper/tenant/revocation/approval/prompt-injection cases
@@ -490,10 +494,11 @@ tests that exist now, not documentation claims.
       tenant isolation, AI investigation with trace binding, persisted
       findings, an operator-approved `service.restart`, real agent/helper
       execution, explicit `Verifying` → `Succeeded` verification, and incident
-      `RESOLVED` with the hash-verified helper audit as evidence. Remaining:
-      discovery → anomaly → remote diagnostics → evidence-backed root cause in
-      the same scenario, and a production consumer for `jobs.requested.v1`
-      (the fixture bridges the approved identity through `ops-control queue`).
+      `RESOLVED` with the hash-verified helper audit as evidence. The approved
+      job can also reach the execution plane through the opt-in
+      `jobs.requested.v1` consumer with independent validation, hashing,
+      policy and grant signing. Remaining: discovery → anomaly → remote
+      diagnostics → evidence-backed root cause in the same scenario.
 
 ---
 
@@ -704,9 +709,9 @@ foundation.
   `docs/COMPLETION.md` reports this build's increments, tests, resource
   measurement, and remaining gaps; `README.md` is a verified architecture guide
   (the previous long-form README is preserved as `docs/legacy-readme.md`).
-- Remaining: the full closed-loop integrated acceptance scenario (remote
-  execution → verification → resolution), combined memory/CPU measurement of the
-  minimal stack, and external validation listed in Part 3.
+- Remaining: the discovery → anomaly → remote diagnostics portion of the
+  combined acceptance scenario, combined memory/CPU measurement of the minimal
+  stack, and external validation listed in Part 3.
 
 ---
 

@@ -64,9 +64,10 @@ class MultiPartyApprovalTest {
                 "operation_id", "service.restart",
                 "operation_version", 1,
                 "parameter_hash",
-                "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a",
+                "5c92edd0a948498c3297e16c3ac07080cacd99a84d8ac8cad52612d2ddb630b5",
                 "playbook_version", 1,
-                "proposer", "agent-ai"));
+                "proposer", "agent-ai",
+                "arguments", Map.of("unit", "capstone-demo.service")));
     }
 
     @Test

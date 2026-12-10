@@ -4,8 +4,8 @@ A platform that observes infrastructure and applications, detects operational
 problems, investigates them with evidence-backed AI, and can carry out
 approved, narrowly scoped remediation through secure remote agents.
 
-> **Status baseline:** 7 December 2026, verified against this repository.
-> Test counts come from the latest full local runs: Rust 408 passed, Java 307
+> **Status baseline:** 10 December 2026, verified against this repository.
+> Test counts come from the latest full local runs: Rust 413 passed, Java 313
 > tests with 0 failures (26 opt-in skipped), Python 192 passed with 5 skipped.
 > The previous long-form README is preserved as
 > [docs/legacy-readme.md](docs/legacy-readme.md); the current plan and status are
@@ -342,9 +342,16 @@ explicit verification → incident resolution, and
 `scripts/live-mcp-evidence-acceptance.py` points the AI analyst at the real
 `ops-mcp` gateway, which reads service, host and metric evidence from a live
 Rust control plane over mTLS. The closed-loop fixture queues the approved job
-identity into the execution plane through the existing `ops-control queue` CLI;
-a Kafka consumer for `jobs.requested.v1` is still not implemented, so the
-production Java→execution handoff remains an explicit operator step.
+identity into the execution plane through the existing `ops-control queue` CLI.
+
+The production handoff is now implemented as an opt-in path: when the Java
+outbox relay publishes an enriched `job.authorized` event to
+`jobs.requested.v1`, `ops-control serve` consumes it, re-validates the tenant,
+operation and exact arguments, re-hashes them, applies local policy and signs
+its own grant before the normal dispatch loop sends it. The consumer is enabled
+with `KAFKA_BOOTSTRAP_SERVERS` and `JOBS_REQUESTED_ENABLED=1`; the relay is
+enabled with `OPS_OUTBOX_ENABLED=1` and `OPS_KAFKA_BOOTSTRAP`. The fixture keeps
+the CLI seam so the full loop remains runnable without a broker.
 
 ### 5.3 Proposal to verified remediation
 
@@ -658,11 +665,11 @@ in this repository) or external (needs infrastructure or credentials).
    investigation → evidence → operator approval → authorized
    `service.restart` → real agent/helper execution → explicit verification →
    incident resolution now runs as one reproducible scenario in
-   `scripts/incident-ai-acceptance.py`. Remaining production gap: the Java
-   outbox topic `jobs.requested.v1` still has no consumer that submits the
-   approved job to the Rust execution plane; the fixture uses the existing
-   `ops-control queue` seam with the same job identity. A live anomaly →
-   incident trigger and two discovered services in the same scenario remain.
+   `scripts/incident-ai-acceptance.py`. The production Java→execution handoff
+   is implemented as an opt-in Kafka consumer on `jobs.requested.v1` with
+   independent validation, hashing, policy and grant signing in the Rust
+   control plane; a live anomaly → incident trigger and two discovered services
+   in the same scenario remain.
 
 ### Then - evidence and storage
 
