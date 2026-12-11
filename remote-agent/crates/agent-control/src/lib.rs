@@ -400,6 +400,15 @@ pub struct ManagedMetricSample {
     pub pressure: Option<ManagedPressure>,
 }
 
+/// One bounded, already-redacted log line retained as untrusted evidence.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ManagedLogLine {
+    pub service_id: String,
+    pub source: String,
+    pub observed_at_unix_ms: u64,
+    pub line: String,
+}
+
 /// Latest thresholded health state for one check.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ManagedHealthCheck {
@@ -461,6 +470,14 @@ pub const MAX_METRIC_SERIES: usize = 4_096;
 pub const MAX_METRICS_PER_REPORT: usize = 1_024;
 pub const MAX_HEALTH_CHECKS_PER_REPORT: usize = 256;
 pub const MAX_STORED_HEALTH_CHECKS: usize = 4_096;
+/// In-memory log lines retained per service; the ring keeps the newest window.
+pub const MAX_LOG_HISTORY: usize = 256;
+/// Maximum log lines accepted from one agent report.
+pub const MAX_LOG_LINES_PER_REPORT: usize = 128;
+/// Maximum services with an in-memory log ring buffer.
+pub const MAX_LOG_SERVICES: usize = 256;
+/// Maximum characters retained in one stored log line.
+pub const MAX_LOG_LINE_CHARS: usize = 400;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 struct ServiceInventorySnapshot {
@@ -494,6 +511,15 @@ struct ServiceHealthSnapshot {
     agent_id: String,
     observed_at_unix_ms: u64,
     checks: Vec<ManagedHealthCheck>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct ServiceLogsSnapshot {
+    tenant_id: String,
+    host_id: String,
+    agent_id: String,
+    observed_at_unix_ms: u64,
+    lines: Vec<ManagedLogLine>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -653,6 +679,7 @@ struct State {
     inventory_metadata: BTreeMap<(String, String, String), InventoryMetadata>,
     metrics: BTreeMap<(String, String, String), VecDeque<ManagedMetricSample>>,
     health: BTreeMap<(String, String, String), ManagedHealthCheck>,
+    logs: BTreeMap<(String, String), VecDeque<ManagedLogLine>>,
 }
 
 /// File-backed control-plane store. Dropping it releases the exclusive lock.
@@ -1750,6 +1777,31 @@ impl ControlStore {
         Ok(count)
     }
 
+    /// Record a bounded batch of already-redacted log lines. Lines are kept in
+    /// a bounded in-memory ring buffer and the journal; they never influence
+    /// execution, policy, or approval.
+    pub fn record_service_logs(
+        &mut self,
+        tenant_id: &str,
+        host_id: &str,
+        agent_id: &str,
+        observed_at_unix_ms: u64,
+        lines: Vec<ManagedLogLine>,
+    ) -> Result<usize, ControlError> {
+        let count = lines.len();
+        self.append(
+            Event::ServiceLogsReported(Box::new(ServiceLogsSnapshot {
+                tenant_id: tenant_id.to_owned(),
+                host_id: host_id.to_owned(),
+                agent_id: agent_id.to_owned(),
+                observed_at_unix_ms,
+                lines,
+            })),
+            observed_at_unix_ms,
+        )?;
+        Ok(count)
+    }
+
     pub fn services(&self, tenant_id: &str) -> Vec<ManagedService> {
         self.state
             .services
@@ -1885,6 +1937,32 @@ impl ControlStore {
             .filter(|((tenant, service, _), _)| tenant == tenant_id && service == service_id)
             .map(|(_, check)| check.clone())
             .collect()
+    }
+
+    /// Newest retained log lines for one service, oldest first, at most
+    /// `limit` of them.
+    pub fn service_logs(
+        &self,
+        tenant_id: &str,
+        service_id: &str,
+        limit: usize,
+    ) -> Vec<ManagedLogLine> {
+        let limit = limit.clamp(1, MAX_LOG_HISTORY);
+        self.state
+            .logs
+            .get(&(tenant_id.to_owned(), service_id.to_owned()))
+            .map(|lines| {
+                lines
+                    .iter()
+                    .skip(lines.len().saturating_sub(limit))
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    pub fn log_line_count(&self) -> usize {
+        self.state.logs.values().map(VecDeque::len).sum()
     }
 
     pub fn metric_sample_count(&self) -> usize {
@@ -2203,6 +2281,7 @@ enum Event {
     ServiceInventoryReported(Box<ServiceInventorySnapshot>),
     ServiceMetricsReported(Box<ServiceMetricsSnapshot>),
     ServiceHealthReported(Box<ServiceHealthSnapshot>),
+    ServiceLogsReported(Box<ServiceLogsSnapshot>),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2806,6 +2885,7 @@ impl State {
             Event::ServiceInventoryReported(snapshot) => self.validate_service_snapshot(snapshot),
             Event::ServiceMetricsReported(snapshot) => self.validate_service_metrics(snapshot),
             Event::ServiceHealthReported(snapshot) => self.validate_service_health(snapshot),
+            Event::ServiceLogsReported(snapshot) => self.validate_service_logs(snapshot),
         }
     }
 
@@ -3042,6 +3122,35 @@ impl State {
         Ok(())
     }
 
+    fn validate_service_logs(&self, snapshot: &ServiceLogsSnapshot) -> Result<(), ControlError> {
+        self.validate_agent_binding(&snapshot.tenant_id, &snapshot.host_id, &snapshot.agent_id)?;
+        validate_timestamp(snapshot.observed_at_unix_ms)?;
+        if snapshot.lines.len() > MAX_LOG_LINES_PER_REPORT {
+            return Err(ControlError::InvalidField("service_logs"));
+        }
+        for line in &snapshot.lines {
+            validate_id(&line.service_id, "service_id")
+                .map_err(|_| ControlError::InvalidField("service_id"))?;
+            validate_id(&line.source, "source")
+                .map_err(|_| ControlError::InvalidField("source"))?;
+            if line.source.contains('/') || line.source.contains('\\') || line.source == ".." {
+                return Err(ControlError::InvalidField("source"));
+            }
+            if line.observed_at_unix_ms == 0 {
+                return Err(ControlError::InvalidField("observed_at_unix_ms"));
+            }
+            if line.line.chars().count() > MAX_LOG_LINE_CHARS
+                || line
+                    .line
+                    .chars()
+                    .any(|character| character.is_control() && character != '\t')
+            {
+                return Err(ControlError::InvalidField("line"));
+            }
+        }
+        Ok(())
+    }
+
     fn apply_event(&mut self, event: &Event) -> Result<(), ControlError> {
         match event {
             Event::HostRegistered(record) => {
@@ -3257,6 +3366,19 @@ impl State {
                             stamped
                         },
                     );
+                }
+            }
+            Event::ServiceLogsReported(snapshot) => {
+                for line in &snapshot.lines {
+                    let key = (snapshot.tenant_id.clone(), line.service_id.clone());
+                    if !self.logs.contains_key(&key) && self.logs.len() >= MAX_LOG_SERVICES {
+                        continue;
+                    }
+                    let history = self.logs.entry(key).or_default();
+                    history.push_back(line.clone());
+                    while history.len() > MAX_LOG_HISTORY {
+                        history.pop_front();
+                    }
                 }
             }
         }
@@ -5629,6 +5751,62 @@ mod tests {
         assert_eq!(checks[0].status, "up");
         assert!(store.service_health("tenant-b", "unit:worker").is_empty());
         assert_eq!(store.health_check_count(), 1);
+    }
+
+    #[test]
+    fn service_logs_keep_a_bounded_newest_window_and_are_tenant_scoped() {
+        let dir = TempDir::new();
+        let mut store = ControlStore::open(dir.store_path()).expect("open");
+        seed(&mut store);
+        for batch in 0..3u64 {
+            let lines: Vec<ManagedLogLine> = (0..100)
+                .map(|index| ManagedLogLine {
+                    service_id: "unit:worker".to_owned(),
+                    source: "worker.log".to_owned(),
+                    observed_at_unix_ms: NOW + 100 + batch,
+                    line: format!("line-{batch}-{index}"),
+                })
+                .collect();
+            store
+                .record_service_logs("tenant-a", "host-1", "agent-1", NOW + 100 + batch, lines)
+                .expect("logs");
+        }
+        let retained = store.service_logs("tenant-a", "unit:worker", MAX_LOG_HISTORY);
+        assert_eq!(retained.len(), MAX_LOG_HISTORY);
+        assert_eq!(retained.last().unwrap().line, "line-2-99");
+        let newest = store.service_logs("tenant-a", "unit:worker", 2);
+        assert_eq!(newest.len(), 2);
+        assert_eq!(newest[0].line, "line-2-98");
+        assert!(store.log_line_count() >= MAX_LOG_HISTORY);
+        assert!(store.service_logs("tenant-b", "unit:worker", 10).is_empty());
+
+        let mut bad = retained[0].clone();
+        bad.line = "x".repeat(MAX_LOG_LINE_CHARS + 1);
+        let error = store
+            .record_service_logs("tenant-a", "host-1", "agent-1", NOW + 200, vec![bad])
+            .expect_err("long line");
+        assert!(matches!(error, ControlError::InvalidField("line")));
+
+        let mut path = retained[0].clone();
+        path.source = "/var/log/worker.log".to_owned();
+        let error = store
+            .record_service_logs("tenant-a", "host-1", "agent-1", NOW + 200, vec![path])
+            .expect_err("path source");
+        assert!(matches!(error, ControlError::InvalidField("source")));
+
+        drop(store);
+        let reopened = ControlStore::open(dir.store_path()).expect("reopen");
+        assert_eq!(
+            reopened
+                .service_logs("tenant-a", "unit:worker", MAX_LOG_HISTORY)
+                .len(),
+            MAX_LOG_HISTORY
+        );
+        assert!(
+            reopened
+                .service_logs("tenant-b", "unit:worker", 10)
+                .is_empty()
+        );
     }
 
     #[test]

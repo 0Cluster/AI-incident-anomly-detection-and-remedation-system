@@ -391,6 +391,7 @@ dependencies = [
 name = "agent-services"
 version = "0.1.0"
 dependencies = [
+ "agent-redaction",
  "libc",
  "rcgen",
  "rustls",

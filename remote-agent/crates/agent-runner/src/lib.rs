@@ -352,6 +352,7 @@ pub struct AgentRunner {
     binding: Option<(String, String, String)>,
     service_reporting: Option<DiscoveryConfig>,
     service_health_checks: Vec<HealthCheckConfig>,
+    service_log_sources: Vec<agent_services::LogSource>,
     service_report_interval: Option<Duration>,
     frame_faults: Option<FrameFaults>,
 }
@@ -365,6 +366,7 @@ impl AgentRunner {
             binding: None,
             service_reporting: None,
             service_health_checks: Vec::new(),
+            service_log_sources: Vec::new(),
             service_report_interval: None,
             frame_faults: None,
         }
@@ -374,6 +376,14 @@ impl AgentRunner {
     /// Discovery failure never drops the session; it is recorded in the summary.
     pub fn with_service_reporting(mut self, config: DiscoveryConfig) -> Self {
         self.service_reporting = Some(config);
+        self
+    }
+
+    /// Tail operator-configured log files and report new lines with the
+    /// periodic service report. Sources are validated when loaded; the runner
+    /// never accepts a path at runtime.
+    pub fn with_service_logs(mut self, sources: Vec<agent_services::LogSource>) -> Self {
+        self.service_log_sources = sources;
         self
     }
 
@@ -505,6 +515,7 @@ impl AgentRunner {
             let options = MonitorOptions {
                 discovery: discovery.clone(),
                 health_checks: self.service_health_checks.clone(),
+                log_sources: self.service_log_sources.clone(),
                 ..MonitorOptions::default()
             };
             match ServiceMonitor::new(options) {
@@ -939,6 +950,30 @@ async fn send_tick(
             })
             .await
             .map_err(|_| "service_health_send_failed")?;
+    }
+
+    if !tick.logs.is_empty() {
+        let logs = agent_contracts::ServiceLogsReport {
+            lines: tick
+                .logs
+                .iter()
+                .take(agent_contracts::MAX_SERVICE_LOG_LINES)
+                .map(|line| agent_contracts::ServiceLogLine {
+                    service_id: line.service_id.clone(),
+                    source: line.source.clone(),
+                    observed_at_unix_ms: line.observed_at_unix_ms,
+                    line: line.line.clone(),
+                })
+                .collect(),
+        };
+        agent_contracts::validate_service_logs(&logs).map_err(|_| "invalid_service_logs")?;
+        sender
+            .send(AgentMessage {
+                protocol_version: PROTOCOL_VERSION,
+                body: Some(agent_message::Body::ServiceLogs(logs)),
+            })
+            .await
+            .map_err(|_| "service_logs_send_failed")?;
     }
 
     Ok(inventory.services)

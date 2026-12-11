@@ -146,6 +146,28 @@ def build() -> MCPServer:
         raise ValueError("unknown service")
 
     @server.tool(
+        name="services.logs",
+        description="Read bounded, redacted log lines for one service.",
+    )
+    async def services_logs(service_id: str, limit: int = 32) -> dict[str, object]:
+        if service_id == "unit:broken":
+            raise ValueError("logs are unavailable for this service")
+        for service in SERVICES:
+            if service["service_id"] == service_id:
+                return {
+                    "service_id": service_id,
+                    "lines": [
+                        {
+                            "source": "worker.log",
+                            "observed_at_unix_ms": 1_700_000_000_000,
+                            "line": "connection refused to db",
+                        }
+                    ],
+                    "note": "fixture",
+                }
+        raise ValueError("unknown service")
+
+    @server.tool(
         name="hosts.list",
         description="List hosts.",
     )

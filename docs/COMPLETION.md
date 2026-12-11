@@ -9,7 +9,7 @@ per-item state is tracked in [plan.md](plan.md).
 
 | Suite | Result |
 |-------|--------|
-| Rust workspace (`cargo test --workspace`) | 413 passed, 0 failed, 3 ignored |
+| Rust workspace (`cargo test --workspace`) | 419 passed, 0 failed, 3 ignored |
 | Rust `cargo fmt --check` / `clippy -D warnings` | clean |
 | Java (`mvn test`) | 313 tests, 0 failures, 0 errors, 26 opt-in skipped |
 | Python (`pytest -q`, default env) | 192 passed, 5 skipped (Qdrant/Redis/live provider absent) |
@@ -229,6 +229,43 @@ Implemented:
   Rust ingest tests (authorize/duplicate/conflict/hash/tenant/read-only). The
   broker-backed round trip remains opt-in because no Kafka/MySQL broker is
   present in the default local run.
+
+### Bounded service log evidence
+
+Before: `services.logs` had no backing store. The AI could cite metrics, health
+and anomalies, but not what a service logged.
+
+Implemented:
+
+- An operator-owned JSON file (separate from the agent schema) lists bounded
+  log sources. Each entry is an absolute path under an explicit root allowlist,
+  a valid service id, and a unique path; relative paths, `..`, duplicates and
+  paths outside the roots are rejected. The agent never accepts a log path from
+  a request, a tool or the control plane.
+- `agent-services::ServiceLogTailer` reads incrementally with an inode/size
+  cursor, recovers from truncation and rotation, keeps only the newest bounded
+  lines, caps bytes and lines per tick, drops partial and oversized lines,
+  neutralises control characters and redacts common secret shapes before the
+  line leaves the process.
+- `agent.v1 ServiceLogsReport` carries the bounded batch. The control store
+  validates the agent binding, service id, source basename, timestamp, length
+  and control characters, retains a bounded ring buffer per service, and
+  journals the batch so it survives replay.
+- `control.v1 QueryServiceLogs` and the `services.logs` MCP tool return the
+  newest bounded window for one tenant and service. Logs are untrusted
+  evidence; they cannot influence policy, approval or execution.
+- The AI service-evidence bridge now fetches `services.logs` as an optional,
+  bounded signal, includes the count in `service_evidence_summary` and the
+  `service_evidence` trace event, and appends the newest neutralised line to
+  the untrusted service statement.
+- `scripts/live-mcp-evidence-acceptance.py` tails a real file through the real
+  agent and control plane, then requires `services.logs` to return the exact
+  line.
+
+Tests: source validation, incremental/newest-only tailing, secret redaction,
+truncation recovery, control-store bounds/validation/tenant scope/restart
+replay, the MCP tool, and the Python bridge. Traces remain unimplemented
+because no span store exists.
 
 ## Resource measurement
 

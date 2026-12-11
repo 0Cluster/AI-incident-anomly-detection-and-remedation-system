@@ -28,6 +28,13 @@ use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+mod log_tail;
+pub use log_tail::{
+    LogSource, MAX_LOG_BYTES_PER_TICK, MAX_LOG_LINE_CHARS, MAX_LOG_LINES_PER_TICK,
+    MAX_LOG_READ_BYTES, MAX_LOG_ROOTS, MAX_LOG_SOURCE_BYTES, MAX_LOG_SOURCES, ServiceLogLine,
+    ServiceLogTailer, load_log_sources,
+};
+
 pub const SERVICES_SCHEMA_VERSION: u32 = 1;
 pub const MAX_PROCESSES: usize = 4_096;
 pub const MAX_SERVICES: usize = 256;
@@ -1214,6 +1221,8 @@ pub struct MonitorOptions {
     pub interval_ms: u64,
     pub health_checks: Vec<HealthCheckConfig>,
     pub max_health_checks: usize,
+    /// Operator-configured, bounded log sources.
+    pub log_sources: Vec<LogSource>,
 }
 
 impl Default for MonitorOptions {
@@ -1223,6 +1232,7 @@ impl Default for MonitorOptions {
             interval_ms: 15_000,
             health_checks: Vec::new(),
             max_health_checks: 64,
+            log_sources: Vec::new(),
         }
     }
 }
@@ -1234,6 +1244,9 @@ impl MonitorOptions {
         }
         if self.health_checks.len() > self.max_health_checks || self.health_checks.len() > 256 {
             return Err(ServiceError::InvalidField("health_checks"));
+        }
+        if self.log_sources.len() > MAX_LOG_SOURCES {
+            return Err(ServiceError::InvalidField("log_sources"));
         }
         let mut seen = BTreeSet::new();
         for check in &self.health_checks {
@@ -1258,6 +1271,8 @@ pub struct MonitorTick {
     pub samples: Vec<ServiceSample>,
     pub changes: Vec<ServiceChange>,
     pub health: Vec<HealthReport>,
+    /// New lines read from operator-configured sources this tick.
+    pub logs: Vec<ServiceLogLine>,
 }
 
 #[derive(Debug)]
@@ -1276,6 +1291,7 @@ pub struct ServiceMonitor {
     sampler: ProcessSampler,
     tracker: ServiceTracker,
     health: BTreeMap<String, HealthEntry>,
+    logs: ServiceLogTailer,
     cycles: u64,
 }
 
@@ -1283,6 +1299,7 @@ impl ServiceMonitor {
     pub fn new(options: MonitorOptions) -> Result<Self, ServiceError> {
         options.validate()?;
         let max_services = options.discovery.max_services;
+        let tailer = ServiceLogTailer::new(options.log_sources.clone())?;
         let mut health = BTreeMap::new();
         for check in &options.health_checks {
             health.insert(
@@ -1299,6 +1316,7 @@ impl ServiceMonitor {
             sampler: ProcessSampler::new(MonitorConfig::default()),
             tracker: ServiceTracker::new(max_services),
             health,
+            logs: tailer,
             cycles: 0,
         })
     }
@@ -1322,6 +1340,7 @@ impl ServiceMonitor {
             }
         }
         self.cycles = self.cycles.saturating_add(1);
+        let logs = self.logs.tail(now);
         let health = self
             .health
             .values()
@@ -1335,6 +1354,7 @@ impl ServiceMonitor {
             samples,
             changes,
             health,
+            logs,
         })
     }
 
@@ -1721,7 +1741,7 @@ fn load_manual_services(path: &Path) -> Result<Vec<RegisteredService>, ServiceEr
     Ok(services)
 }
 
-fn valid_service_id(value: &str) -> bool {
+pub(crate) fn valid_service_id(value: &str) -> bool {
     !value.is_empty()
         && value.chars().count() <= MAX_TEXT_CHARS
         && value
@@ -2506,6 +2526,7 @@ mod tests {
             interval_ms: 1_000,
             health_checks: vec![health],
             max_health_checks: 4,
+            log_sources: Vec::new(),
         };
         let mut monitor = ServiceMonitor::new(options).expect("monitor");
         let ticks = monitor.run_bounded(2).expect("ticks");

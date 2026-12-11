@@ -24,6 +24,7 @@ message AgentMessage {
     ServiceInventoryReport service_inventory = 18;
     ServiceMetricsReport service_metrics = 19;
     ServiceHealthReport service_health = 20;
+    ServiceLogsReport service_logs = 21;
   }
 }
 
@@ -220,6 +221,21 @@ message ServiceHealthCheck {
 
 message ServiceHealthReport {
   repeated ServiceHealthCheck checks = 1;
+}
+
+// One bounded, already-redacted line from an operator-configured log source.
+// The control plane stores it as untrusted evidence only; it is never executed
+// and never treated as an instruction.
+message ServiceLogLine {
+  string service_id = 1;
+  // Basename of the configured source file, never a full path.
+  string source = 2;
+  uint64 observed_at_unix_ms = 3;
+  string line = 4;
+}
+
+message ServiceLogsReport {
+  repeated ServiceLogLine lines = 1;
 }
 
 message JobProgress {

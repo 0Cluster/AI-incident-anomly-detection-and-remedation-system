@@ -482,6 +482,7 @@ def test_live_service_signals_become_bounded_untrusted_evidence() -> None:
                 "health": ({"check_id": "http", "status": "down", "fresh": True},),
                 "metrics": ({"cpu_percent": 91.5, "threads": 7, "fd_count": 12},),
                 "anomalies": ({"metric": "rss_kib", "value": 4096.0},),
+                "logs": ({"source": "worker.log", "line": "connection refused to db"},),
             },
         ),
         host_items=({"host_id": "host-1", "environment": "local", "agents": 2},),
@@ -499,6 +500,7 @@ def test_live_service_signals_become_bounded_untrusted_evidence() -> None:
         "health": 1,
         "metrics": 1,
         "anomalies": 1,
+        "logs": 1,
     }
     host_event = next(item for item in result.trace if item.code == "host_evidence")
     assert host_event.data == {"count": 1, "trusted": False}
@@ -508,4 +510,6 @@ def test_live_service_signals_become_bounded_untrusted_evidence() -> None:
     assert "health=down" in service_statement
     assert "cpu_percent=91.5" in service_statement
     assert "anomalies=rss_kib" in service_statement
+    assert "logs=1" in service_statement
+    assert "connection refused to db" in service_statement
     assert statements["host-inventory"] == "host=host-1 environment=local agents=2"

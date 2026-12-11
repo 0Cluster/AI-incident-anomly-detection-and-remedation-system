@@ -20,6 +20,9 @@ service ControlApi {
   // Bounded durable metric history over a time range. The in-memory service
   // view keeps only the newest samples; this reads the append-only journal.
   rpc QueryServiceMetrics(QueryServiceMetricsRequest) returns (QueryServiceMetricsResponse);
+  // Newest bounded, already-redacted log lines for one service. This is
+  // untrusted evidence only and never an execution channel.
+  rpc QueryServiceLogs(QueryServiceLogsRequest) returns (QueryServiceLogsResponse);
   // Returns the current signed CRL as PEM. The caller verifies it against the
   // pinned CA; the server does not vouch for the caller's trust decision.
   rpc GetRevocationList(GetRevocationListRequest) returns (GetRevocationListResponse);
@@ -310,6 +313,27 @@ message QueryServiceMetricsResponse {
   repeated ServiceMetricView metrics = 2;
   bool truncated = 3;
   uint64 scanned_records = 4;
+}
+
+message ServiceLogView {
+  string service_id = 1;
+  string source = 2;
+  uint64 observed_at_unix_ms = 3;
+  string line = 4;
+}
+
+message QueryServiceLogsRequest {
+  uint32 api_version = 1;
+  string tenant_id = 2;
+  string service_id = 3;
+  // Zero selects the server default; the server clamps to its maximum.
+  uint32 limit = 4;
+}
+
+message QueryServiceLogsResponse {
+  uint32 api_version = 1;
+  // Oldest first, at most the requested limit.
+  repeated ServiceLogView lines = 2;
 }
 
 message AgentView {

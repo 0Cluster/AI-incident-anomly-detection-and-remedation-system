@@ -1469,6 +1469,49 @@ impl TransportService {
                     Err(error) => Some(server_error(error.code(), "")),
                 }
             }
+            agent_message::Body::ServiceLogs(report) => {
+                if agent_contracts::validate_service_logs(&report).is_err() {
+                    return Some(server_error("invalid_service_logs", ""));
+                }
+                let identity = {
+                    let session = session.lock().ok()?;
+                    (
+                        session.tenant_id().to_owned(),
+                        session.host_id().to_owned(),
+                        session.agent_id().to_owned(),
+                    )
+                };
+                let observed = report
+                    .lines
+                    .iter()
+                    .map(|line| line.observed_at_unix_ms)
+                    .max()
+                    .unwrap_or_else(now_unix_ms);
+                let lines: Vec<agent_control::ManagedLogLine> = report
+                    .lines
+                    .iter()
+                    .map(|line| agent_control::ManagedLogLine {
+                        service_id: line.service_id.clone(),
+                        source: line.source.clone(),
+                        observed_at_unix_ms: line.observed_at_unix_ms,
+                        line: line.line.clone(),
+                    })
+                    .collect();
+                let mut authority = self.inner.authority.lock().ok()?;
+                let EnrollmentSource::Durable(store) = &mut *authority else {
+                    return Some(server_error("service_logs_requires_durable_store", ""));
+                };
+                match store.record_service_logs(
+                    &identity.0,
+                    &identity.1,
+                    &identity.2,
+                    observed,
+                    lines,
+                ) {
+                    Ok(_) => None,
+                    Err(error) => Some(server_error(error.code(), "")),
+                }
+            }
             // Progress and capability advertisements are informational until a
             // later contract version defines an acknowledgement.
             agent_message::Body::Progress(_) | agent_message::Body::Capabilities(_) => None,

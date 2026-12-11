@@ -6507,13 +6507,25 @@ bidirectional stream. The durable control store validates the snapshot against
 the registered agent/host, replaces that agent's previous snapshot, and keeps
 tenant-scoped service records. Memory-mode transport refuses the report with
 `service_inventory_requires_durable_store`. The `control.v1` API exposes
-`ListServices`, `GetService`, and `QueryServiceMetrics`, and the MCP gateway
-exposes `services.list`, `services.get`, and `services.inspect`. `GetService`
-returns only the newest bounded in-memory samples; `QueryServiceMetrics` scans
-the append-only control journal over a tenant-scoped time range with a result
-cap, a record-scan cap, and an explicit `truncated` flag. The `services.metrics`
-MCP tool selects the durable range query when `from_unix_ms`, `to_unix_ms`, or
-`limit` is supplied.
+`ListServices`, `GetService`, `QueryServiceMetrics` and `QueryServiceLogs`, and
+the MCP gateway exposes `services.list`, `services.get`, `services.inspect`,
+`services.logs`. `GetService` returns only the newest bounded in-memory
+samples; `QueryServiceMetrics` scans the append-only control journal over a
+tenant-scoped time range with a result cap, a record-scan cap, and an explicit
+`truncated` flag. The `services.metrics` MCP tool selects the durable range
+query when `from_unix_ms`, `to_unix_ms`, or `limit` is supplied.
+
+A bounded `ServiceLogsReport` carries only lines the agent already read from an
+operator-owned source file. The agent loads that file at startup
+(`log_sources_path` in its own config), never accepts a path from a request,
+tool call or control message, validates every path against an explicit root
+allowlist, and tails incrementally with inode/size cursors. Each batch is
+capped per tick and the control store caps lines, length and control
+characters again. The store retains a small newest window per service and
+journals the batch, so logs survive a restart; `QueryServiceLogs` returns that
+window for one tenant and service. Log content is untrusted evidence only. The
+agent also needs no root privileges for this path; unreadable or rotated files
+degrade to no new lines.
 
 #### AI integration
 
@@ -6525,16 +6537,17 @@ them.
 
 When `AI_ANALYST_SERVICE_MCP_JSON` names the `ops-mcp` stdio gateway, the
 endpoint prefetches a bounded snapshot before running the workflow:
-`services.list` and `hosts.list` once, then
-`services.check_health`, `services.metrics` (with a bounded `limit`, selecting
-the durable range query) and `services.anomalies` for at most eight services.
-The payloads are validated field by field, text is truncated, and any single
-call failure is dropped rather than failing the investigation. Services and
-hosts enter evidence as `TOOL_OUTPUT` with `confidence=low`; the trace records
+`services.list` and `hosts.list` once, then `services.check_health`,
+`services.metrics` (with a bounded `limit`, selecting the durable range query),
+`services.anomalies` and `services.logs` for at most eight services. The
+payloads are validated field by field, text is truncated, and any single call
+failure is dropped rather than failing the investigation. Services and hosts
+enter evidence as `TOOL_OUTPUT` with `confidence=low`; the trace records
 `trusted=false` and per-signal counts. The overview reports
 `service_evidence_summary` so an operator can see what was actually retrieved.
 `scripts/live-mcp-evidence-acceptance.py` runs this path against the real
-control plane, agent and MCP gateway over loopback mTLS.
+control plane, agent and MCP gateway over loopback mTLS, including one log line
+tailed from an operator-configured file.
 
 #### Flink detection logic
 
@@ -6563,7 +6576,7 @@ deployed or verified here.
 #### Verification
 
 ```text
-Rust   cargo fmt + clippy -D warnings PASS   413 tests, 0 failed
+Rust   cargo fmt + clippy -D warnings PASS   419 tests, 0 failed
 Java   mvn test                             313 tests, 0 failures, 0 errors (26 opt-in skipped)
 Python ruff + mypy PASS                     192 passed, 5 skipped
 ```
@@ -6588,7 +6601,8 @@ endpoint.
 - HTTPS health checks with a verified CA.
 - A dedicated time-series store with downsampling/retention and indexed range
   queries (the bounded durable journal query is implemented).
-- Cross-metric correlation, trend/seasonality, long-term anomaly history, and
-  service logs/traces in MCP.
+- Cross-metric correlation, trend/seasonality, long-term anomaly history, log
+  retention/indexing beyond the newest bounded window, and service traces in
+  MCP.
 - Live AI-to-MCP service diagnostics.
 - Two-example-service acceptance demonstration.

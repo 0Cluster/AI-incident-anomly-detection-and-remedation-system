@@ -138,6 +138,15 @@ impl TenantMessage for v1::VerifyRequest {
     }
 }
 
+impl TenantMessage for v1::QueryServiceLogsRequest {
+    fn api_version(&self) -> u32 {
+        self.api_version
+    }
+    fn tenant_id_value(&self) -> &str {
+        &self.tenant_id
+    }
+}
+
 #[tonic::async_trait]
 impl v1::control_api_server::ControlApi for StoreControlApi {
     async fn list_services(
@@ -198,6 +207,33 @@ impl v1::control_api_server::ControlApi for StoreControlApi {
                 .collect(),
             truncated: result.truncated,
             scanned_records: result.scanned_records,
+        }))
+    }
+
+    async fn query_service_logs(
+        &self,
+        request: tonic::Request<v1::QueryServiceLogsRequest>,
+    ) -> Result<tonic::Response<v1::QueryServiceLogsResponse>, tonic::Status> {
+        let tenant = Self::tenant(&request)?;
+        let message = request.get_ref();
+        let limit = if message.limit == 0 {
+            agent_control_api::DEFAULT_LOG_QUERY_LIMIT
+        } else {
+            (message.limit as usize).min(agent_control::MAX_LOG_HISTORY)
+        };
+        let lines =
+            self.store_value(|store| store.service_logs(&tenant, &message.service_id, limit))?;
+        Ok(tonic::Response::new(v1::QueryServiceLogsResponse {
+            api_version: 1,
+            lines: lines
+                .iter()
+                .map(|line| v1::ServiceLogView {
+                    service_id: line.service_id.clone(),
+                    source: line.source.clone(),
+                    observed_at_unix_ms: line.observed_at_unix_ms,
+                    line: line.line.clone(),
+                })
+                .collect(),
         }))
     }
 

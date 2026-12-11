@@ -6,8 +6,8 @@ increment instead of asking for a status report.
 
 **Repository:** `<repo-root>`
 **HEAD at audit:** `6cf2a57 feat(services): bounded service discovery, monitoring, and MCP evidence`
-**HEAD at this update:** `725077e feat(observability): approval latency and grant-verification failure metrics`
-**Last updated:** 2026-12-07
+**HEAD at this update:** `3feb8b7 feat(operations): hand approved Java jobs to the Rust execution plane`
+**Last updated:** 2026-12-11
 **Mode note:** this file lives in `<plan-dir>` because Plan
 mode only permits plan files there. A build agent should mirror it to
 `docs/plan.md` when implementation starts.
@@ -22,10 +22,10 @@ mode only permits plan files there. A build agent should mirror it to
 [d] designed/documented only
 ```
 
-## Verified baseline (2026-12-10, this build)
+## Verified baseline (2026-12-11, this build)
 
 ```text
-Rust    cargo fmt --check + clippy -D warnings PASS   413 tests, 0 failed, 3 ignored
+Rust    cargo fmt --check + clippy -D warnings PASS   419 tests, 0 failed, 3 ignored
 Java    mvn test                                      313 tests, 0 failures, 0 errors (26 opt-in skipped)
 Python  ruff check + mypy PASS                        192 passed, 5 skipped (no Qdrant/Redis/live provider)
 MySQL   V4 JDBC integration (real 8.0.40 container)   2 tests passed
@@ -315,13 +315,15 @@ tests that exist now, not documentation claims.
 - [x] No shell/SQL/path/root/approval tools
 - [x] Redacted results; bounded arguments
 - [x] Service tools: `services.list`, `services.get`, `services.inspect`,
-      `services.metrics`, `services.health`, `services.anomalies`;
-      `services.metrics` reads the bounded newest samples by default and a
-      tenant-scoped durable time range when `from_unix_ms`/`to_unix_ms`/`limit`
-      are supplied
+      `services.metrics`, `services.health`, `services.anomalies`,
+      `services.logs`; `services.metrics` reads the bounded newest samples by
+      default and a tenant-scoped durable time range when
+      `from_unix_ms`/`to_unix_ms`/`limit` are supplied
 - [x] `services.check_health`: bounded freshness-aware read of stored health
-      evidence (never a network probe); `services.logs` and `services.traces`
-      remain unimplemented because the control plane has no log/trace store
+      evidence (never a network probe); `services.logs` returns only the
+      bounded, redacted window the agent already reported from an
+      operator-configured file; `services.traces` remains unimplemented because
+      the control plane has no span store
 - [x] Host inspection tools (`hosts.list`, `hosts.get`) backed by
       `control.v1 ListHosts`/`GetHost`; deeper host inspection remains
 - [x] MCP resources and prompts: two static bounded resources and two fixed
@@ -426,7 +428,7 @@ tests that exist now, not documentation claims.
 
 ## N. Testing and performance
 
-- [x] Unit/integration tests (Rust 413 with 3 ignored, Java 313 with 26 opt-in
+- [x] Unit/integration tests (Rust 419 with 3 ignored, Java 313 with 26 opt-in
       skipped, Python 192 passed with 5 opt-in skipped)
 - [x] Loopback mTLS, Unix socket, MySQL, Kafka integration tests
 - [x] Replay/tamper/tenant/revocation/approval/prompt-injection cases
@@ -476,9 +478,9 @@ tests that exist now, not documentation claims.
 - [ ] **F. Time-series storage:** only a bounded in-memory Prometheus exposition view; no replaceable backend or external backend integration
 - [~] **G. AI:** untrusted `ServiceEvidencePort`, a live Java-to-AI boundary
       with tenant/trace binding, a durable investigation store, and live
-      AI→MCP evidence for services, hosts, metrics and health exist; log/trace
-      evidence and model/embedding evaluation remain
-- [x] **H. MCP:** list/get/inspect/metrics/health/anomalies
+      AI→MCP evidence for services, hosts, metrics, health and bounded log
+      excerpts exist; trace evidence and model/embedding evaluation remain
+- [x] **H. MCP:** list/get/inspect/metrics/health/anomalies/logs
 - [x] **I. Inventory model (metadata):** V4 MySQL `managed_services`,
       `service_instances`, `service_discovery_events`, `service_health_checks`,
       `service_anomaly_events`, `detection_rules`, and `service_detector_configs`
@@ -559,14 +561,14 @@ reordered only where the dependency column allows it.
   bounded retention (integration-tested).
 - Implemented (3d/3e): bounded Prometheus sink and endpoint, Rust MCP stdio
   gateway, Python service-evidence bridge (inventory, hosts, health, metrics,
-  anomalies) with a live control-plane/MCP acceptance fixture,
-  `services.check_health` freshness tool, and a live two-service acceptance
-  fixture.
+  anomalies, bounded log excerpts) with a live control-plane/MCP acceptance
+  fixture, `services.check_health` freshness tool, and a live two-service
+  acceptance fixture.
 - Remaining: network byte counters, DB/app health probes, downsampling/retention
   and a dedicated time-series store (a bounded durable journal range query is
-  implemented), `services.logs`/`services.traces` (no backing store yet), systemd
-  D-Bus properties, remote diagnostics in the live fixture, and the full
-  anomaly → incident → resolution path.
+  implemented), configurable log retention/indexing and `services.traces` (no
+  span store yet), systemd D-Bus properties, remote diagnostics in the live
+  fixture, and the full anomaly → incident → resolution path.
 
 ## Batch 4 — Flink anomaly job and incident integration (§1 E, §O E)
 

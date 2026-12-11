@@ -420,6 +420,21 @@ async fn run_serve(
             return ExitCode::from(2);
         }
     };
+    let log_sources = match config
+        .log_sources_path
+        .as_deref()
+        .map(|path| agent_services::load_log_sources(std::path::Path::new(path)))
+        .transpose()
+    {
+        Ok(sources) => sources.unwrap_or_default(),
+        Err(error) => {
+            logger.error(
+                "log_sources_invalid",
+                Map::from_iter([("code".to_owned(), json!(error.code()))]),
+            );
+            return ExitCode::from(2);
+        }
+    };
     let domain = match endpoint_host(&config.control_endpoint) {
         Some(domain) => domain,
         None => {
@@ -505,6 +520,9 @@ async fn run_serve(
         );
         if config.service_reporting {
             runner = runner.with_service_reporting(agent_services::DiscoveryConfig::default());
+        }
+        if !log_sources.is_empty() {
+            runner = runner.with_service_logs(log_sources.clone());
         }
         if let Some(socket) = &config.helper_socket {
             // Mutating operations are forwarded to the privileged helper; the

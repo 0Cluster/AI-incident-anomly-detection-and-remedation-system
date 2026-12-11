@@ -4,12 +4,14 @@
 Starts the real Rust control plane and agent, then points the Python AI analyst
 at the real `ops-mcp` stdio gateway. The investigation must read its service,
 host, metric and health evidence from the authenticated control API rather than
-from request fixtures.
+from request fixtures. One operator-configured log source is tailed by the
+agent, stored by the control plane, and read back through `services.logs`.
 
 Processes started (all loopback, no root, no broker, no database):
 
   1. `ops-control init` + `serve` with a temporary CA and operator token
-  2. `node-agent serve` reporting discovered services over mTLS
+  2. `node-agent serve` reporting discovered services over mTLS and tailing
+     one bounded log source from an operator-owned JSON file
   3. `ops-mcp` spawned by the AI analyst over stdio
   4. `ai-analyst` with `AI_ANALYST_SERVICE_MCP_JSON` set
 
@@ -222,6 +224,28 @@ def wait_for_services(
     raise AssertionError(f"live services/metrics did not appear: {last}\n{tail(log)}")
 
 
+def wait_for_logs(
+    endpoint: str, token_file: Path, service_id: str, marker: str, timeout: float = 60.0
+) -> None:
+    deadline = time.monotonic() + timeout
+    last = "no attempt"
+    while time.monotonic() < deadline:
+        try:
+            payload = mcp_call(
+                endpoint, token_file, "services.logs", {"service_id": service_id, "limit": 8}
+            )
+            lines = payload.get("lines")
+            if isinstance(lines, list) and any(
+                isinstance(line, dict) and marker in str(line.get("line", "")) for line in lines
+            ):
+                return
+            last = f"no marker in {len(lines) if isinstance(lines, list) else 0} lines"
+        except Exception as error:  # noqa: BLE001 - readiness polling only
+            last = str(error)
+        time.sleep(0.5)
+    raise AssertionError(f"log evidence for {service_id} did not appear: {last}")
+
+
 def main() -> int:
     for path, hint in (
         (OPS_CONTROL, "cargo build -p ops-control"),
@@ -274,6 +298,62 @@ def main() -> int:
         )
         require(token_file.exists(), "operator token was not written")
 
+        control_proc = start(
+            "ops-control",
+            [str(OPS_CONTROL), "serve", "--dir", str(workspace)],
+            cwd=ROOT,
+            log=workspace / "ops-control.log",
+        )
+        processes.append(control_proc)
+        agent_dir = workspace / "agent"
+        agent_proc = start(
+            "node-agent",
+            [str(NODE_AGENT), "serve", "--config", "agent.json"],
+            cwd=agent_dir,
+            log=workspace / "node-agent.log",
+        )
+        processes.append(agent_proc)
+        first = wait_for_services(endpoint, token_file, workspace / "node-agent.log")
+
+        # The log source must name a discovered service. Discover it first, then
+        # stop both processes: logout enrollment is single-use and the `enroll`
+        # subcommand needs the exclusive control-store lock. Reissuing the token
+        # and restarting is the same operator flow used after a TTL expiry.
+        stop([agent_proc, control_proc])
+        processes.remove(agent_proc)
+        processes.remove(control_proc)
+        enrolled = subprocess.run(
+            [str(OPS_CONTROL), "enroll", "--dir", str(workspace)],
+            cwd=ROOT,
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        require(
+            enrolled.returncode == 0,
+            f"ops-control enroll failed: {enrolled.stderr.strip()}",
+        )
+
+        log_service_id = first["sample_service"]
+        demo_log = workspace / "demo-app.log"
+        demo_log.write_text("demo log line: worker healthy\n", encoding="utf-8")
+        sources_file = workspace / "log-sources.json"
+        sources_file.write_text(
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "allowed_roots": [str(workspace)],
+                    "sources": [{"service_id": log_service_id, "path": str(demo_log)}],
+                }
+            ),
+            encoding="utf-8",
+        )
+        agent_config = agent_dir / "agent.json"
+        document = json.loads(agent_config.read_text(encoding="utf-8"))
+        document["log_sources_path"] = str(sources_file)
+        agent_config.write_text(json.dumps(document), encoding="utf-8")
+
         processes.append(
             start(
                 "ops-control",
@@ -282,7 +362,6 @@ def main() -> int:
                 log=workspace / "ops-control.log",
             )
         )
-        agent_dir = workspace / "agent"
         processes.append(
             start(
                 "node-agent",
@@ -292,6 +371,16 @@ def main() -> int:
             )
         )
         readiness = wait_for_services(endpoint, token_file, workspace / "node-agent.log")
+        require(
+            readiness["sample_service"] == log_service_id,
+            "service identity changed across the agent restart",
+        )
+        wait_for_logs(
+            endpoint,
+            token_file,
+            log_service_id,
+            "demo log line: worker healthy",
+        )
 
         mcp_document = {
             "command": str(OPS_MCP),
@@ -369,10 +458,15 @@ def main() -> int:
         require(summary.get("services", 0) >= 1, f"no live services: {summary}")
         require(summary.get("hosts", 0) >= 1, f"no live hosts: {summary}")
         require(summary.get("metrics", 0) >= 1, f"no live metrics: {summary}")
+        require(summary.get("logs", 0) >= 1, f"no live log evidence: {summary}")
 
         events = {event.get("code"): event.get("data") for event in investigated["trace"]}
         require("service_evidence" in events, "workflow recorded no service evidence")
         require(events["service_evidence"]["trusted"] is False, "service evidence was trusted")
+        require(
+            events["service_evidence"].get("logs", 0) >= 1,
+            "workflow trace recorded no log evidence",
+        )
         require("host_evidence" in events, "workflow recorded no host evidence")
         require(events["host_evidence"]["trusted"] is False, "host evidence was trusted")
 
@@ -382,6 +476,7 @@ def main() -> int:
                     "evidence": "live",
                     "discovered_services": readiness["services"],
                     "sample_service": readiness["sample_service"],
+                    "log_evidence_service": log_service_id,
                     "summary": summary,
                     "workflow_state": investigated.get("status"),
                     "trace_id": investigated.get("trace_id"),

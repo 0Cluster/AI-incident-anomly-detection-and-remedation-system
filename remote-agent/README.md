@@ -417,6 +417,15 @@ consume service evidence only as untrusted tool output. The Flink module has a
 bounded EWMA + median/MAD detector; it is not yet wired to a Kafka topic or a
 running job.
 
+The agent can also tail operator-owned log files. `log_sources_path` in the
+agent config names a small JSON file with `schema_version`, an `allowed_roots`
+array and a bounded `sources` array of `{service_id, path}`; paths are absolute
+and must stay under a root. The agent never accepts a log path from a request,
+tool call or control message. New complete lines are redacted, capped per line,
+per tick and per report, carried as `ServiceLogsReport`, retained in a bounded
+newest window by the control store, and exposed through `services.logs` as
+untrusted evidence. Traces have no backing store yet.
+
 ### Playbook registry
 
 `agent-playbook` verifies Ed25519-signed, content-hashed playbooks from trusted

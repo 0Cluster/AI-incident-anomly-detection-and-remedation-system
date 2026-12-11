@@ -13,6 +13,7 @@ from ai_analyst.config import Settings
 from ai_analyst.service_evidence import (
     MAX_ENTRIES,
     MAX_HEALTH_CHECKS,
+    MAX_LOGS_PER_SERVICE,
     MAX_METRICS_PER_SERVICE,
     SnapshotServiceEvidence,
     anomaly_signals,
@@ -20,6 +21,7 @@ from ai_analyst.service_evidence import (
     fetch_service_evidence,
     health_signals,
     host_entries,
+    log_signals,
     metric_signals,
     service_entries,
 )
@@ -57,12 +59,14 @@ async def test_service_evidence_is_fetched_over_a_real_mcp_stdio_session() -> No
     assert worker["metrics"][0]["cpu_percent"] == pytest.approx(42.5)
     assert worker["metrics"][0]["rss_kib"] == 4096
     assert worker["anomalies"][0]["metric"] == "rss_kib"
+    assert worker["logs"][0]["line"] == "connection refused to db"
 
     # A failed signal on one service is dropped without failing the snapshot.
     broken = entries["unit:broken"]
     assert broken["health"][0]["status"] == "down"
     assert "metrics" not in broken
     assert "anomalies" not in broken
+    assert "logs" not in broken
 
     assert snapshot.summary() == {
         "source": "mcp:services.list+signals",
@@ -71,6 +75,7 @@ async def test_service_evidence_is_fetched_over_a_real_mcp_stdio_session() -> No
         "metrics": 1,
         "health": 2,
         "anomalies": 1,
+        "logs": 1,
     }
 
 
@@ -182,6 +187,14 @@ def test_signal_payloads_are_validated_and_bounded() -> None:
     )
     assert anomalies[0]["metric"] == "cpu_percent"
 
+    assert log_signals({}) == ()
+    assert log_signals({"lines": "nope"}) == ()
+    assert log_signals({"lines": [{"line": ""}, 5, {"line": "x"}]}) == (
+        {"source": "", "observed_at_unix_ms": 0, "line": "x"},
+    )
+    many_logs = log_signals({"lines": [{"line": f"line-{index}"} for index in range(20)]})
+    assert len(many_logs) == MAX_LOGS_PER_SERVICE
+
     assert host_entries({}) == ()
     assert host_entries({"hosts": [{"agents": []}]}) == ()
     hosts = host_entries(
@@ -288,6 +301,7 @@ def test_the_investigation_endpoint_uses_live_service_evidence(tmp_path: Path) -
         "metrics": 1,
         "health": 2,
         "anomalies": 1,
+        "logs": 1,
     }
     service_events = [
         event for event in data["trace"] if event.get("code") == "service_evidence"
@@ -297,6 +311,7 @@ def test_the_investigation_endpoint_uses_live_service_evidence(tmp_path: Path) -
     assert service_events[0]["data"]["metrics"] == 1
     assert service_events[0]["data"]["health"] == 2
     assert service_events[0]["data"]["anomalies"] == 1
+    assert service_events[0]["data"]["logs"] == 1
     host_events = [
         event for event in data["trace"] if event.get("code") == "host_evidence"
     ]

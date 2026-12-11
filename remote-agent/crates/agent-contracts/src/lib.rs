@@ -16,7 +16,8 @@ pub use v1::{
     JobAssignment, JobCancellation, JobCancellationAck, JobProgress, JobResult, JobResultAck,
     RegisteredServiceReport, ResultStatus, ResumeHello, ServerError, ServerHello, ServerMessage,
     ServiceHealthCheck, ServiceHealthReport, ServiceInstanceReport, ServiceInventoryReport,
-    ServiceMetricSample, ServiceMetricsReport, ServicePressure, SystemdUnitReport,
+    ServiceLogLine, ServiceLogsReport, ServiceMetricSample, ServiceMetricsReport, ServicePressure,
+    SystemdUnitReport,
 };
 
 /// The only wire protocol version this build implements.
@@ -41,6 +42,8 @@ pub const MAX_SERVICE_TEXT_CHARS: usize = 512;
 pub const MAX_SERVICE_METRICS: usize = 1_024;
 pub const MAX_SERVICE_HEALTH_CHECKS: usize = 256;
 pub const MAX_SERVICE_LISTENING_PORTS: usize = 64;
+pub const MAX_SERVICE_LOG_LINES: usize = 128;
+pub const MAX_SERVICE_LOG_CHARS: usize = 400;
 pub const MAX_SYSTEMD_UNITS: usize = 512;
 pub const MAX_CONTAINERS: usize = 128;
 pub const MAX_REGISTERED_SERVICES: usize = 256;
@@ -342,6 +345,32 @@ pub fn validate_service_health(report: &ServiceHealthReport) -> Result<(), Contr
     Ok(())
 }
 
+/// Validate one bounded log batch from an agent.
+pub fn validate_service_logs(report: &ServiceLogsReport) -> Result<(), ContractError> {
+    if report.lines.len() > MAX_SERVICE_LOG_LINES {
+        return Err(ContractError::InvalidField("service_logs"));
+    }
+    for line in &report.lines {
+        validate_service_text(&line.service_id, "service_id")?;
+        validate_service_text(&line.source, "source")?;
+        if line.source.contains('/') || line.source.contains('\\') || line.source == ".." {
+            return Err(ContractError::InvalidField("source"));
+        }
+        if line.observed_at_unix_ms == 0 {
+            return Err(ContractError::InvalidField("observed_at_unix_ms"));
+        }
+        if line.line.chars().count() > MAX_SERVICE_LOG_CHARS
+            || line
+                .line
+                .chars()
+                .any(|character| character.is_control() && character != '\t')
+        {
+            return Err(ContractError::InvalidField("line"));
+        }
+    }
+    Ok(())
+}
+
 fn validate_pressure(pressure: &ServicePressure) -> Result<(), ContractError> {
     for value in [
         pressure.cpu_some_avg10,
@@ -618,6 +647,43 @@ mod tests {
         assert!(matches!(
             validate_service_health(&bad_code),
             Err(ContractError::InvalidField("status_code"))
+        ));
+    }
+
+    #[test]
+    fn service_logs_reject_paths_and_oversized_lines() {
+        let report = ServiceLogsReport {
+            lines: vec![ServiceLogLine {
+                service_id: "unit:worker".to_owned(),
+                source: "worker.log".to_owned(),
+                observed_at_unix_ms: 1_000,
+                line: "started worker".to_owned(),
+            }],
+        };
+        assert!(validate_service_logs(&report).is_ok());
+
+        let mut path = report.clone();
+        path.lines[0].source = "/var/log/worker.log".to_owned();
+        assert!(matches!(
+            validate_service_logs(&path),
+            Err(ContractError::InvalidField("source"))
+        ));
+
+        let mut long = report.clone();
+        long.lines[0].line = "x".repeat(MAX_SERVICE_LOG_CHARS + 1);
+        assert!(matches!(
+            validate_service_logs(&long),
+            Err(ContractError::InvalidField("line"))
+        ));
+
+        let too_many = ServiceLogsReport {
+            lines: (0..=MAX_SERVICE_LOG_LINES)
+                .map(|_| report.lines[0].clone())
+                .collect(),
+        };
+        assert!(matches!(
+            validate_service_logs(&too_many),
+            Err(ContractError::InvalidField("service_logs"))
         ));
     }
 }

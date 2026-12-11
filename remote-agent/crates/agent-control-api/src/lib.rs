@@ -49,6 +49,7 @@ pub const MAX_HOSTS_PER_RESPONSE: usize = 1_000;
 pub const MAX_AGENTS_PER_HOST: usize = 256;
 pub const MAX_API_TOKEN_CHARS: usize = 128;
 pub const DEFAULT_METRIC_QUERY_LIMIT: usize = 256;
+pub const DEFAULT_LOG_QUERY_LIMIT: usize = 32;
 
 /// The tenant a caller authenticated as. Injected into every request by
 /// [`ApiAuth`] and compared with the tenant named in the request body.
@@ -324,6 +325,15 @@ fn metric_view(sample: &ManagedMetricSample) -> v1::ServiceMetricView {
         io_read_bytes: sample.io_read_bytes.unwrap_or(0),
         io_write_bytes: sample.io_write_bytes.unwrap_or(0),
         pressure: sample.pressure.as_ref().map(pressure_view),
+    }
+}
+
+fn log_view(line: &agent_control::ManagedLogLine) -> v1::ServiceLogView {
+    v1::ServiceLogView {
+        service_id: line.service_id.clone(),
+        source: line.source.clone(),
+        observed_at_unix_ms: line.observed_at_unix_ms,
+        line: line.line.clone(),
     }
 }
 
@@ -968,6 +978,29 @@ impl v1::control_api_server::ControlApi for ControlApi {
             metrics: result.samples.iter().map(metric_view).collect(),
             truncated: result.truncated,
             scanned_records: result.scanned_records,
+        }))
+    }
+
+    async fn query_service_logs(
+        &self,
+        request: Request<v1::QueryServiceLogsRequest>,
+    ) -> Result<Response<v1::QueryServiceLogsResponse>, Status> {
+        let message = request.get_ref();
+        require_version(message.api_version)?;
+        require_tenant(&request, &message.tenant_id)?;
+        let limit = if message.limit == 0 {
+            DEFAULT_LOG_QUERY_LIMIT
+        } else {
+            (message.limit as usize).min(agent_control::MAX_LOG_HISTORY)
+        };
+        let lines = lock(&self.control)?.store().service_logs(
+            &message.tenant_id,
+            &message.service_id,
+            limit,
+        );
+        Ok(Response::new(v1::QueryServiceLogsResponse {
+            api_version: API_VERSION,
+            lines: lines.iter().map(log_view).collect(),
         }))
     }
 

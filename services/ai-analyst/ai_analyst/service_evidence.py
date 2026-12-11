@@ -27,6 +27,8 @@ MAX_SIGNAL_SERVICES = 8
 MAX_HEALTH_CHECKS = 8
 MAX_METRICS_PER_SERVICE = 5
 MAX_ANOMALIES_PER_SERVICE = 5
+MAX_LOGS_PER_SERVICE = 8
+MAX_LOG_CHARS = 400
 MAX_HOSTS = 32
 DEFAULT_HEALTH_MAX_AGE_MS = 60_000
 
@@ -105,6 +107,7 @@ class SnapshotServiceEvidence:
         metrics = sum(len(entry.get("metrics") or ()) for entry in self.entries)
         health = sum(len(entry.get("health") or ()) for entry in self.entries)
         anomalies = sum(len(entry.get("anomalies") or ()) for entry in self.entries)
+        logs = sum(len(entry.get("logs") or ()) for entry in self.entries)
         return {
             "source": self.source,
             "services": len(self.entries),
@@ -112,6 +115,7 @@ class SnapshotServiceEvidence:
             "metrics": metrics,
             "health": health,
             "anomalies": anomalies,
+            "logs": logs,
         }
 
 
@@ -207,6 +211,34 @@ def anomaly_signals(payload: Any) -> tuple[dict[str, Any], ...]:
     return tuple(output)
 
 
+def log_signals(payload: Any) -> tuple[dict[str, Any], ...]:
+    """Validate and bound a ``services.logs`` response.
+
+    Lines are untrusted evidence. They are truncated, control characters are
+    neutralised by the gateway, and the workflow marks them as tool output.
+    """
+    if not isinstance(payload, dict):
+        return ()
+    lines = payload.get("lines")
+    if not isinstance(lines, list):
+        return ()
+    output: list[dict[str, Any]] = []
+    for item in lines[:MAX_LOGS_PER_SERVICE]:
+        if not isinstance(item, dict):
+            continue
+        text = _bounded_text(item.get("line"), MAX_LOG_CHARS)
+        if not text:
+            continue
+        output.append(
+            {
+                "source": _bounded_text(item.get("source"), 128),
+                "observed_at_unix_ms": _bounded_int(item.get("observed_at_unix_ms")),
+                "line": text,
+            }
+        )
+    return tuple(output)
+
+
 def host_entries(payload: Any) -> tuple[dict[str, Any], ...]:
     """Validate and bound a ``hosts.list`` response."""
     if not isinstance(payload, dict):
@@ -274,6 +306,15 @@ async def _enrich(toolbox: MCPToolbox, entry: dict[str, Any], budget_seconds: fl
     outliers = anomaly_signals(anomalies)
     if outliers:
         entry["anomalies"] = outliers
+    logs = await _call(
+        toolbox,
+        "services.logs",
+        {"service_id": service_id, "limit": MAX_LOGS_PER_SERVICE},
+        budget_seconds,
+    )
+    excerpts = log_signals(logs)
+    if excerpts:
+        entry["logs"] = excerpts
 
 
 def service_entries(payload: Any) -> tuple[dict[str, Any], ...]:
@@ -334,12 +375,13 @@ async def fetch_service_evidence(
     host_id: str,
     timeout_seconds: float,
 ) -> SnapshotServiceEvidence:
-    """Snapshot inventory plus bounded health, metric and outlier signals.
+    """Snapshot inventory plus bounded health, metric, outlier and log signals.
 
     ``services.list`` and ``hosts.list`` are fetched once; the first
     ``MAX_SIGNAL_SERVICES`` services also get one bounded call each to
-    ``services.check_health``, ``services.metrics`` and ``services.anomalies``.
-    Any individual failure is dropped without failing the snapshot.
+    ``services.check_health``, ``services.metrics``, ``services.anomalies`` and
+    ``services.logs``. Any individual failure is dropped without failing the
+    snapshot.
     """
     timeout = max(0.1, min(timeout_seconds, 60.0))
     async with MCPToolbox(server, read_timeout_seconds=timeout) as toolbox:

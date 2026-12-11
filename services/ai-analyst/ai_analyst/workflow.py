@@ -304,6 +304,12 @@ def _service_statement(item: Mapping[str, Any]) -> str:
         )
         if names:
             parts.append("anomalies=" + ",".join(names)[:120])
+    logs = item.get("logs")
+    if isinstance(logs, (list, tuple)) and logs:
+        parts.append(f"logs={len(logs)}")
+        newest = logs[-1]
+        if isinstance(newest, dict) and newest.get("line"):
+            parts.append("log=" + str(newest.get("line"))[:160])
     return neutralise_untrusted_text(" ".join(parts))
 
 
@@ -467,6 +473,7 @@ class WorkflowEngine:
                     "health": _signal_count(reported, "health"),
                     "metrics": _signal_count(reported, "metrics"),
                     "anomalies": _signal_count(reported, "anomalies"),
+                    "logs": _signal_count(reported, "logs"),
                 },
             )
             hosts: tuple[dict[str, Any], ...] = ()

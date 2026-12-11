@@ -187,6 +187,10 @@ pub struct AgentConfig {
     /// executed locally. Only valid with `helper_socket`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub helper_operations: Vec<String>,
+    /// Optional operator-owned JSON file listing bounded service log sources.
+    /// The agent never accepts a log path at runtime.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub log_sources_path: Option<String>,
 }
 
 fn default_true() -> bool {
@@ -294,6 +298,11 @@ impl AgentConfig {
             if value.trim().is_empty() || value.len() > 4_096 {
                 return Err(ConfigError::InvalidField(field));
             }
+        }
+        if let Some(path) = &self.log_sources_path
+            && (path.trim().is_empty() || path.len() > 4_096 || path.chars().any(char::is_control))
+        {
+            return Err(ConfigError::InvalidField("log_sources_path"));
         }
         if self.trusted_grant_public_key_hex.len() != 64
             || !self

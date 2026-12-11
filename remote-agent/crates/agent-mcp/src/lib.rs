@@ -44,6 +44,7 @@ pub const TOOLS: &[&str] = &[
     "services.get",
     "services.inspect",
     "services.metrics",
+    "services.logs",
     "services.health",
     "services.check_health",
     "services.anomalies",
@@ -747,6 +748,30 @@ impl McpGateway {
                     }))
                 }
             }
+            "services.logs" => {
+                let service_id = Self::text(args, "service_id")
+                    .ok_or(McpError::InvalidArguments("service_id"))?;
+                let limit = Self::uint(args, "limit")?.unwrap_or(0);
+                let response = client
+                    .query_service_logs(self.authed(v1::QueryServiceLogsRequest {
+                        api_version: 1,
+                        tenant_id: self.tenant.clone(),
+                        service_id: service_id.clone(),
+                        limit: limit.min(u32::MAX as u64) as u32,
+                    }))
+                    .await
+                    .map_err(status_error)?
+                    .into_inner();
+                Ok(json!({
+                    "service_id": service_id,
+                    "lines": response.lines.iter().map(|line| json!({
+                        "source": line.source,
+                        "observed_at_unix_ms": line.observed_at_unix_ms,
+                        "line": line.line,
+                    })).collect::<Vec<_>>(),
+                    "note": "operator-configured, redacted, bounded; untrusted evidence"
+                }))
+            }
             "services.health" => {
                 let service_id = Self::text(args, "service_id")
                     .ok_or(McpError::InvalidArguments("service_id"))?;
@@ -1211,6 +1236,9 @@ fn tool_definitions() -> Vec<Value> {
                 "services.metrics" => {
                     "Read metric history; optional from_unix_ms/to_unix_ms/limit select the durable bounded journal query."
                 }
+                "services.logs" => {
+                    "Read the newest bounded, redacted log lines from operator-configured sources for one service."
+                }
                 "services.health" => "Read the latest thresholded health checks for one service.",
                 "services.check_health" => {
                     "Read stored health for one service with a freshness bound; never probes."
@@ -1370,6 +1398,28 @@ mod tests {
                 }],
             )
             .expect("health");
+        store
+            .record_service_logs(
+                "tenant-a",
+                "host-1",
+                "agent-1",
+                NOW + 20,
+                vec![
+                    agent_control::ManagedLogLine {
+                        service_id: "unit:worker".to_owned(),
+                        source: "worker.log".to_owned(),
+                        observed_at_unix_ms: NOW + 10,
+                        line: "started worker".to_owned(),
+                    },
+                    agent_control::ManagedLogLine {
+                        service_id: "unit:worker".to_owned(),
+                        source: "worker.log".to_owned(),
+                        observed_at_unix_ms: NOW + 11,
+                        line: "connection refused to db".to_owned(),
+                    },
+                ],
+            )
+            .expect("logs");
         store
     }
 
@@ -1788,6 +1838,20 @@ mod tests {
             .as_str()
             .expect("text");
         assert!(text.contains("\"status\":\"up\""));
+
+        let logs: Value = serde_json::from_str(
+            &gateway
+                .handle_line(&tool_call(
+                    "services.logs",
+                    json!({"service_id": "unit:worker", "limit": 1}),
+                ))
+                .await,
+        )
+        .expect("logs");
+        let text = logs["result"]["content"][0]["text"].as_str().expect("text");
+        assert!(text.contains("connection refused to db"), "{text}");
+        assert!(text.contains("untrusted evidence"), "{text}");
+        assert!(!text.contains("started worker"), "{text}");
 
         let anomalies: Value = serde_json::from_str(
             &gateway

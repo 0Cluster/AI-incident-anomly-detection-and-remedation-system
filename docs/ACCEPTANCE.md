@@ -48,7 +48,7 @@ Live dependency runs (rootless Podman, containers removed afterwards):
 
 | Check | Result |
 |-------|--------|
-| Rust workspace tests | 413 passed, 0 failed, 3 ignored |
+| Rust workspace tests | 419 passed, 0 failed, 3 ignored |
 | Rust clippy (`-D warnings`) | clean |
 | Java suite (`mvn test`) | 313 tests, 0 failures, 0 errors, 26 opt-in skipped |
 | Python suite | 192 passed, 5 skipped (Qdrant/Redis absent in the default run) |
@@ -58,6 +58,7 @@ Live dependency runs (rootless Podman, containers removed afterwards):
 | `ops-helper sandbox-check` | allowed read and `/proc` read succeed; write, outside read, exec, socket, and fork denied (Landlock ABI 10) |
 | `service.restart` helper unit tests | exact allowlist and argument rejection, failure vs unknown outcome, real fixed-binary execution with timeout, and `is-active` verification through a fake `systemctl` |
 | `service.restart` forwarding | gate forwards a verified assignment to the helper instead of the local runtime (and denies without one); an end-to-end test forwards over a real Unix socket to a helper that re-verifies the grant |
+| Bounded service log evidence | operator-source validation, incremental tail, rotation/truncation recovery, redaction and per-tick caps; control-store ring buffer, tenant scope, validation and restart replay; `QueryServiceLogs` + `services.logs`; a real line tailed end to end by the live fixture |
 | Java canonical arguments | the `{}` and restart hashes match the Rust fixture constants; recursive key sorting, float/type/unit rejection, and the "no arguments" rule for read-only operations are unit-tested |
 | Java `job.authorized` payload | the payload carries schema version, event type, tenant/job identity, operation version, canonical hash, playbook version, and exact arguments; only an actually `AUTHORIZED` job is enqueued |
 | `jobs.requested.v1` ingest | pure Rust tests: a restart event is persisted with exact arguments and a locally signed grant; replay is idempotent; a conflicting intent, hash mismatch or wrong operation version is rejected; other-tenant and read-only events are skipped |
@@ -210,16 +211,20 @@ and agent, then points the AI analyst at the real `ops-mcp` stdio gateway:
   operator token under a temporary directory;
 - `ops-control serve` listens on loopback for the agent (`mTLS`) and operator
   API (bearer token);
-- `node-agent serve` enrolls, discovers services, and reports inventory,
-  metrics and health over the session;
+- `node-agent serve` enrolls, discovers services, reports inventory, metrics
+  and health, and tails one bounded log source from an operator-owned JSON file
+  over the session;
 - `ai-analyst` receives `AI_ANALYST_SERVICE_MCP_JSON` with the `ops-mcp`
   command, endpoint and `0600` token file;
 - the investigation calls `services.list`, `hosts.list`, and per-service
-  `services.check_health`, `services.metrics` and `services.anomalies`.
+  `services.check_health`, `services.metrics`, `services.anomalies` and
+  `services.logs`; the fixture also reads `services.logs` directly and requires
+  the exact line written to the demo file.
 
-Result: `service_evidence=live`, 32 discovered services, 1 host, 13 bounded
-metric samples, 1 anomaly, and `service_evidence`/`host_evidence` trace events
-marked `trusted=false`. Health was empty because the fixture configures no
+Result: `service_evidence=live`, discovered services, 1 host, bounded metric
+samples, at least one anomaly and one log excerpt in both
+`service_evidence_summary` and the `service_evidence` trace event, and
+`service_evidence`/`host_evidence` trace events marked `trusted=false`. Health was empty because the fixture configures no
 health probes; the tool call itself succeeded. The workflow still stopped at
 `insufficient_evidence` because no operation was proposed, which is the
 expected fail-closed boundary.

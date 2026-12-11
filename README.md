@@ -5,7 +5,7 @@ problems, investigates them with evidence-backed AI, and can carry out
 approved, narrowly scoped remediation through secure remote agents.
 
 > **Status baseline:** 10 December 2026, verified against this repository.
-> Test counts come from the latest full local runs: Rust 413 passed, Java 313
+> Test counts come from the latest full local runs: Rust 419 passed, Java 313
 > tests with 0 failures (26 opt-in skipped), Python 192 passed with 5 skipped.
 > The previous long-form README is preserved as
 > [docs/legacy-readme.md](docs/legacy-readme.md); the current plan and status are
@@ -208,9 +208,12 @@ metrics); Kafka for asynchronous transport and replay within retention;
 Iceberg/object storage/Trino for analytical history; Redis for transient rate
 limits and quotas. The Rust control journal is the durable source for agent
 service metrics and supports bounded tenant-scoped range queries through
-`control.v1 QueryServiceMetrics` and the `services.metrics` MCP tool. A
-dedicated time-series store with downsampling/retention, and real log/trace
-stores, are still missing.
+`control.v1 QueryServiceMetrics` and the `services.metrics` MCP tool. The agent
+tails operator-configured log files, redacts and bounds each line, and the
+control plane retains a bounded newest window per service behind
+`control.v1 QueryServiceLogs` and the `services.logs` MCP tool. A dedicated
+time-series store with downsampling/retention, longer log retention/indexing,
+and trace storage are still missing.
 
 ### 4.2 Intelligence plane
 
@@ -228,9 +231,11 @@ is a test fixture, not semantic understanding. Hosted embeddings and a live
 model need credentials and an evaluation set.
 
 **MCP boundary** (`agent-mcp`, `ops-mcp`): allowlisted read-only tools for
-services, metrics, health, anomalies, host inventory and diagnostics. It is not
-a shell: no arbitrary commands, SQL, file access, signing, approval or
-privileged execution. Log/trace tools still lack backing stores.
+services, metrics, health, anomalies, bounded log excerpts, host inventory and
+diagnostics. It is not a shell: no arbitrary commands, SQL, file access,
+signing, approval or privileged execution. `services.logs` reads only the
+bounded, redacted tails that the agent already reported; `services.traces` still
+lacks a backing store.
 
 **LangGraph is not required.** The handwritten bounded state machine is an
 intentional decision.
@@ -488,6 +493,10 @@ must not become Prometheus labels.
 - Durable service-metric history in the append-only control journal, with a
   bounded, tenant-scoped time-range query over `control.v1 QueryServiceMetrics`
   and the `services.metrics` MCP tool, plus an explicit `truncated` flag.
+- Bounded service-log evidence: the agent tails operator-configured files,
+  redacts and caps each line, the control plane retains a small newest window,
+  and `QueryServiceLogs` / `services.logs` expose it as untrusted evidence.
+  Traces still have no backing store.
 - Policy matching, approval binding, Ed25519 grants, independent helper grant
   verification; read-only MCP gateway.
 - Key custody providers, OCSP client + local fixture, CRL support, OIDC pieces,
@@ -530,11 +539,12 @@ must not become Prometheus labels.
   client is now actually installed by `OpsApp`.
 - Live AI → MCP evidence: when `AI_ANALYST_SERVICE_MCP_JSON` is set, the
   investigation prefetches `services.list`, `hosts.list`, and per-service
-  `services.check_health`, `services.metrics` and `services.anomalies` through
-  `ops-mcp`. Each signal is bounded and optional; failures degrade to less
-  evidence, never to trusted or fabricated facts. A process-level fixture runs
-  the real control plane, agent and MCP gateway and asserts live services,
-  hosts and metrics.
+  `services.check_health`, `services.metrics`, `services.anomalies` and
+  `services.logs` through `ops-mcp`. Each signal is bounded and optional;
+  failures degrade to less evidence, never to trusted or fabricated facts. A
+  process-level fixture runs the real control plane, agent and MCP gateway and
+  asserts live services, hosts, metrics, and a real log line tailed from an
+  operator-configured file.
 - Deterministic frame-level fault proxy in the fleet harness (dropped,
   duplicated, reordered and delayed frames), lost result acknowledgements
   without duplicate execution/attempts, and certificate revocation during an
@@ -676,8 +686,10 @@ in this repository) or external (needs infrastructure or credentials).
 2. **Time-series hardening (local):** the bounded durable journal query is
    implemented; add downsampling/retention and a replaceable dedicated store
    behind the same interface before treating it as a time-series backend.
-3. **Real log and trace stores (local):** collect, retain, query and tenant-scope
-   them before `services.logs`/`services.traces` can return evidence.
+3. **Log retention and trace stores (local):** bounded, redacted file-tail
+   collection plus `services.logs` is implemented; add rotation-independent
+   offsets, configurable retention/indexing and a tenant-scoped trace store
+   before `services.traces` can return evidence.
 4. **OTel SDK instrumentation and cross-plane correlation (local):** incident →
    investigation → MCP call → job → agent → grant in one trace; a deployed
    collector remains external.

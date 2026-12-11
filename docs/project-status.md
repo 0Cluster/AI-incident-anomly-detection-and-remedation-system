@@ -37,7 +37,7 @@ Observed:
 ```text
 cargo fmt --check: PASS
 cargo clippy -D warnings: PASS
-cargo test --workspace: 413 passed, 0 failed, 3 ignored
+cargo test --workspace: 419 passed, 0 failed, 3 ignored
 ```
 
 Test groups (unit tests unless noted):
@@ -47,8 +47,8 @@ authn 12
 authorization 20
 certlifecycle 18
 config 7
-contracts 10
-control 43
+contracts 11
+control 44
 control-api 13
 control-plane 7
 core 10
@@ -70,7 +70,7 @@ policy 6
 protocol 5
 redaction 10
 runner 1
-services 17
+services 22
 session 20
 transport 20
 CLI 13
