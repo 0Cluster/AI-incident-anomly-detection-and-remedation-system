@@ -4,21 +4,22 @@ A platform that observes infrastructure and applications, detects operational
 problems, investigates them with evidence-backed AI, and can carry out
 approved, narrowly scoped remediation through secure remote agents.
 
-> **Status baseline:** 10 December 2026, verified against this repository.
-> Test counts come from the latest full local runs: Rust 419 passed, Java 313
-> tests with 0 failures (26 opt-in skipped), Python 192 passed with 5 skipped.
+> **Status baseline:** 11 December 2026, verified against this repository.
+> Test counts come from the latest full local runs: Rust 419 passed (3
+> ignored), Java 313 tests with 0 failures (26 opt-in skipped), Python 192
+> passed with 5 skipped.
 > The previous long-form README is preserved as
 > [docs/legacy-readme.md](docs/legacy-readme.md); the current plan and status are
 > [docs/plan.md](docs/plan.md) and [docs/project-status.md](docs/project-status.md).
 
 ## Key technical highlights
 
-- **Four-plane trust model**: a bounded Rust data/execution plane, a
-  deterministic Flink detection plane, a Java/Rust control plane that owns
-  policy and grants, and a Python intelligence plane that can reason but
-  cannot authorize or execute.
+- **Four-plane trust model**: a data plane of bounded Rust collection and Kafka
+  transport; a Python/Flink intelligence plane that detects and reasons but
+  cannot authorize or execute; a Java/Rust control plane that owns policy and
+  grants; and a Rust execution plane that performs approved work.
 - **AI proposes, authority disposes**: the AI analyst sees only attributed,
-  read-only MCP evidence and typed proposals; policy, a distinct human
+  read-only MCP service evidence and typed proposals; policy, a distinct human
   approver, and an Ed25519-signed short-lived grant are required before any
   mutating operation.
 - **Defense in depth on the host**: an unprivileged agent forwards the exact
@@ -63,12 +64,13 @@ The AI reasons and recommends; it cannot approve or execute its own proposal.
 
 **60-second version:** Rust agents on managed Linux hosts collect bounded
 telemetry. Kafka and Flink process streams and detect anomalies. Java services
-own incidents, policy, approvals and durable state. A Python AI analyst
-investigates with RAG and read-only MCP tools. The control plane issues an exact
-signed grant after policy/approval. An unprivileged Rust agent receives it over
-mTLS and forwards it to a separate privileged helper that independently
-verifies it before performing an allowlisted operation. The platform then
-verifies the outcome.
+own incidents, policy decisions, approvals and durable metadata; the Rust
+control plane independently re-applies policy and signs the execution grant. A
+Python AI analyst investigates with RAG and read-only MCP evidence tools. After
+policy/approval, an unprivileged Rust agent receives the exact signed grant over
+mTLS and forwards it to a separate privileged helper that independently verifies
+it before performing an allowlisted operation. The platform then verifies the
+outcome.
 
 ---
 
@@ -76,23 +78,24 @@ verifies the outcome.
 
 ```text
 capstone/
-├── compose.yaml                 # bounded dev profiles: ai, db, kafka, flink, lake, trino, observability
+├── compose.yaml                 # bounded profiles: ai, db, kafka, flink,
+│                                #   lake, trino, observability{,-metrics}
 ├── pom.xml                      # Java multi-module build
 ├── services/
 │   ├── ingestion-service/       # Java: HTTP admission, MySQL, Redis, Kafka, anomaly->incident
 │   ├── detection-engine/        # Java/Flink: event detection + service anomaly job
-│   ├── operations-service/      # Java: incidents, approvals, OIDC, outbox, service metadata
+│   ├── operations-service/      # Java: incidents, approvals, OIDC, outbox, metadata, web console
 │   └── ai-analyst/              # Python FastAPI: gateway, RAG, workflow, MCP bridge
 ├── remote-agent/
 │   ├── apps/
 │   │   ├── node-agent/          # unprivileged host agent
 │   │   ├── ops-control/         # control-plane server + CLI
 │   │   ├── ops-helper/          # narrow privileged helper
-│   │   ├── ops-mcp/             # read-only MCP stdio gateway
-│   │   └── ops-console/         # operator console
-│   └── crates/                  # 30 libraries: protocol, transport, control, gate,
+│   │   ├── ops-mcp/             # allowlisted MCP stdio gateway
+│   │   └── ops-console/         # operator CLI over the control API
+│   └── crates/                  # 31 libraries: protocol, transport, control, gate,
 │                                #   authorization, session, journal, services, ...
-├── docs/                        # architecture, plan, status, acceptance, threat model
+├── docs/                        # architecture, plan, status, acceptance, completion
 ├── scripts/                     # acceptance and verification helpers
 └── deploy/, tools/              # deployment assets and utilities
 ```
@@ -134,10 +137,11 @@ flowchart TB
     JAVA[Java incident/platform APIs]
     RCP[Rust agent control / jobs]
     DB[(MySQL)]
+    JOURNAL[(Rust JSONL journal)]
     REDIS[(Redis)]
     POLICY[Policy + approval + grants]
     JAVA <--> DB
-    RCP <--> DB
+    RCP <--> JOURNAL
     JAVA <--> REDIS
     POLICY --> RCP
   end
@@ -207,10 +211,11 @@ deterministic incident id, creates incidents idempotently in MySQL, publishes
 metrics); Kafka for asynchronous transport and replay within retention;
 Iceberg/object storage/Trino for analytical history; Redis for transient rate
 limits and quotas. The Rust control journal is the durable source for agent
-service metrics and supports bounded tenant-scoped range queries through
-`control.v1 QueryServiceMetrics` and the `services.metrics` MCP tool. The agent
-tails operator-configured log files, redacts and bounds each line, and the
-control plane retains a bounded newest window per service behind
+service metrics and the bounded log window, and it supports tenant-scoped
+metric range queries through `control.v1 QueryServiceMetrics` and the
+`services.metrics` MCP tool. The agent tails operator-configured log files,
+redacts and bounds each line, and the control plane retains a bounded newest
+window per service behind
 `control.v1 QueryServiceLogs` and the `services.logs` MCP tool. A dedicated
 time-series store with downsampling/retention, longer log retention/indexing,
 and trace storage are still missing.
@@ -230,12 +235,14 @@ fusion; provenance-bearing documents. The deterministic hash-embedding adapter
 is a test fixture, not semantic understanding. Hosted embeddings and a live
 model need credentials and an evaluation set.
 
-**MCP boundary** (`agent-mcp`, `ops-mcp`): allowlisted read-only tools for
-services, metrics, health, anomalies, bounded log excerpts, host inventory and
-diagnostics. It is not a shell: no arbitrary commands, SQL, file access,
-signing, approval or privileged execution. `services.logs` reads only the
-bounded, redacted tails that the agent already reported; `services.traces` still
-lacks a backing store.
+**MCP boundary** (`agent-mcp`, `ops-mcp`): an allowlisted JSON-RPC gateway over
+the control API. The AI analyst is restricted to the read-only service, metric,
+health, anomaly, bounded log and host evidence tools; the same gateway also
+defines explicit control-plane job operations, but those are not exposed by the
+narrow `ops-control serve` API subset. It is not a shell: no arbitrary
+commands, SQL, file access, signing, approval minting or privileged execution.
+`services.logs` reads only the bounded, redacted tails the agent already
+reported; `services.traces` still lacks a backing store.
 
 **LangGraph is not required.** The handwritten bounded state machine is an
 intentional decision.
@@ -251,8 +258,12 @@ verification, service metadata APIs, and durable AI investigation records
 **Rust control** (`ops-control`, `agent-control`, `agent-control-plane`):
 enrollment and sessions, mTLS transport, durable job intent/authorization/
 dispatch/verification/reconciliation, ownership leases with epoch fencing,
-and read-only diagnostics for MCP. Some authoritative state is still JSONL;
-the MySQL migration is incomplete.
+and read-only diagnostics for MCP. `ops-control serve` exposes the narrow
+control API subset used by MCP (services, hosts, metrics, logs, lease, verify and
+CRL); job intake is through the `ops-control queue` CLI or the opt-in Kafka
+consumer, and dispatch runs in the server loop. The full mutating control API
+exists as a library (`agent-control-api`) and is exercised in-process. Some
+authoritative state is still JSONL; the MySQL migration is incomplete.
 
 **Policy, approval and grants** (`agent-authorization`, `agent-gate`): a
 remediation is a typed operation, never free-form. Grants bind tenant, host,
@@ -331,7 +342,7 @@ sequenceDiagram
 
   O->>J: start investigation
   J->>AI: authenticated context + W3C trace
-  AI->>M: read service/host/metric/health evidence
+  AI->>M: read service/host/metric/health/log evidence
   M-->>AI: bounded, redacted, untrusted evidence
   AI->>Q: tenant-filtered retrieval
   AI->>L: bounded structured request
@@ -345,9 +356,10 @@ Both process-level fixtures now exercise this path with real services:
 persisted findings → operator approval → real Rust agent/helper execution →
 explicit verification → incident resolution, and
 `scripts/live-mcp-evidence-acceptance.py` points the AI analyst at the real
-`ops-mcp` gateway, which reads service, host and metric evidence from a live
-Rust control plane over mTLS. The closed-loop fixture queues the approved job
-identity into the execution plane through the existing `ops-control queue` CLI.
+`ops-mcp` gateway, which reads service, host, metric, anomaly and bounded log
+evidence from a live Rust control plane over the loopback control API. The
+closed-loop fixture queues the approved job identity into the execution plane
+through the existing `ops-control queue` CLI.
 
 The production handoff is now implemented as an opt-in path: when the Java
 outbox relay publishes an enriched `job.authorized` event to
@@ -404,7 +416,7 @@ the helper tests and the KVM run.
 | Identity | Meaning | Role |
 |---|---|---|
 | Human operator | Console user | OIDC session, roles/scopes |
-| Platform service | Java/Rust/Python service | Service identity, least privilege |
+| Platform service | Java/Rust/Python service | Shared service credential, least privilege; per-service identity remains work |
 | Remote agent | Enrolled host agent | Per-agent certificate + mTLS |
 | Helper peer | Local process | Unix peer credentials + grant |
 | LLM provider | External endpoint | Outbound credential held by AI |
@@ -412,13 +424,16 @@ the helper tests and the KVM run.
 - AI cannot approve its own proposal, sign grants, or hold helper keys.
 - Tool output and retrieved documents are untrusted input.
 - Tenant identity must come from authenticated server-side context, never a
-  model argument. Calling-service auth and signed tenant delegation for MCP
-  remain work.
+  model argument. The Java facade's `X-Tenant-Id` fallback is for local
+  no-auth development only. Calling-service auth and signed tenant delegation
+  for MCP remain work.
 - The helper re-verifies the grant independently; systemd/Landlock/seccomp are
   defense in depth, not the authorization decision.
-- Audit records are hash-chained (helper, control store, MCP, investigations).
-  Local chaining detects edits but is not protection against rewriting the
-  whole chain; external anchoring is production hardening.
+- Audit records are hash-chained in the helper, control store and investigation
+  stores; the MCP gateway provides an optional hash-chained audit sink that the
+  `ops-mcp` binary does not yet wire. Local chaining detects edits but is not
+  protection against rewriting the whole chain; external anchoring is
+  production hardening.
 
 OIDC verification exists in both Rust (`agent-authn`) and Java
 (`OidcAuthenticator`): RS256/ES256 only, bounded JWKS cache with TTL/rotation,
@@ -439,7 +454,7 @@ and withholds an old one; principals expose exact fail-closed role checks.
 | Investigation workflow | Python hash-chained JSONL | Backup/recovery ownership needs treatment |
 | Embeddings | Qdrant | Source documents must stay attributable |
 | High-frequency metrics | Agent control journal + Prometheus exposition | Bounded range query exists; no dedicated time-series store, downsampling or retention policy |
-| Logs/traces | - | Real storage and query path incomplete |
+| Logs/traces | Rust control journal (bounded newest window) | No log retention/indexing; traces have no backing store |
 | Audit | Append-only hash-chained files | Not externally anchored |
 
 Do **not** claim global exactly-once. Guarantees are per boundary: Kafka
@@ -455,13 +470,15 @@ Epoch fencing is not leader election.
 The platform observes itself: ingestion accepted/rejected, queue depth, outbox
 and consumer lag; Flink delay/late events/checkpoints/anomalies; incident
 dedup and lifecycle latency; AI duration, model latency/failure, tokens and
-cost; MCP latency/denials; agent heartbeat age, reconnects, pending jobs; grant
-failures, approval latency, lease expiry, unknown outcomes; helper denials,
+cost; MCP tool latency/denials when the gateway recorder is attached; agent
+heartbeat age, reconnects and pending jobs; grant failures, approval latency,
+lease expiry and unknown outcomes; helper denials,
 sandbox failures, durations and verification results.
 
-OTLP exporters exist in Rust, Java and Python, plus Langfuse adapters, but
-exporter code is not full OpenTelemetry SDK instrumentation. Cross-plane trace
-correlation and deployed collector/storage paths remain incomplete.
+OTLP/HTTP exporters exist in Rust, Java and Python; Python also has a Langfuse
+adapter, but exporter code is not full OpenTelemetry SDK instrumentation.
+Cross-plane trace correlation and deployed collector/storage paths remain
+incomplete.
 `compose.yaml` has bounded `observability` and `observability-metrics`
 profiles; they are YAML-validated, not run in this environment.
 
@@ -472,7 +489,7 @@ must not become Prometheus labels.
 
 ---
 
-## 9. Verified status (7 December 2026)
+## 9. Verified status (11 December 2026)
 
 ### 9.1 Implemented and locally verified
 
@@ -498,9 +515,10 @@ must not become Prometheus labels.
   and `QueryServiceLogs` / `services.logs` expose it as untrusted evidence.
   Traces still have no backing store.
 - Policy matching, approval binding, Ed25519 grants, independent helper grant
-  verification; read-only MCP gateway.
+  verification; allowlisted MCP gateway with read-only evidence tools and
+  explicitly gated control-plane operations.
 - Key custody providers, OCSP client + local fixture, CRL support, OIDC pieces,
-  OTLP/Langfuse adapters.
+  OTLP adapters and a Python Langfuse adapter.
 - **Privileged helper**: narrow `service.restart` implemented, forwarded from
   the agent, installed as a socket-activated root service on a KVM guest and
   verified (allowlisted restart changed the unit `MainPID`, non-allowlisted
@@ -518,7 +536,8 @@ must not become Prometheus labels.
 - Bounded job arguments end to end (control store → dispatch → session → gate),
   a shared canonical parameter hash, and a metric producer that projects
   received service metrics to `services.metrics.v1`.
-- Kafka contracts: `events.normalized.v1`, `incidents.updated.v1` and
+- Kafka contracts: `events.normalized.v1`, `services.metrics.v1`,
+  `services.anomalies.v1`, `incidents.updated.v1`, `jobs.requested.v1` and
   `jobs.completed.v1`, each bounded and versioned.
 - Runtime detector rules loaded from the durable MySQL rule table at job start.
 - Per-job attempt history with exact result hashes and idempotent
@@ -562,10 +581,10 @@ must not become Prometheus labels.
 | Fleet testing | Sustained high-rate load (a bounded 60-job in-process soak is implemented) |
 | AI investigation | Real model/embedding validation and evaluation (live Java incident integration and live MCP/control evidence are implemented) |
 | RAG | Real semantic embeddings, corpus lifecycle, measured retrieval quality |
-| Remote agent | Network byte counters, systemd D-Bus properties, enforced concurrency |
+| Remote agent | Network byte counters, systemd D-Bus properties, wiring `max_concurrent_jobs` into the session in-flight limit |
 | Identity | Production IdP, refresh/revocation, MCP calling-service identity + tenant delegation |
 | Persistence | Rust control-store MySQL migration, entity coverage, object storage for large outputs, recovery tests |
-| Logs/traces/metrics | Dedicated time-series store/retention, log/trace stores, tenant-aware query APIs |
+| Logs/traces/metrics | Dedicated time-series store/retention, log retention/indexing and a trace store; bounded tenant-aware metric and log queries exist |
 | Frontend | Host/agent and agent-side attempt views; console deployment beyond loopback |
 | Acceptance | Full closed loop from live anomaly to verified resolution |
 
@@ -580,8 +599,8 @@ production host, and a user-namespace sandbox result is not host-root proof.
 
 ## 10. Development topology and measured limits
 
-The development host is Arch Linux with ~7.7 GiB RAM; KVM guests provide the
-remote-host side.
+Development runs on one Linux host, with KVM guests providing the remote-host
+side.
 
 - One guest: unprivileged agent + root helper; control plane on the host.
 - Two guests: control plane on `<vm-1>` (`<vm-ip4>`), agent on the clone
@@ -600,15 +619,15 @@ measured, and per-process network attribution is not implemented.
 
 | Boundary | Protocol | Security |
 |---|---|---|
-| Browser → Java API | HTTPS/REST | OIDC, roles/scopes, CSRF, secure headers |
-| Producer → ingestion | HTTP (gRPC is remaining) | Auth principal, tenant scope, validation, rate limits |
-| Services ↔ Kafka | Kafka | ACLs, versioned schemas, bounded consumers |
+| Browser → Java API | HTTP/REST on loopback | OIDC/session when configured, CSRF, secure headers; `X-Tenant-Id` fallback for local no-auth use |
+| Producer → ingestion | HTTP (gRPC is remaining) | Tenant-like event source, validation, rate limits; no authenticated principal yet |
+| Services ↔ Kafka | Kafka | Versioned schemas, bounded consumers; no Kafka auth/TLS/ACLs yet |
 | Kafka → Flink | Kafka connector | Schema validation, checkpoints, bounded state |
 | Agent ↔ control | mTLS bidirectional gRPC/Protobuf | Per-agent identity, versioning, bounds, replay protection |
 | Agent ↔ helper | Protected Unix socket | Peer credentials + independent grant verification |
-| Java ↔ Python AI | Authenticated service API | Service identity, delegated tenant context, trace propagation |
-| AI ↔ MCP | MCP/JSON-RPC | Calling-service auth, server-side tenant enforcement, audit |
-| AI ↔ Qdrant | Qdrant API | Service credentials, enforced tenant filters |
+| Java ↔ Python AI | Authenticated service API | Shared bearer token, server-configured tenant, trace propagation; per-service identity/rotation remains work |
+| AI ↔ MCP | MCP/JSON-RPC | Fixed operator bearer, fixed tenant, response redaction; calling-service identity/delegation remain work |
+| AI ↔ Qdrant | Qdrant API | API key when configured, enforced tenant filters |
 | AI ↔ model | HTTPS | Secret protection, budgets, timeouts, redaction |
 
 Contracts are versioned; W3C trace context propagates through HTTP, Kafka
@@ -648,8 +667,9 @@ tests wherever the runtime enforces them.
 1. Separate reasoning from authority: AI investigates/recommends; the control
    plane authorizes.
 2. Separate agent from helper: the agent stays unprivileged.
-3. Kafka for event transport, gRPC for live agent control; never Kafka as the
-   remote command channel.
+3. Kafka for event transport, gRPC for live agent control; agents never consume
+   Kafka commands, and approved jobs enter the control plane through an opt-in
+   Kafka consumer before gRPC dispatch.
 4. MySQL for transactional metadata, not raw high-frequency metrics.
 5. Outbox for DB-to-Kafka publication; no cross-system ACID claim.
 6. Explicit unknown outcomes; never blindly retry uncertain non-idempotent work.
@@ -687,9 +707,9 @@ in this repository) or external (needs infrastructure or credentials).
    implemented; add downsampling/retention and a replaceable dedicated store
    behind the same interface before treating it as a time-series backend.
 3. **Log retention and trace stores (local):** bounded, redacted file-tail
-   collection plus `services.logs` is implemented; add rotation-independent
-   offsets, configurable retention/indexing and a tenant-scoped trace store
-   before `services.traces` can return evidence.
+   collection plus `services.logs` is implemented; add offsets persisted across
+   agent restarts, configurable retention/indexing and a tenant-scoped trace
+   store before `services.traces` can return evidence.
 4. **OTel SDK instrumentation and cross-plane correlation (local):** incident →
    investigation → MCP call → job → agent → grant in one trace; a deployed
    collector remains external.
@@ -703,8 +723,8 @@ in this repository) or external (needs infrastructure or credentials).
    replace the fixed tenant bearer with authenticated service identity.
 7. **Rust control-store MySQL migration and full entity coverage (local):**
    one authoritative relational design with recovery tests.
-8. **Full job state machine and attempt lifecycle (local):** the remaining
-    states beyond the verified subset.
+8. **Full job state machine (local):** the remaining states beyond the verified
+   subset; per-job attempt history is already implemented.
 9. **gRPC ingestion (local):** the HTTP boundary is implemented; gRPC is not.
 10. **Backup/restore and a tenant-isolation acceptance suite (local):** MySQL,
     Qdrant, object storage, agent journals, certificates and signing keys.
@@ -730,7 +750,7 @@ in this repository) or external (needs infrastructure or credentials).
 | Grant | Short-lived signed authorization bound to exact resource/operation/parameters |
 | Incident | Durable operational record and lifecycle |
 | Anomaly | Detection result from event or service telemetry |
-| MCP | Protocol boundary for allowlisted AI tool access |
+| MCP | Protocol boundary for allowlisted tool access |
 | Outbox | DB rows written with a business mutation, then relayed to Kafka |
 | Unknown outcome | Operation may have executed but the final result is unproven |
 | RAG | Retrieve attributed evidence before generating |
